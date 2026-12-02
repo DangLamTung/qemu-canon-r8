@@ -1,0 +1,57 @@
+# Build artefacts
+qemu-eos-master/build/
+qemu-eos-master/.cache/
+**/build/
+**/*.o
+**/*.elf
+
+# Firmware / flash images and backups (large & copyrighted)
+qemu_model/flash/*.bin
+r8_backup/
+*.bin
+analysis/zico/
+
+# Keep required open-source Magic Lantern binaries
+!build_R8_150_menu/autoexec.bin
+!build_R8_150_helloworld/autoexec_new.bin
+
+# External ML source clone & local dev experiments
+ml_build_r8_150/
+build_R8_150_helloworld/nac1/
+build_R8_150_helloworld/nac2/
+
+# Intermediate images, logs, temporary assembly stubs, and legacy RE scripts in analysis/
+analysis/*.ppm
+analysis/*.log
+analysis/*.s
+analysis/*.S
+analysis/*.inc
+analysis/*.py
+analysis/*.sh
+analysis/mini.rbf
+analysis/mlsrc/
+analysis/zico_*_cmds.txt
+analysis/frame_*.png
+analysis/demo_xpan/
+analysis/*.gif
+analysis/ghidra_out/
+analysis/gemini_review.md
+analysis/DEEPSEEK_HANDOFF.md
+analysis/ROM_PROGRESS.md
+analysis/PLAN_KEYLOG.md
+
+# Local agent / IDE / scratch tooling
+.DS_Store
+.dsh/
+dsh-gemini-vertex/
+scripts/gemini.py
+
+# Temporary & Python environment directories
+tmp/
+.pylibs/
+analysis/pylibs/
+analysis/ghidra_cfg/
+
+# macOS build artifacts (see RUN_MACOS.md)
+.mesonvenv/
+third_party/

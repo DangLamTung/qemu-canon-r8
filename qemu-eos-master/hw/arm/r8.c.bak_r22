@@ -1,0 +1,2337 @@
+/*
+ * PORT R6 -> R8 (DIGIC X). Sinh tu patches_r6.c boi analysis/gen_r8_from_r6.py
+ *
+ * DA XAC MINH tren ROM R8 1.5.0 (so lan xuat hien literal trong ROM0):
+ *   0xE0100001 entry             (entry: ldr r0,[pc,#0x24] + mcr p15,c12,c0,0)
+ *   0xE034D6A0 VBAR              (literal @0xE0100028)
+ *   0xE0289354 IRQ dispatcher    (push + mov r0,#0xC1000000 + ldr r7,[r0,#0x10C])
+ *   0xC1000000 GIC               6 refs; EOIR 0xC1000110 1 ref; SGIR 0xC1001F00 2 refs
+ *   0xBF002000 UART              6 refs (0xE000CD00..)
+ *   0xC0208000 Marius            1 ref; 0xC0208890 (ch0) 6 refs
+ *   0xDFFC0000 power/SRAM        6 refs
+ *   0xF0000000 ROM1 (gang200)    32 MB (R6 dung 0xE4000000 - KHAC)
+ *
+ * Timer/I-O block thuc te cua R8: 0xC0242000 (25 reg) + 0xC0243000 (216 reg).
+ * Timer model them vao: 0xC0800000 (status +0x14). INTC phu: 0xD231A000.
+ *
+ * KHONG tim thay trong R8 (TODO): LED 0xD22390C0, INTC 0xD231A000/0xD233A000
+ * (dang dung offset +0x010/+0x200), MARV framebuffer 0x14B000.
+ */
+/*
+ * QEMU model of the Canon EOS R8 (DIGIC X)
+ *
+ * Copyright (C) 2026 R8-Bionic (port tu r6-bionic) Project
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Based on reverse engineering of Canon EOS R8 firmware 1.7.0 ROM dumps
+ * (boot00.bin / gang100.bin / gang200.bin), cross-checked against the
+ * Magic Lantern R8.150 platform definitions and hardware-verified
+ * findings (LED GPIO, secondary core release, FIO functions).
+ *
+ * SoC: DIGIC X, dual ARM Cortex-A9 (ARMv7-A), DryOS runs Thumb-2.
+ *
+ * Memory map (firmware 1.7.0, from ROM constant + disassembly analysis):
+ *   0x00000000 - 0x3FFFFFFF : 1 GB DRAM. boot00 preloaded at 0x4000.
+ *   0x40000000 - 0xBEFFFFFF : 2 GB DRAM.
+ *   0xBF000000 - 0xDEFFFFFF : MMIO window (logging-stub catch-all).
+ *     0xBF002000 : debug UART (best guess; 29 ROM literal refs)
+ *     0xC0208000 : Marius timer block (ch0 @ 0xC0208890)
+ *     0xC1000000 : GIC (DIGIC X NON-STANDARD layout, custom shim)
+ *       0xC1000100 GICC_CTLR   0xC1000104 GICC_PMR
+ *       0xC100010C GICC_IAR    0xC1000110 GICC_EOIR
+ *       0xC1001000 GICD_CTLR   0xC1001080.. ISENABLER[n]
+ *       0xC1001180.. ICENABLER[n]  0xC1001800.. ITARGETSR[n]
+ *       0xC1001C00.. ICFGR[n]      0xC1001F00 GICD_SGIR
+ *     0xD22390C0 : status/LED GPIO (ML: 0x24D0002 on / 0x24C0003 off)
+ *     0xDFFC0000 : power / SRAM0 block; mailbox 0xDFFC4FA0 (core-1 entry)
+ *   0xE0000000 - 0xE3FFFFFF : internal flash: gang100.bin (64 MB)
+ *   0xF0000000 - 0xF1FFFFFF : internal flash: gang200.bin (32 MB)
+ *
+ * THE GIC (confirmed by disassembly, the boot blocker):
+ *   IRQ dispatcher 0xE0289354:
+ *       mov.w r0, #0xC1000000 ; ldr r7, [r0, #0x10c]   (IAR -> INTID)
+ *       ...
+ *       str r7, [r0, #0x110]                        (EOIR)
+ *   SGIR trigger 0xE0163C34:
+ *       orr.w r0, r0, r1, lsl #16 ; str r0, [0xC1001F00]
+ *   Standard ARM GICv2 has IAR@+0x008/EOIR@+0x00C from the cpuif base;
+ *   DIGIC X puts them at +0x10C/+0x110 and the distributor at the HIGHER
+ *   address (0xC1001000). No stock GIC base aligns them => custom shim.
+ *
+ * CORE-1 BRING-UP (confirmed):
+ *   The firmware releases core 1 by firing GIC SGI 12 to CPU 1
+ *   (boot trace last write: 0xC1001F00 <= 0x0002000C).  Core 1's
+ *   wakeup reads the mailbox 0xDFFC4FA0 (= 0xE0100001) and branches
+ *   there; the entry (0xE0100001) reads MPIDR and routes core 1 to its
+ *   secondary init (0xE01000EC).  We emulate this: core 1 starts
+ *   powered-off; on SGI 12 to CPU 1 the shim starts core 1 at the
+ *   entry with SP/VBAR set.  Do NOT pre-release core 1 before core 0
+ *   has configured the GIC (causes lockups).
+ *
+ *   entry (0xE0100001): VBAR = 0xE034D6A0 ; SP = 0x2000
+ *       if core 0: cold-boot copy + cstart (0xE01000EC path)
+ *       if core 1: 0xE01000EC secondary init
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu-common.h"
+#include "qemu/datadir.h"
+#include "cpu.h"
+#include "hw/boards.h"
+#include "hw/sysbus.h"
+#include "qemu/error-report.h"
+#include "hw/loader.h"
+#include "sysemu/cpus.h"
+#include "sysemu/qtest.h"
+#include "sysemu/reset.h"
+#include "sysemu/sysemu.h"
+#include "qemu/units.h"
+#include "qemu/cutils.h"
+#include "exec/cpu-common.h"
+#include "hw/char/pl011.h"
+#include "hw/irq.h"
+#include "chardev/char.h"
+#include "qom/object.h"
+#include "ui/console.h"
+#include "qemu/timer.h"
+
+/*
+ * Canon EOS R8 (DIGIC X) map
+ */
+#define R8_RAM_BASE           0x00000000
+#define R8_RAM_SIZE           (1 * GiB)   /* 0x00000000 - 0x3FFFFFFF */
+
+#define R8_UCRAM_BASE         0x40000000
+#define R8_UCRAM_SIZE         (2 * GiB)   /* 0x40000000 - 0xBEFFFFFF */
+
+#define R8_MMIO_BASE          0xBF000000  /* generic logging-stub window base */
+#define R8_MMIO_SIZE          (0x20000000)/* 0xBF000000 - 0xDEFFFFFF */
+
+/* DIGIC X GIC (custom, non-standard layout) */
+#define R8_GIC_BASE           0xC1000000
+#define R8_GIC_SIZE           0x2000      /* cpuif (0x1000) + dist (0x1000) */
+#define R8_GIC_NUM_IRQ        704         /* headroom over the 640-vector table */
+#define R8_GIC_NUM_CPUS       2
+
+#define R8_UART_BASE          0xBF002000  /* SoC debug UART (best guess) */
+#define R8_MARIUS_BASE        0xC0208000  /* Marius timer block */
+
+#define R8_LED_BASE           0xD22390C0  /* status/LED GPIO */
+#define R8_POWER_BASE         0xDFFC0000  /* power/clock/secondary-core block */
+#define R8_POWER_SIZE         0x10000
+
+/*
+ * --- Hang so RIENG cua R8, do duoc tu firmware 1.5.0 (khong co trong r6.c) ---
+ *
+ * R8_TIMER_BASE : block clock/timer thuc te ma firmware poll
+ *                 (0xC0800014 bi doc 131 lan trong mot tick; ghi 2 de clear)
+ * R8_INTC_BASE  : interrupt controller phu
+ *                 (0xD231A010 = gui id, 0xD231A200 = pending)
+ * R8_GPIO_BASE  : block GPIO that cua R8 (18 reg duoc firmware cham toi)
+ *
+ * CANH BAO - UART: trong suot qua trinh boot KHONG co lan truy cap nao vao
+ *   0xBF00xxxx. Nghia la R8 KHONG dung PL011 @0xBF002000 (gia thiet cua R6).
+ *   => PL011 van duoc tao de an toan, nhung dung ky vong thay log tren do.
+ *
+ * Cac block lon khac quan sat duoc (chi de tham khao):
+ *   0xC0242000 (25 reg)  0xC0243000 (216 reg)  0xD2100000 (207)  0xD2120000 (207)
+ *   0xD2C10000 (133 reg) 0xD2300000 (42)       0xD2310000 (32)   0xD2330000 (32)
+ *   0xD221B000 (18)      0xD2220000 (19)       0xD2241000 (32)
+ */
+#define R8_TIMER_BASE         0xC0210000
+#define R8_DBGUART_BASE       0xC0800000
+#define R8_DBGUART_DATA       0xC0800000
+#define R8_DBGUART_STATUS     0xC0800014
+#define R8_INTC_BASE          0xD2310000
+#define R8_INTC_MSG           0xD231A010
+#define R8_INTC_PENDING       0xD231A200
+#define R8_TIMERBLK2_BASE     0xC0242000
+#define R8_TIMERBLK3_BASE     0xC0243000
+#define R8_GPIO_BASE          0xD221B000
+#define R8_BLK_D2C1_BASE      0xD2C10000
+#define R8_INTC2_BASE         0xD2300000
+#define R8_INTC3_BASE         0xD2310000
+#define R8_INTC4_BASE         0xD2330000
+#define R8_SEC_CORE_POK       0x4FA0      /* offset: secondary core mailbox */
+
+#define R8_FLASH_BASE         0xE0000000
+#define R8_GANG100_SIZE       (64 * MiB)  /* gang100.bin @ 0xE0000000 */
+#define R8_GANG200_BASE       0xF0000000  /* gang200.bin @ 0xF0000000 */
+#define R8_GANG200_SIZE       (32 * MiB)
+
+#define R8_BOOT00_FLASH_OFF   0x100000    /* boot00 = gang100[0x100000...] */
+#define R8_BOOT00_SIZE        (36 * MiB + 0xC0000) /* 38535168 = 0x24C000 */
+#define R8_ENTRY              0xE0100001  /* Thumb entry of boot00 */
+
+#define R8_BOOT00_RAM_ADDR    0x00004000  /* SoC boot ROM preload target */
+#define R8_VBAR_VALUE         0xE034D6A0  /* firmware vector table (entry sets it) */
+#define R8_VBAR_OLD           0x49234822  /* older observed VBAR; install both */
+#define R8_IRQ_DISPATCHER     0xE0289354  /* firmware GIC IRQ dispatcher (IAR/EOIR) */
+#define R8_VEC_SAFE_ADDR      0x49235000  /* WFE/WFI loop for non-IRQ vectors */
+
+/* MARV framebuffer reader state (defined fully before use below) */
+typedef struct {
+    QemuConsole *con;
+    uint32_t last_bitmap;
+    uint32_t last_w;
+    uint32_t last_h;
+    QEMUTimer *timer;
+} R8GfxState;
+
+/*
+ * =========================================================================
+ * DIGIC X GIC shim (custom, non-standard register layout)
+ *
+ * Serves the firmware's exact GIC protocol at the DIGIC X addresses:
+ *   IAR  read  0xC100010C -> INTID of highest-priority pending IRQ (or 1023)
+ *   EOIR write 0xC1000110 <- INTID
+ *   SGIR write 0xC1001F00 <- (TargetList<<16) | INTID
+ *   ISENABLER[n]  0xC1001080 + n*4   (set enable bits)
+ *   ICENABLER[n]  0xC1001180 + n*4   (write-1-clears enable bits)
+ *   ITARGETSR[n]  0xC1001800 + n*4   (per-IRQ CPU target mask)
+ *   ICFGR[n]      0xC1001C00 + n*8   (edge-triggered; ignored)
+ *
+ * On SGIR SGI 12 to CPU 1, releases (starts) core 1.
+ * =========================================================================
+ */
+typedef struct R8GicState {
+    MemoryRegion mr;
+    CPUState *cpu[R8_GIC_NUM_CPUS];
+    qemu_irq nirq[R8_GIC_NUM_CPUS];      /* each CPU's ARM_CPU_IRQ input */
+
+    uint32_t enabled[R8_GIC_NUM_IRQ / 32];
+    uint32_t pending[R8_GIC_NUM_IRQ / 32]; /* SPIs (32+) pending, global */
+    uint32_t active[R8_GIC_NUM_IRQ / 32];
+    uint8_t target[R8_GIC_NUM_IRQ];      /* ITARGETSR: 1 BYTE / IRQ (bit0=cpu0, bit1=cpu1) */
+    uint8_t priority[R8_GIC_NUM_IRQ];    /* IPRIORITYR: 1 BYTE / IRQ */
+    uint32_t sgi_pending[R8_GIC_NUM_CPUS]; /* per-CPU SGI 0..15 pending */
+
+    uint32_t ctr[R8_GIC_NUM_CPUS];       /* GICC CTR - PER-CPU (moi CPU co interface rieng) */
+    uint32_t pmr[R8_GIC_NUM_CPUS];       /* GICC PMR - PER-CPU */
+    uint32_t dctr;                       /* GICD CTR */
+
+    bool core1_released;
+} R8GicState;
+
+/* R8_MEMIF: 12 thanh ghi MEMIF window tai 0xD2044080 (DIGIC X IBus & Memory Guide).
+ * bits31..28 = top 4 bit bus address ; bits2..0 = DRAM channel (0 = khong phai RAM).
+ * Window 0-3 cached, 4-7 = cung vay (uncached), 8-11 = nua sau moi channel. */
+static const uint32_t r8_memif_win[12] = {
+    0x00000001, 0x10000001, 0x00000002, 0x10000002,
+    0x00000001, 0x10000001, 0x00000002, 0x10000002,
+    0x20000001, 0x30000001, 0x20000002, 0x30000002,
+};
+/* R8_XIMR_PROBE: stub XIMR tai 0xD0060000 de xem firmware co lap trinh khong */
+/* R8_SRAM_PROBE: stub SRAM 0xBFE00000 de xem firmware co nap Zico image khong */
+static MemoryRegion r8_sramp_mr;
+
+static uint64_t r8_sramp_read(void *opaque, hwaddr addr, unsigned size)
+{
+    (void)opaque; (void)addr; (void)size;
+
+    return 0;
+}
+
+static void r8_sramp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    static int n__;
+
+    (void)opaque; (void)size;
+    if (n__ < 30) {
+        n__++;
+        fprintf(stderr, "[r8] SRAM write 0x%08x <= 0x%08x\n",
+                (unsigned)(0xBFE00000u + addr), (unsigned)val);
+    }
+}
+
+static const MemoryRegionOps r8_sramp_ops = {
+    .read = r8_sramp_read,
+    .write = r8_sramp_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static MemoryRegion r8_ximr_mr;
+
+static uint64_t r8_ximr_read(void *opaque, hwaddr addr, unsigned size)
+{
+    (void)opaque; (void)addr; (void)size;
+
+    return 0;
+}
+
+static void r8_ximr_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    static int n__;
+
+    (void)opaque; (void)size;
+    if (n__ < 40) {
+        n__++;
+        fprintf(stderr, "[r8] XIMR write 0x%08x <= 0x%08x\n",
+                (unsigned)addr, (unsigned)val);
+    }
+}
+
+static const MemoryRegionOps r8_ximr_ops = {
+    .read = r8_ximr_read,
+    .write = r8_ximr_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static MemoryRegion r8_memif_mr;
+
+static uint64_t r8_memif_read(void *opaque, hwaddr addr, unsigned size)
+{
+    (void)opaque; (void)size;
+    unsigned w = addr >> 2;
+
+    return w < 12 ? r8_memif_win[w] : 0;
+}
+
+static void r8_memif_write(void *opaque, hwaddr addr, uint64_t val,
+                           unsigned size)
+{
+    (void)opaque; (void)addr; (void)val; (void)size;
+}
+
+static const MemoryRegionOps r8_memif_ops = {
+    .read = r8_memif_read,
+    .write = r8_memif_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static MemoryRegion r8_ram_alias;
+static R8GicState *r8_gic_global;   /* de cac ham som truy cap GIC */
+
+static inline bool r8_gic_pending(R8GicState *g, int irq, int cpu)
+{
+    if (irq < 16) {
+        return (g->sgi_pending[cpu] & (1u << irq)) != 0;
+    }
+    return (g->pending[irq / 32] & (1u << (irq % 32))) != 0;
+}
+
+static int r8_gic_cur_cpu(void)
+{
+    if (current_cpu) {
+        return current_cpu->cpu_index & (R8_GIC_NUM_CPUS - 1);
+    }
+    return 0;
+}
+
+static void r8_gic_update_irqs(R8GicState *g);
+
+static void r8_release_core1(R8GicState *g)
+{
+    if (g->core1_released || !g->cpu[1]) {
+        return;
+    }
+    if (getenv("R8_NO_CORE1")) {
+        if (!g->core1_released) {
+            fprintf(stderr, "[r8] R8_NO_CORE1 set -> khong release core1\n");
+        }
+        g->core1_released = true;
+        return;
+    }
+    g->core1_released = true;
+
+    CPUState *cs = g->cpu[1];
+    ARMCPU *cpu = ARM_CPU(cs);
+
+    fprintf(stderr, "[r8] GIC SGI12 -> releasing core1 (entry=0x%08x)\n",
+            (unsigned)R8_ENTRY);
+    /* Giu DUNG thu tu cua r6.c (ban tham chieu): cpu_reset() truoc, roi moi
+     * set PC. Bo cpu_reset() tung lam CPU1 chay tu 0x0. */
+    cpu_reset(cs);
+    cpu_set_pc(cs, R8_ENTRY);
+    cpu->env.regs[13] = 0x2000;            /* SP (entry also sets it + VBAR) */
+    cpu->env.pstate &= ~(PSTATE_I | PSTATE_A | PSTATE_F);
+    cs->halted = 0;
+    cpu->power_state = PSCI_ON;
+    qemu_cpu_kick(cs);
+}
+
+/* IAR: return the lowest-numbered pending+enabled IRQ for the calling CPU. */
+static uint32_t r8_gic_iar(R8GicState *g)
+{
+    int cpu = 0;
+
+    if (current_cpu) {
+        cpu = current_cpu->cpu_index & (R8_GIC_NUM_CPUS - 1);
+    }
+    for (int irq = 0; irq < R8_GIC_NUM_IRQ; irq++) {
+        if (!r8_gic_pending(g, irq, cpu)) {
+            continue;
+        }
+        /*
+         * SGI (0..15) coi nhu luon duoc enable: firmware khong set ISENABLER cho
+         * SGI, nen truoc day SGI 11 khong bao gio duoc giao (TRACE=0 o vector).
+         */
+        if (irq >= 16 &&
+            !(g->enabled[irq / 32] & (1u << (irq % 32)))) {
+            continue;
+        }
+        g->active[irq / 32] |= (1u << (irq % 32));
+        /*
+         * Edge-triggered: phai xoa pending khi acknowledge. Neu khong, IRQ
+         * van pending sau EOIR -> CPU tai nhap vo han -> tran stack -> panic
+         * (dung hien tuong thay khi bom IRQ 32 moi 1ms).
+         */
+        if (irq < 16) {
+            g->sgi_pending[cpu] &= ~(1u << irq);
+        } else {
+            g->pending[irq / 32] &= ~(1u << (irq % 32));
+        }
+        {
+            static int iarl__;
+
+            if (iarl__ < 20) {
+                iarl__++;
+                fprintf(stderr, "[r8] IARLOG: -> %d (cpu%d)\n", irq, cpu);
+            }
+        }
+        return (uint32_t)irq;
+    }
+    return 1023;   /* no pending interrupt */
+}
+
+static void r8_gic_eoir(R8GicState *g, uint32_t intid)
+{
+    if (intid < R8_GIC_NUM_IRQ) {
+        g->active[intid / 32] &= ~(1u << (intid % 32));
+    }
+    r8_gic_update_irqs(g);
+}
+
+static void r8_gic_sgir(R8GicState *g, uint32_t val)
+{
+    uint32_t targetlist = (val >> 16) & 0xFFFF;
+    uint32_t intid = val & 0x3FF;
+
+    for (int cpu = 0; cpu < R8_GIC_NUM_CPUS; cpu++) {
+        if (!(targetlist & (1u << cpu))) {
+            continue;
+        }
+        if (intid == 12 && cpu == 1 && !g->core1_released) {
+            /* R8_SGI12_FIX: chi NUOT SGI12 o lan dau (dung de release core 1).
+             * Sau khi core 1 da chay, SGI 12 la RPC/GIC_suspend that su ->
+             * phai giao cho CPU1, neu khong CPU1 se khong bao gio nhan duoc. */
+            r8_release_core1(g);
+            continue;
+        }
+        if (intid < 16) {
+            g->sgi_pending[cpu] |= (1u << intid);
+        }
+    }
+    r8_gic_update_irqs(g);
+}
+
+static void r8_gic_update_irqs(R8GicState *g)
+{
+    for (int cpu = 0; cpu < R8_GIC_NUM_CPUS; cpu++) {
+        bool has = false;
+        for (int irq = 0; irq < R8_GIC_NUM_IRQ && !has; irq++) {
+            if (r8_gic_pending(g, irq, cpu) &&
+                (irq < 16 ||
+                 (g->enabled[irq / 32] & (1u << (irq % 32))))) {
+                has = true;
+            }
+        }
+        if (g->nirq[cpu]) {
+            qemu_set_irq(g->nirq[cpu], has ? 1 : 0);
+        }
+    }
+}
+
+static uint64_t r8_gic_read32(void *opaque, hwaddr addr)
+{
+    R8GicState *g = opaque;
+    addr &= (R8_GIC_SIZE - 1);
+
+    if (addr == 0x100) {
+        return g->ctr[r8_gic_cur_cpu()] & 1;
+    }
+    if (addr == 0x104) {
+        return g->pmr[r8_gic_cur_cpu()] & 0xFF;
+    }
+    if (addr == 0x10C) {
+        return r8_gic_iar(g);
+    }
+    if (addr == 0x110) {
+        return 0;   /* EOIR read */
+    }
+    if (addr == 0x1000) {
+        return g->dctr & 1;
+    }
+    if (addr >= 0x1100 && addr < 0x1100 + (R8_GIC_NUM_IRQ / 32) * 4) {
+        static int force_zero = -1;
+        if (force_zero < 0) {
+            force_zero = getenv("R8_GIC_EN_READ0") ? 1 : 0;
+        }
+        if (force_zero) {
+            return 0;   /* thi nghiem: luon bao "chua enable" */
+        }
+        return g->enabled[(addr - 0x1100) / 4];   /* ISENABLER (DIGIC X: 0x1100) */
+    }
+    if (addr >= 0x1200 && addr < 0x1200 + (R8_GIC_NUM_IRQ / 32) * 4) {
+        return g->pending[(addr - 0x1200) / 4];   /* ICPENDR */
+    }
+    if (addr >= 0x1400 && addr < 0x1400 + R8_GIC_NUM_IRQ) {
+        /* IPRIORITYR: 1 byte / IRQ. Tra ve nhom 4 byte quanh dia chi. */
+        uint32_t base = (addr - 0x1400) & ~3u;
+
+        if (base + 4 <= R8_GIC_NUM_IRQ) {
+            return (uint32_t)g->priority[base] |
+                   ((uint32_t)g->priority[base + 1] << 8) |
+                   ((uint32_t)g->priority[base + 2] << 16) |
+                   ((uint32_t)g->priority[base + 3] << 24);
+        }
+        return 0;
+    }
+    if (addr >= 0x1180 && addr < 0x1180 + (R8_GIC_NUM_IRQ / 32) * 4) {
+        return g->enabled[(addr - 0x1180) / 4];   /* ICENABLER read */
+    }
+    if (addr >= 0x1800 && addr < 0x1800 + R8_GIC_NUM_IRQ) {
+        /* ITARGETSR: 1 byte / IRQ. Tra ve nhom 4 byte quanh dia chi,
+         * KHONG mask &3 (mask se xoa lane 1..3 -> IRQ 33.. luon doc ra 0). */
+        uint32_t base = (addr - 0x1800) & ~3u;
+
+        if (base + 4 <= R8_GIC_NUM_IRQ) {
+            return (uint32_t)g->target[base] |
+                   ((uint32_t)g->target[base + 1] << 8) |
+                   ((uint32_t)g->target[base + 2] << 16) |
+                   ((uint32_t)g->target[base + 3] << 24);
+        }
+        return 0;
+    }
+    if (addr >= 0x1C00) {
+        return 0;   /* ICFGR: edge-triggered */
+    }
+    return 0;
+}
+
+static void r8_gic_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    R8GicState *g = opaque;
+    uint32_t lane = addr & 3;
+    /* Firmware ghi ITARGETSR/ISENABLER bang tung byte -> mo rong ra word */
+    uint32_t w = (size >= 4) ? (uint32_t)val
+                             : (((uint32_t)val & 0xFFu) << (lane * 8));
+
+    addr &= (R8_GIC_SIZE - 1);
+
+    /* Thi nghiem: bo qua tung loai ghi de khoanh vung nguon panic */
+    if (getenv("R8_GIC_NO_CTR") && addr == 0x100) {
+        return;
+    }
+    if (getenv("R8_GIC_NO_EN") && addr >= 0x1180 && addr < 0x1180 + 32) {
+        return;
+    }
+    if (getenv("R8_GIC_NO_PEND") && addr >= 0x1420 && addr < 0x1440) {
+        return;
+    }
+
+    if (addr == 0x100) {
+        g->ctr[r8_gic_cur_cpu()] = val & 1;
+        r8_gic_update_irqs(g);
+    } else if (addr == 0x104) {
+        g->pmr[r8_gic_cur_cpu()] = val & 0xFF;
+        r8_gic_update_irqs(g);
+    } else if (addr == 0x110) {
+        r8_gic_eoir(g, (uint32_t)val);
+    } else if (addr == 0x1000) {
+        g->dctr = val & 1;
+        r8_gic_update_irqs(g);
+    } else if (addr >= 0x1100 && addr < 0x1100 + (R8_GIC_NUM_IRQ / 32) * 4) {
+        g->enabled[(addr - 0x1100) / 4] |= w;   /* ISENABLER (DIGIC X: 0x1100) */
+        r8_gic_update_irqs(g);
+    } else if (addr >= 0x1180 && addr < 0x1180 + (R8_GIC_NUM_IRQ / 32) * 4) {
+        g->enabled[(addr - 0x1180) / 4] &= ~w;  /* clear enable */
+        r8_gic_update_irqs(g);
+    } else if (addr >= 0x1200 && addr < 0x1200 + (R8_GIC_NUM_IRQ / 32) * 4) {
+        g->pending[(addr - 0x1200) / 4] &= ~w;  /* ICPENDR */
+        r8_gic_update_irqs(g);
+    } else if (addr >= 0x1400 && addr < 0x1400 + R8_GIC_NUM_IRQ) {
+        g->priority[addr - 0x1400] = (uint8_t)(val & 0xFF);  /* IPRIORITYR */
+    } else if (addr >= 0x1800 && addr < 0x1800 + R8_GIC_NUM_IRQ) {
+        g->target[addr - 0x1800] = (uint8_t)(val & 0xFF);    /* ITARGETSR: 1 byte/IRQ */
+        r8_gic_update_irqs(g);
+    } else if (addr >= 0x1C00 && addr < 0x1C00 + (R8_GIC_NUM_IRQ / 16) * 8) {
+        /* ICFGR: treat everything as edge-triggered; ignore. */
+    } else if (addr == 0x1F00) {
+        {
+            static int n__;
+
+            if (n__ < 20) {
+                n__++;
+                fprintf(stderr,
+                    "[r8] SGIR <= 0x%08x (INTID=%u target=0x%04x)\n",
+                    (unsigned)val, (unsigned)(val & 0x3FF),
+                    (unsigned)((val >> 16) & 0xFFFF));
+            }
+        }
+        r8_gic_sgir(g, (uint32_t)val);
+    }
+}
+
+static uint64_t r8_gic_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint32_t v = (uint32_t)r8_gic_read32(opaque, addr);
+
+    if (size >= 4) {
+        return v;
+    }
+    /* truy cap 1-2 byte: tra dung lane */
+    return (v >> ((addr & 3) * 8)) & 0xFF;
+}
+
+static const MemoryRegionOps r8_gic_ops = {
+    .read = r8_gic_read,
+    .write = r8_gic_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
+/*
+ * =========================================================================
+ * Logging MMIO stubs
+ * =========================================================================
+ */
+typedef struct R8ReadWindow {
+    uint32_t base;
+    uint32_t size;
+    uint32_t value;
+} R8ReadWindow;
+
+typedef struct R8StubInfo {
+    const char *name;
+    hwaddr base;
+    uint32_t count[16];   /* (offset >> 2) & 15 : access counts per slot */
+    bool wake_secondary;  /* power block: 0x4FA0 releases core 2 */
+    CPUState *secondary;  /* CPU to release */
+    R8GicState *gic;      /* for core-1 release on mailbox write */
+    R8ReadWindow win[4];  /* read windows (win[0].size == 0 => none) */
+} R8StubInfo;
+
+static void r8_stub_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    R8StubInfo *s = opaque;
+    uint32_t slot = (addr >> 2) & 15;
+
+    /* 0xBF002000: cong debug thay the - in ky tu de doc thong diep firmware
+     * (panic / banner). Truoc day stub nay im lang nen khong thay gi. */
+    if ((uint32_t)(s->base + addr) >= 0xC0800000 &&
+        (uint32_t)(s->base + addr) < 0xC0801000 && addr == 0) {
+        uint8_t ch = val & 0xFF;
+
+        if (ch) {
+            fputc(ch, stderr);
+            fflush(stderr);
+        }
+        return;
+    }
+
+    if (s->base == R8_UART_BASE && addr == 0) {
+        uint8_t ch = val & 0xFF;
+        if (ch) {
+            fputc(ch, stderr);
+            fflush(stderr);
+        }
+        return;
+    }
+
+    /* Bat ky stub nao nhan 1 byte printable -> coi la console, in ra.
+     * Giup tim ra CONG THAT ma firmware dung de in (panic/banner). */
+    if (size == 1 && val >= 0x20 && val < 0x7f) {
+        fprintf(stderr, "%c", (int)val);
+        fflush(stderr);
+        return;
+    }
+
+    if (s->count[slot] < 8) {
+        fprintf(stderr, "[r8] %s: write  0x%08x <= 0x%08x\n",
+                s->name, (uint32_t)(s->base + addr), (uint32_t)val);
+    }
+    s->count[slot]++;
+
+    /* Fallback core-1 release if the firmware writes the mailbox directly. */
+    if (s->wake_secondary && addr == R8_SEC_CORE_POK && s->gic) {
+        fprintf(stderr, "[r8] mailbox write 0x%08x -> releasing core1\n",
+                (uint32_t)val);
+            /* R8_MBOX_RESTART: mailbox 0xDFFC4FA0 = 0xE0100001 la lenh
+             * RESTART firmware (ML copy_and_restart), KHONG phai release core 1.
+             * Restart CPU0 tu entry de firmware chay lai voi code da patch. */
+            {
+                CPUState *c0__ = qemu_get_cpu(0);
+
+                if (c0__) {
+                    static int n__;
+
+                    if (n__ < 3) {
+                        n__++;
+                        fprintf(stderr, "[r8] MBOX RESTART cpu0 -> 0x%08x\n",
+                                (unsigned)R8_ENTRY);
+                    }
+                    cpu_reset(c0__);
+                    cpu_set_pc(c0__, R8_ENTRY);
+                    ARM_CPU(c0__)->env.regs[13] = 0x007F0000u;
+                    c0__->halted = 0;
+                    qemu_cpu_kick(c0__);
+                }
+            }
+    }
+}
+
+static uint64_t r8_stub_read(void *opaque, hwaddr addr, unsigned size)
+{
+    R8StubInfo *s = opaque;
+    uint32_t abs = (uint32_t)(s->base + addr);
+    uint32_t slot = (addr >> 2) & 15;
+    uint32_t val = 0;
+    int i;
+
+    /*
+     * UART 0xBF002000: firmware poll status +0x14 cho bit1 (TX san sang)
+     * tai e011a89e: ldr [r3,#0x14]; lsls #0x1e; bpl -> cho bit1=1.
+     * Stub cu tra 0 => treo vinh vien o vong poll nay.
+     */
+    /*
+     * Stub "mmio" (512MB) duoc map SAU nen CHE MAT device UART that tai
+     * 0xC0800000. Firmware poll status +0x14 (bit1 = TX ready) tai
+     * 0xC0800014 -> stub tra 0 -> treo vinh vien. Coi dai nay la UART.
+     */
+    /*
+     * MPU mailbox 0xDEF00000 cung bi stub "mmio" che (giong UART 0xC0800000):
+     * firmware poll 0xDEF00014 va nhan 0 mai -> dung o assert LiveView.
+     * Mo phong giong r8_mpu_read.
+     */
+    if (abs >= 0xDEF00000 && abs < 0xDEF01000) {
+        static uint32_t mpu_phase, mpu_reg14, mpu_reg20;
+
+        switch (addr & 0xFF) {
+        case 0x00: {
+            uint32_t v = mpu_phase;
+
+            mpu_phase ^= 0x10;         /* dao bit4 moi lan doc */
+            return v;
+        }
+        case 0x14:
+            return mpu_reg14 | 0x02;
+        case 0x20:
+            return mpu_reg20 | 0x60;
+        default:
+            return 0;
+        }
+    }
+
+    /*
+     * 0xD2300000: firmware poll 0xD230000C va 0xD230024C lap vo tan sau khi
+     * boot xong -> nghi la status cua display/DMA. Tra bit0=1 de thu.
+     */
+    if (abs >= 0xD2300000 && abs < 0xD2301000) {
+        static int logged;
+
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "[r8] D2300xxx poll -> tra 0xFFFFFFFF\n");
+        }
+        return 0xFFFFFFFFu;
+    }
+
+    if (abs >= 0xC0800000 && abs < 0xC0801000) {
+        switch (addr & 0xFFF) {
+        case 0x14:
+            return 2;        /* TX san sang */
+        default:
+            return 0;
+        }
+    }
+
+    for (i = 0; i < 4 && s->win[i].size; i++) {
+        if (abs >= s->win[i].base &&
+            abs < s->win[i].base + s->win[i].size) {
+            val = s->win[i].value;
+            break;
+        }
+    }
+
+    /* Ghi MOI lan doc (khong gioi han) de xem firmware doc gi truoc assert */
+    fprintf(stderr, "[r8] RD %-6s 0x%08x => 0x%08x\n", s->name, abs, val);
+    s->count[slot]++;
+    return val;
+}
+
+static const MemoryRegionOps r8_stub_ops = {
+    .read = r8_stub_read,
+    .write = r8_stub_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+/*
+ * Machine state (defined before the boot/reset helpers that use it).
+ * R8GicState (above) and R8GfxState (top) are already defined.
+ */
+typedef struct R8MachineState {
+    MachineState parent;
+
+    MemoryRegion ucr;          /* 2 GB second DRAM window */
+    MemoryRegion flash0;       /* gang100.bin (64 MB) */
+    MemoryRegion flash1;       /* gang200.bin (32 MB) */
+
+    MemoryRegion mmio;         /* 512 MB logging stub window */
+    MemoryRegion power;        /* 0xDFFC0000 block, releases core 2 */
+    MemoryRegion pwrsleep;     /* 0xDFFC7000-0xDFFFFFFFF 'bx lr' code region */
+    MemoryRegion led;          /* 0xD22390C0 status LED */
+
+    R8GicState gic;            /* DIGIC X GIC shim */
+    DeviceState *uart;
+
+    R8GfxState gfx;
+} R8MachineState;
+
+#define TYPE_CANON_R8 "canon-r8-machine"
+OBJECT_DECLARE_TYPE(R8MachineState, R8MachineClass, CANON_R8)
+
+/*
+ * =========================================================================
+ * Vector table install
+ *
+ * The firmware sets VBAR = 0xE034D6A0 (entry code, both cores).  Its table
+ * there has a working reset vector (-> 0xE0100001) but we install a complete
+ * table (IRQ -> the firmware's GIC dispatcher 0xE0289354, other vectors to a
+ * safe WFE loop) at that address AND at the older 0x49234822, so whichever
+ * VBAR the firmware uses, IRQs are dispatched correctly.
+ * =========================================================================
+ */
+static void r8_install_vectors(void)
+{
+    /*
+     * MAC DINH: KHONG cai bang vector.
+     * Ly do (round 238): bang tu cai lam entry IRQ tro vao chinh o literal cua
+     * no (T+0x3C), nhay vao du lieu -> b.n -> assert Camif -> treo.
+     * Bang ROM tai VBAR da dung; firmware tu patch handler that luc chay
+     * (flash0 la RAM). Chi cai khi bat R8_VEC_INSTALL=1.
+     */
+    if (!getenv("R8_VEC_INSTALL")) {
+        fprintf(stderr, "[r8] giu nguyen bang vector ROM tai VBAR (mac dinh)\n");
+        return;
+    }
+
+    /* R8 (DIGIC X, fw 1.5.0): VBAR = 0xE034D6A0.
+     * Table format giong ROM goc: moi entry la Thumb-2 "ldr.w pc,[pc,#0x1c]"
+     * (bytes df f8 1c f0), literal tuong ung nam o +0x20 + i*4.
+     */
+    uint8_t vecs[0x40];
+    uint32_t lits[8];
+    int i;
+
+    /*
+     * Dung ma ARM "ldr pc,[pc,#0x18]" (bytes 18 f0 9f e5) thay cho Thumb
+     * "ldr.w pc,[pc,#0x1c]". Ly do: exception co the duoc lay o ARM state
+     * (CPSR.T=0) khi SCTLR.TE bi firmware xoa -> ma Thumb bi dien giai sai
+     * -> bao UDEF vo han. Ma ARM khong phu thuoc TE.
+     * Voi entry i tai T+4i: PC = T+4i+8 ; literal tai T+0x20+4i
+     * => imm = (T+0x20+4i) - (T+4i+8) = 0x18 cho MOI entry.
+     */
+    for (i = 0; i < 8; i++) {
+        vecs[i * 4 + 0] = 0xdf;
+        vecs[i * 4 + 1] = 0xf8;
+        vecs[i * 4 + 2] = 0x1c;
+        vecs[i * 4 + 3] = 0xf0;
+    }
+    /*
+     * Dung DUNG bang vector goc trong ROM (doc tai 0xE034D6A0, literal @+0x20):
+     * entry 1..4 = handler exception that cua firmware (truoc day ta thay bang WFE
+     * loop -> moi exception bi nuot, mat thong bao panic).
+     * entry 6 (IRQ) = 0xE035E0AD, KHONG phai 0xE0289354 nhu truoc.
+     */
+    {
+        static const uint32_t rom_vec[8] = {
+            0xE0100001,   /* 0 reset        */
+            0xE02BD221,   /* 1 undef        */
+            0xE02BD27F,   /* 2 swi          */
+            0xE02BD24B,   /* 3 prefetch     */
+            0xE02BD265,   /* 4 data abort   */
+            0xE034D6DD,   /* 5 reserved     */
+            0xE034D6DD,   /* 6 IRQ   (lit @0xE034D6D4) */
+            0xE035E0AD,   /* 7 FIQ   (lit @0xE034D6D8) */
+        };
+
+        for (i = 0; i < 8; i++) {
+            lits[i] = rom_vec[i];
+        }
+    }
+    memcpy(vecs + 0x20, lits, sizeof(lits));
+
+    cpu_physical_memory_write(R8_VBAR_VALUE, vecs, sizeof(vecs));
+
+    /* Moi vector co stub rieng: wfe ; b .  -> pc0 = base + i*8 + 2 cho biet vector nao */
+    for (i = 0; i < 8; i++) {
+        uint8_t wfe[] = { 0x40, 0xBF, 0xFE, 0xE7 };  /* wfe ; b . */
+        cpu_physical_memory_write(R8_VEC_SAFE_ADDR + i * 8, wfe, sizeof(wfe));
+    }
+
+    fprintf(stderr, "[r8] vectors @0x%08x (irq -> 0x%08x)\n",
+            (unsigned)R8_VBAR_VALUE, (unsigned)R8_IRQ_DISPATCHER);
+}
+
+/*
+ * =========================================================================
+ * Boot preload (emulates the SoC's internal boot ROM)
+ * =========================================================================
+ */
+static void r8_preload_boot(R8MachineState *s)
+{
+    char *fn;
+    uint8_t *buf;
+    size_t fsz;
+
+    fn = qemu_find_file(QEMU_FILE_TYPE_BIOS, "boot00.bin");
+    if (fn) {
+        FILE *f = fopen(fn, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            fsz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+
+            size_t len = fsz < R8_BOOT00_SIZE ? fsz : R8_BOOT00_SIZE;
+            buf = g_malloc(len);
+            size_t read_bytes = fread(buf, 1, len, f);
+            fclose(f);
+
+            cpu_physical_memory_write(R8_BOOT00_RAM_ADDR, buf, read_bytes);
+            g_free(buf);
+            fprintf(stderr, "[r8] boot00: %zu bytes @ 0x%08x (from %s)\n",
+                    read_bytes, (unsigned)R8_BOOT00_RAM_ADDR, fn);
+        } else {
+            fprintf(stderr, "[r8] failed to open boot00.bin: %s\n",
+                    strerror(errno));
+        }
+        g_free(fn);
+    } else {
+        buf = g_malloc(R8_BOOT00_SIZE);
+        cpu_physical_memory_read(R8_FLASH_BASE + R8_BOOT00_FLASH_OFF,
+                                 buf, R8_BOOT00_SIZE);
+        cpu_physical_memory_write(R8_BOOT00_RAM_ADDR, buf, R8_BOOT00_SIZE);
+        g_free(buf);
+        fprintf(stderr, "[r8] boot00: %u bytes @ 0x%08x (from flash)\n",
+                (unsigned)R8_BOOT00_SIZE, (unsigned)R8_BOOT00_RAM_ADDR);
+    }
+
+    r8_install_vectors();
+}
+
+/*
+ * Reset handler.
+ */
+
+/*
+ * =========================================================================
+ * R8 debug UART @ 0xC0800000  (SUA LAI: truoc day bi hieu nham la timer)
+ *
+ * Bang chung: firmware ghi tung byte vao 0xC0800000 va ta doc duoc chuoi
+ *     "K487 READY\r\n"     (4B 34 38 37 20 52 45 41 44 59 0D 0A)
+ * nen day CHINH LA thanh ghi du lieu UART. Cung dia chi voi DIGIC 4
+ * (hw/arm/digic.c: #define DIGIC_UART_BASE 0xc0800000).
+ *
+ *   +0x00 : du lieu TX (ghi = gui 1 byte)
+ *   +0x08 : cfg      (firmware ghi 0)
+ *   +0x10 : divisor  (firmware ghi 0x19 = 25)
+ *   +0x14 : status — firmware (0xE011AA52) lam `lsls r1,r1,#0x1e ; bmi`
+ *           => bit1 = 1 thi KHONG phai cho. Model tra 2 (TX san sang).
+ *   +0x18 : ctl/div  (firmware ghi 0x3F, sau do bic bit1 roi ghi lai)
+ *
+ * Model: ghi +0x00 -> in ky tu ra stderr; cac thanh ghi khac luu va doc lai.
+ * =========================================================================
+ */
+#define R8_DBGUART_IRQ   0
+
+static MemoryRegion r8_dbguart_mr;
+static uint32_t r8_dbguart_cfg08;
+static uint32_t r8_dbguart_div10;
+static uint32_t r8_dbguart_ctl18;
+
+static QEMUTimer *r8_tick_timer;
+static int r8_tick_irq = -1;
+
+static void r8_gic_raise(R8GicState *g, int irq)
+{
+    if (irq < 0 || irq >= R8_GIC_NUM_IRQ) {
+        return;
+    }
+    if (irq < 16) {
+        g->sgi_pending[0] |= 1u << irq;
+    } else {
+        g->pending[irq / 32] |= 1u << (irq % 32);
+    }
+    /* ITARGETSR la 1 byte/IRQ: danh dau CPU0 nhu target mac dinh */
+    g->target[irq] |= 1u;
+    r8_gic_update_irqs(g);
+}
+
+static void r8_tick(void *opaque)
+{
+    R8MachineState *s = opaque;
+
+    if (r8_tick_irq >= 0) {
+        r8_gic_raise(&s->gic, r8_tick_irq);
+    }
+    timer_mod(r8_tick_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+}
+
+static QEMUTimer *r8_pc_timer;
+
+static void r8_scan_marv(void)
+{
+    static const uint8_t sig[10] = { 'i', 'n', 'i', 't', '_', 't', 'a', 's', 'k', 0 };
+    uint8_t buf[64 * 1024];
+    uint32_t base;
+    int found = 0;
+
+    for (base = 0; base < 0x4000000 && found < 8; base += sizeof(buf)) {
+        int i;
+
+        cpu_physical_memory_read(base, buf, sizeof(buf));
+        for (i = 0; i + 12 <= (int)sizeof(buf); i += 4) {
+            if (memcmp(buf + i, sig, 10) == 0) {
+                uint32_t hit = base + i;
+
+                {
+                    uint32_t w[8];
+
+                    cpu_physical_memory_read(hit, w, sizeof(w));
+                    fprintf(stderr,
+                            "[r8] MARV @0x%08x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            (unsigned)hit, (unsigned)w[0], (unsigned)w[1],
+                            (unsigned)w[2], (unsigned)w[3], (unsigned)w[4],
+                            (unsigned)w[5], (unsigned)w[6], (unsigned)w[7]);
+                }
+                found++;
+                if (found >= 8) {
+                    break;
+                }
+            }
+        }
+    }
+    fprintf(stderr, "[r8] MARV scan xong, tim thay %d\n", found);
+}
+
+static void r8_pc_tick(void *opaque)
+{
+    /* R8_MMU_LOG: in trang thai MMU cua CPU0 moi 2.5s */
+    if (getenv("R8_MMU_LOG")) {
+        static int64_t mt__;
+
+        if (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) - mt__ > 2500) {
+            CPUState *c__ = qemu_get_cpu(0);
+
+            mt__ = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+            if (c__) {
+                CPUARMState *e__ = &ARM_CPU(c__)->env;
+
+                fprintf(stderr, "[r8] MMU: M=%d TTBR0=0x%08x TTBCR=0x%08x cpsr=0x%08x\n",
+                        (int)((e__->cp15.sctlr_el[1] >> 0) & 1),
+                        (unsigned)e__->cp15.ttbr0_el[1],
+                        (unsigned)e__->cp15.tcr_el[1].raw_tcr,
+                        (unsigned)e__->uncached_cpsr);
+            }
+        }
+    }
+
+    /* R8_CORE_SUM: checksum vung ML core 0x1905D0..+0x1000 luc 5s */
+    if (getenv("R8_CORE_SUM")) {
+        static int cs__;
+
+        if (!cs__ && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 5000) {
+            uint32_t b__[1024];
+            uint32_t s__ = 0;
+            int i__;
+
+            cs__ = 1;
+            cpu_physical_memory_read(0x1905D0, b__, sizeof(b__));
+            for (i__ = 0; i__ < 1024; i__++) {
+                s__ = s__ * 31u + b__[i__];
+            }
+            fprintf(stderr, "[r8] CORE_SUM 0x1905D0..+0x1000 = 0x%08x\n", s__);
+        }
+    }
+
+    /* R8_ML_JUMP_MS: boot firmware xong roi moi nhay vao ML */
+    {
+        const char *jm__ = getenv("R8_ML_JUMP_MS");
+
+        if (jm__) {
+            static int mj__;
+            int64_t at__ = atoi(jm__);
+
+            if (!mj__ && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > at__) {
+                CPUState *c0__ = qemu_get_cpu(0);
+
+                mj__ = 1;
+                if (c0__) {
+                    c0__->halted = 0;              /* danh thuc CPU khoi WFI */
+                    cpu_set_pc(c0__, 0x800001u);
+                    cpu_interrupt(c0__, CPU_INTERRUPT_HARD);
+                    qemu_cpu_kick(c0__);
+                    fprintf(stderr, "[r8] ML JUMP tai %lld ms -> PC=0x800001\n",
+                            (long long)qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+                }
+            }
+        }
+    }
+
+    /* R8_ROM_SUM: checksum vung ROM 0xE0100000..+0x1000 luc 8s */
+    if (getenv("R8_ROM_SUM")) {
+        static int rs__;
+
+        if (!rs__ && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 8000) {
+            uint32_t buf__[1024];
+            uint32_t sum__ = 0;
+            int i__;
+
+            rs__ = 1;
+            cpu_physical_memory_read(0xE0100000, buf__, sizeof(buf__));
+            for (i__ = 0; i__ < 1024; i__++) {
+                sum__ = sum__ * 31u + buf__[i__];
+            }
+            fprintf(stderr, "[r8] ROM_SUM 0xE0100000..+0x1000 = 0x%08x\n", sum__);
+        }
+    }
+    /* R8_KEEP_BXLR: khoi phuc "bx lr" trong vung pwrsleep de _request_RPC tra ve ngay */
+    if (getenv("R8_KEEP_BXLR")) {
+        static uint8_t *buf__;
+        int k__;
+
+        if (!buf__) {
+            buf__ = g_malloc(0x1000);
+            for (k__ = 0; k__ < 0x1000; k__ += 2) {
+                buf__[k__] = 0x70;
+                buf__[k__ + 1] = 0x47;
+            }
+        }
+        for (k__ = 0; k__ < 0x2000; k__ += 0x1000) {
+            cpu_physical_memory_write(0xDFFC7000 + k__, buf__, 0x1000);
+        }
+    }
+
+    /* R8_FAKE_FRAME: tao khung hinh TONG HOP de kiem chung duong hien thi */
+    if (getenv("R8_FAKE_FRAME")) {
+        static int ff__;
+
+        if (!ff__ && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 1000) {
+            const uint32_t W = 640, H = 480;
+            const uint32_t FB = 0x02000000, DESC = 0x02040000;
+            uint32_t *px = g_new0(uint32_t, W * H);
+            uint32_t i;
+            uint32_t d[16];
+
+            for (i = 0; i < W * H; i++) {
+                uint32_t x = i % W, y = i / W;
+
+                px[i] = ((x >> 5) + (y >> 5)) & 1 ? 0x00FF8000 : 0x000040C0;
+            }
+            cpu_physical_memory_write(FB, px, W * H * 4);
+            g_free(px);
+
+            memset(d, 0, sizeof(d));
+            d[0] = 0x5652414D;      /* signature 'MARV' */
+            d[1] = FB;              /* bitmap */
+            d[7] = W;               /* +0x1C width */
+            d[8] = H;               /* +0x20 height */
+            cpu_physical_memory_write(DESC, d, sizeof(d));
+
+            {
+                uint32_t ptr = DESC;
+
+                cpu_physical_memory_write(0x18AF8, &ptr, 4);
+            }
+            fprintf(stderr, "[r8] R8_FAKE_FRAME: desc=0x%08x fb=0x%08x %ux%u\n",
+                    DESC, FB, W, H);
+            ff__ = 1;
+        }
+        /* R8_FB_KEEP: ghi lai con tro MOI tick (firmware xoa _rgb_vram_info) */
+        {
+            uint32_t ptr2__ = 0x02040000;
+
+            cpu_physical_memory_write(0x18AF8, &ptr2__, 4);
+        }
+    }
+
+    /* R8_WATCH4000: bao lan dau [0x4000] tro thanh khac 0 */
+    {
+        static int w4__;
+        uint32_t v4__ = 0;
+
+        cpu_physical_memory_read(0x4000, &v4__, 4);
+        if (!w4__ && v4__ != 0) {
+            fprintf(stderr, "[r8] WATCH4000: [0x4000]=0x%08x tai %lld ms\n",
+                    v4__, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+            w4__ = 1;
+        }
+    }
+
+    /* R8_R4DUMP: do r4 khi core-1 chay toi vung RPC 0xDFFC7340 */
+    if (getenv("R8_R4DUMP")) {
+        static int r4done__;
+
+        if (!r4done__) {
+            CPUState *c1__ = qemu_get_cpu(1);
+
+            if (c1__ && ARM_CPU(c1__)->env.regs[15] == 0xDFFC7340) {
+                ARMCPU *a1__ = ARM_CPU(c1__);
+
+                fprintf(stderr,
+                    "[r8] R4DUMP: r4=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x lr=0x%08x\n",
+                    a1__->env.regs[4], a1__->env.regs[0], a1__->env.regs[1],
+                    a1__->env.regs[2], a1__->env.regs[3], a1__->env.regs[14]);
+                r4done__ = 1;
+            }
+        }
+    }
+
+    /* R8_START_CORE1: khoi dong core-1 (thu nghiem xem co ghi 0x4000 khong) */
+    if (getenv("R8_START_CORE1")) {
+        static int started1__;
+
+        if (!started1__ && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 500) {
+            CPUState *c1__ = qemu_get_cpu(1);
+
+            if (c1__) {
+                ARM_CPU(c1__)->env.cp15.sctlr_el[1] |= (1u << 30);
+                cpu_set_pc(c1__, 0xE0100001);
+                fprintf(stderr, "[r8] R8_START_CORE1 -> pc1 = 0xE0100001\n");
+            }
+            started1__ = 1;
+        }
+    }
+
+    /* R8_HANDLER4000: dat handler gia tai RAM 0x4000 (bx lr tai 0x3000) */
+    if (getenv("R8_HANDLER4000")) {
+        static int done4000;
+
+        if (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) >= 0) {
+            uint8_t ret[] = { 0x70, 0x47 };      /* bx lr (Thumb) */
+            uint32_t ptr = 0x3001;
+            uint32_t v = 0;
+
+            cpu_physical_memory_write(0x3000, ret, sizeof(ret));
+            cpu_physical_memory_read(0x4000, &v, 4);
+            if (v == 0) {
+                cpu_physical_memory_write(0x4000, &ptr, 4);
+                if (!done4000) {
+                    fprintf(stderr, "[r8] R8_HANDLER4000 -> [0x4000]=0x3001\n");
+                    done4000 = 1;
+                }
+            }
+        }
+    }
+
+    /* R8_TE_TICK: bang vector la Thumb -> phai giu SCTLR.TE=1 moi tick */
+    for (int ci__ = 0; ci__ < 2; ci__++) {
+        CPUState *c__ = qemu_get_cpu(ci__);
+
+        if (c__) {
+            ARM_CPU(c__)->env.cp15.sctlr_el[1] |= (1u << 30);
+        }
+    }
+
+    static int scanned;
+    static int panic_logged;
+    CPUState *c0 = qemu_get_cpu(0);
+    CPUState *c1 = qemu_get_cpu(1);
+
+    /* Probe panic doc lap (khong nam trong r8_intc_tick de khong bi tat theo) */
+    if (c0 && !panic_logged) {
+        uint32_t pc = (uint32_t)ARM_CPU(c0)->env.regs[15];
+
+        if (pc >= 0xE0258F70 && pc <= 0xE0258F80) {
+            panic_logged = 1;
+            uint32_t cpsr0 = cpsr_read(&ARM_CPU(c0)->env);
+
+            fprintf(stderr,
+                    "[r8] PANIC_TIME: pc0=0x%08x tai %lld ms cpsr=0x%08x "
+                    "mode=%u lr=0x%08x sp=0x%08x\n",
+                    pc, (long long)qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+                    (unsigned)cpsr0, (unsigned)(cpsr0 & 0x1F),
+                    (unsigned)ARM_CPU(c0)->env.regs[14],
+                    (unsigned)ARM_CPU(c0)->env.regs[13]);
+        }
+    }
+
+    if (getenv("R8_FORCE_CORE1") && r8_gic_global &&
+        !r8_gic_global->core1_released &&
+        qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 800) {
+        fprintf(stderr, "[r8] R8_FORCE_CORE1 -> release core1\n");
+        r8_release_core1(r8_gic_global);
+    }
+
+    if (!scanned && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 4000) {
+        scanned = 1;
+        r8_scan_marv();
+    }
+
+    if (c0) {
+        uint32_t cs = cpsr_read(&ARM_CPU(c0)->env);
+
+            {
+        static int hp__;
+        uint32_t p__ = ARM_CPU(qemu_get_cpu(0))->env.regs[15];
+
+        if (!hp__ && p__ == 0xE086C648) {
+            uint32_t a__ = 0, b__ = 0;
+
+            hp__ = 1;
+            cpu_physical_memory_read(0x4000, &a__, 4);
+            cpu_physical_memory_read(0x4004, &b__, 4);
+            fprintf(stderr, "[r8] HALT4000: [0x4000]=0x%08x [0x4004]=0x%08x\n",
+                    a__, b__);
+            {
+                int k__;
+                uint32_t w__[8];
+
+                cpu_physical_memory_read(0xDFFC7340, w__, sizeof(w__));
+                fprintf(stderr, "[r8] RPC7340:");
+                for (k__ = 0; k__ < 8; k__++) {
+                    fprintf(stderr, " %08x", w__[k__]);
+                }
+                fprintf(stderr, "\n");
+                cpu_physical_memory_read(0xDFFC7520, w__, sizeof(w__));
+                fprintf(stderr, "[r8] RPC7520:");
+                for (k__ = 0; k__ < 8; k__++) {
+                    fprintf(stderr, " %08x", w__[k__]);
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+    }
+
+fprintf(stderr, "[r8] pc0=0x%08x cpsr=0x%08x I=%u T=%u%s",
+                (unsigned)ARM_CPU(c0)->env.regs[15], (unsigned)cs,
+                (unsigned)((cs >> 7) & 1), (unsigned)((cs >> 5) & 1),
+                c0->halted ? "(halt)" : "");
+    }
+    /* Phat hien CPU0 nhay vao RAM (chay NOP qua vung 0) */
+    if (c0) {
+        static int badjump_logged;
+        uint32_t p0 = (uint32_t)ARM_CPU(c0)->env.regs[15];
+
+        if (!badjump_logged && p0 >= 0x00100000 && p0 < 0x40000000) {
+            badjump_logged = 1;
+            uint32_t mem[8];
+
+            cpu_physical_memory_read(p0, mem, sizeof(mem));
+            fprintf(stderr,
+                    "[r8] BADJUMP: pc0=0x%08x vbar=0x%08x lr=0x%08x cpsr=0x%08x\n"
+                    "[r8] MEM@pc0: %08x %08x %08x %08x  %08x %08x %08x %08x\n",
+                    p0, (unsigned)ARM_CPU(c0)->env.cp15.vbar_el[1],
+                    (unsigned)ARM_CPU(c0)->env.regs[14],
+                    (unsigned)cpsr_read(&ARM_CPU(c0)->env),
+                    (unsigned)mem[0], (unsigned)mem[1], (unsigned)mem[2],
+                    (unsigned)mem[3], (unsigned)mem[4], (unsigned)mem[5],
+                    (unsigned)mem[6], (unsigned)mem[7]);
+        }
+    }
+
+    if (c1) {
+        uint32_t pc1 = (uint32_t)ARM_CPU(c1)->env.regs[15];
+        fprintf(stderr, " pc1=0x%08x%s", pc1, c1->halted ? "(halt)" : "");
+        if (pc1 >= 0xE034D6A0 && pc1 < 0xE034D6E0) {
+            /* CPU1 dang o bang vector -> in LR (dia chi fault) + CPSR */
+            fprintf(stderr, "\n[r8] CPU1 in vector: lr=0x%08x sp=0x%08x cpsr=0x%08x",
+                    (unsigned)ARM_CPU(c1)->env.regs[14],
+                    (unsigned)ARM_CPU(c1)->env.regs[13],
+                    (unsigned)cpsr_read(&ARM_CPU(c1)->env));
+        } else if (pc1 >= 0x49235000 && pc1 < 0x49235100) {
+            /* CPU1 da vao safe-loop cua vector -> cho biet exception nao */
+            uint32_t cpsr1 = cpsr_read(&ARM_CPU(c1)->env);
+            fprintf(stderr, "\n[r8] CPU1 in safe-loop: lr=0x%08x sp=0x%08x cpsr=0x%08x mode=%u",
+                    (unsigned)ARM_CPU(c1)->env.regs[14],
+                    (unsigned)ARM_CPU(c1)->env.regs[13],
+                    (unsigned)cpsr1, (unsigned)(cpsr1 & 0x1F));
+        }
+    }
+    fprintf(stderr, "\n");
+    timer_mod(r8_pc_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2000);
+}
+
+static uint64_t r8_dbguart_read(void *opaque, hwaddr addr, unsigned size)
+{
+    (void)opaque; (void)size;
+    switch (addr & 0xFFF) {
+    case 0x08:
+        return r8_dbguart_cfg08;
+    case 0x10:
+        return r8_dbguart_div10;
+    case 0x14:
+        return 2;          /* bit1 = TX san sang */
+    case 0x18:
+        return r8_dbguart_ctl18;
+    default:
+        return 0;
+    }
+}
+
+static void r8_dbguart_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    (void)opaque; (void)size;
+    switch (addr & 0xFFF) {
+    case 0x00: {
+        uint8_t ch = val & 0xFF;
+        if (ch) {
+            fputc(ch, stderr);
+            fflush(stderr);
+        }
+        break;
+    }
+    case 0x08:
+        r8_dbguart_cfg08 = (uint32_t)val;
+        break;
+    case 0x10:
+        r8_dbguart_div10 = (uint32_t)val;
+        break;
+    case 0x18:
+        r8_dbguart_ctl18 = (uint32_t)val;
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps r8_dbguart_ops = {
+    .read = r8_dbguart_read,
+    .write = r8_dbguart_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+
+/*
+ * =========================================================================
+ * R8 INTC phu @ 0xD2310000 (va 0xD2330000) — do tu code 0xE01706E4..0xE0170738
+ *
+ * Vong lap khoi tao cua firmware:
+ *     for (i = 0; i < 2; i++) {
+ *         b = table[i];              // 0xD2310000 va 0xD2330000
+ *         *(b + 0xF0C0) = 1;
+ *         *(b + 0xA200) = 1;         // control/pending
+ *         *(b + 0xB074) = 8;
+ *         r = *(b + 0xA200);         // doc lai
+ *     }
+ * va luc gui message:  *(b + 0xA010) = id;
+ *
+ * Model: vung 0x10000 tai R8_INTC_BASE, xu ly 4 offset tren.
+ * TODO(R8): y nghia that cua +0xB074 / +0xF0C0 chua ro.
+ * =========================================================================
+ */
+static MemoryRegion r8_intc_mr;
+static uint32_t r8_intc_msg;
+static uint32_t r8_intc_pending;
+static uint32_t r8_intc_b074;
+static uint32_t r8_intc_f0c0;
+
+static uint64_t r8_intc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    (void)opaque; (void)size;
+    {
+        static int rdl__;
+
+        if (rdl__ < 30) {
+            rdl__++;
+            fprintf(stderr, "[r8] INTRDLOG: +0x%04x\n", (unsigned)(addr & 0xFFFF));
+        }
+    }
+    switch (addr & 0xFFFF) {
+    case 0xA010:
+        return r8_intc_msg;
+    case 0xA200:
+        return r8_intc_pending;
+    case 0xB074:
+        return r8_intc_b074;
+    case 0xF0C0:
+        return r8_intc_f0c0;
+    default:
+        return 0;
+    }
+}
+
+static void r8_intc_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    (void)opaque; (void)size;
+    {
+        static int wrl__;
+
+        if (wrl__ < 25) {
+            wrl__++;
+            fprintf(stderr, "[r8] INTRWLOG: +0x%04x <= 0x%08x\n",
+                    (unsigned)(addr & 0xFFFF), (unsigned)val);
+        }
+    }
+    switch (addr & 0xFFFF) {
+    case 0xA010:
+        r8_intc_msg = (uint32_t)val;
+        r8_intc_pending = 1;
+        break;
+    case 0xA200:
+        if (val) {
+            r8_intc_pending = 0;
+        }
+        break;
+    case 0xB074:
+        r8_intc_b074 = (uint32_t)val;
+        break;
+    case 0xF0C0:
+        r8_intc_f0c0 = (uint32_t)val;
+        break;
+    default:
+        break;
+    }
+}
+
+/*
+ * Marius timer tick: r6-bionic ket luan OS tick den tu day (SPI 32/33).
+ * Khong co tick -> scheduler khong chay -> spinlock timeout -> panic(64,6).
+ */
+static R8GicState *r8_intc_gic;
+static QEMUTimer *r8_intc_tick_timer;
+static int r8_intc_tick_irq = 32;
+static int64_t r8_intc_tick_start;   /* chi bom IRQ sau moc nay (ms) */
+static int r8_intc_tick_ms = 1;      /* chu ky tick (ms) */
+
+static void r8_intc_tick(void *opaque)
+{
+    static int panic_logged;
+    CPUState *c0 = qemu_get_cpu(0);
+
+    (void)opaque;
+
+    if (r8_intc_gic &&
+        qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) >= r8_intc_tick_start) {
+        r8_gic_raise(r8_intc_gic, r8_intc_tick_irq);
+    }
+    timer_mod(r8_intc_tick_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + r8_intc_tick_ms);
+}
+
+static const MemoryRegionOps r8_intc_ops = {
+    .read = r8_intc_read,
+    .write = r8_intc_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+
+/*
+ * =========================================================================
+ * R8 timer block @ 0xC0210000 — cung layout voi DIGIC 4
+ * (hw/arm/digic.c: DIGIC4_TIMER_BASE(n) = 0xc0210000 + n*0x100)
+ *
+ * Firmware (0xE010DA00..0xE010DA08):
+ *     ldr r0,[0xE010DA9C]      ; = 0xC0210000
+ *     add r0, r2               ; + (kenh << 8)
+ *     str 0x80000000,[r0,#0]   ; bat dau
+ *     ldr r1,[r0,#0]
+ *     cmp r1,#0
+ *     blt  <lap>               ; cho bit31 CLEAR
+ *
+ * Model: ghi bit31 -> coi nhu timer xong ngay, bit31 bi xoa.
+ * (Trong harness Unicorn ta da phai poke dung cho nay de boot di tiep.)
+ * =========================================================================
+ */
+#define R8_TIMER2_CHANS   16
+#define R8_TIMER2_STRIDE  0x100
+
+static MemoryRegion r8_timer2_mr;
+static uint32_t r8_timer2_ctl[R8_TIMER2_CHANS];
+static uint32_t r8_timer2_rel[R8_TIMER2_CHANS];
+
+static uint64_t r8_timer2_read(void *opaque, hwaddr addr, unsigned size)
+{
+    {
+        static int logged;
+        if (logged < 24) {
+            logged++;
+            fprintf(stderr, "[r8] TIMER read  0x%08x\n",
+                    (unsigned)(R8_TIMER_BASE + addr));
+        }
+    }
+
+    unsigned ch = (addr / R8_TIMER2_STRIDE) & (R8_TIMER2_CHANS - 1);
+    unsigned off = addr & (R8_TIMER2_STRIDE - 1);
+
+    (void)opaque; (void)size;
+    switch (off) {
+    case 0x00:
+        return r8_timer2_ctl[ch];
+    case 0x04:
+        return r8_timer2_rel[ch];
+    case 0x08:
+        return 0;              /* dem = 0: da het gio */
+    default:
+        return 0;
+    }
+}
+
+static void r8_timer2_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    {
+        static int logged;
+        if (logged < 24) {
+            logged++;
+            fprintf(stderr, "[r8] TIMER write 0x%08x <= 0x%08x\n",
+                    (unsigned)(R8_TIMER_BASE + addr), (unsigned)val);
+        }
+    }
+
+    unsigned ch = (addr / R8_TIMER2_STRIDE) & (R8_TIMER2_CHANS - 1);
+    unsigned off = addr & (R8_TIMER2_STRIDE - 1);
+
+    (void)opaque; (void)size;
+    switch (off) {
+    case 0x00:
+        /* bit31 = "dang chay"; xoa ngay de vong poll cua firmware thoat */
+        r8_timer2_ctl[ch] = (uint32_t)val & ~0x80000000u;
+        break;
+    case 0x04:
+        r8_timer2_rel[ch] = (uint32_t)val & 0xFFFF;
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps r8_timer2_ops = {
+    .read = r8_timer2_read,
+    .write = r8_timer2_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+
+/*
+ * =========================================================================
+ * R8 MPU mailbox @ 0xDEF00000 — THAY THE 5 POKE trong harness
+ *
+ * Bang chung (harness Unicorn): chi can 1 poke (timer) + device nay la
+ * firmware boot toi idle va in "K487 READY" (1.539.846 lenh, so voi
+ * 1.539.834 khi dung ca 6 poke).
+ *
+ * Cac diem poll quan sat duoc:
+ *  0x000890EC: cho [0xDEF00000] bit4 == 0   (ready)
+ *  0x000890BC: cho [0xDEF00000] bit4 == 1   (ack)
+ *  0x00089334: cho [0xDEF00014] bit1 == 1
+ *  0x00089486: cho [0xDEF00020] bit5|6
+ *  0x000894E4: cho [0xDEF00020] bit6
+ *
+ * Model: bit4 dao sau MOI lan doc (read handler tra gia tri roi moi dao),
+ * dung nhu cache ma harness da dung de thay poke.
+ * =========================================================================
+ */
+#define R8_MPU_BASE   0xDEF00000
+
+static MemoryRegion r8_mpu_mr;
+static uint32_t r8_mpu_phase;
+static uint32_t r8_mpu_reg14;
+static uint32_t r8_mpu_reg20;
+
+static uint64_t r8_mpu_read(void *opaque, hwaddr addr, unsigned size)
+{
+    (void)opaque; (void)size;
+    switch (addr & 0xFF) {
+    case 0x00: {
+        uint32_t v = r8_mpu_phase;
+        r8_mpu_phase ^= 0x10;      /* lan doc sau dao bit4 */
+        return v;
+    }
+    case 0x14:
+        return r8_mpu_reg14 | 0x02;
+    case 0x20:
+        return r8_mpu_reg20 | 0x60;
+    default:
+        return 0;
+    }
+}
+
+static void r8_mpu_write(void *opaque, hwaddr addr, uint64_t val,
+                         unsigned size)
+{
+    (void)opaque; (void)size;
+    switch (addr & 0xFF) {
+    case 0x00:
+        r8_mpu_phase = ((uint32_t)val & ~0x10u) | 0x10;   /* ack */
+        break;
+    case 0x14:
+        r8_mpu_reg14 = (uint32_t)val;
+        break;
+    case 0x20:
+        r8_mpu_reg20 = (uint32_t)val;
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps r8_mpu_ops = {
+    .read = r8_mpu_read,
+    .write = r8_mpu_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static void r8_reset(MachineState *mc)
+{
+    R8MachineState *s = CANON_R8(mc);
+    CPUState *cs = qemu_get_cpu(0);
+
+    qemu_devices_reset();
+
+    r8_preload_boot(s);
+
+    /*
+     * CPU1 van khoi dong tu 0x0 du da cpu_set_pc (kiem chung bang -d in_asm:
+     * chay qua RAM rong 0x0fa8..0x0ffc roi SVC tai 0x1014). Dat trampoline
+     * ARM tai 0x0: ldr r0,[pc,#4] ; bx r0 ; (pad) ; .word 0xE0100001
+     */
+    {
+        uint32_t tramp[4] = { 0xE59F0004u, 0xE12FFF10u, 0xE1A00000u,
+                              (uint32_t)R8_ENTRY };
+        cpu_physical_memory_write(0, tramp, sizeof(tramp));
+    }
+
+    {
+        const char *ml = getenv("R8_ML_BIN");
+
+        if (ml) {
+            gchar *buf = NULL;
+            gsize len = 0;
+
+            if (g_file_get_contents(ml, &buf, &len, NULL) && len > 0 &&
+                len <= 16 * 1024 * 1024) {
+                cpu_physical_memory_write(0x800000, buf, len);
+                fprintf(stderr, "[r8] ML loaded: %s (%zu bytes) @ 0x00800000\n",
+                        ml, (size_t)len);
+                g_free(buf);
+            } else {
+                fprintf(stderr, "[r8] ML load FAIL: %s\n", ml);
+            }
+        }
+    }
+
+    if (cs) {
+        /* R8_ML_SP: dat SP cho cpu0 truoc khi nhay vao ML.
+     * Tren may that Canon bootloader da set SP; QEMU thi chua ->
+     * autoexec.bin chay voi SP=0, push xuong 0xFFFFFFxx (khong phai RAM),
+     * pop {..,pc} lay rac -> pc=0. */
+    if (getenv("R8_ML_BIN")) {
+        ARM_CPU(cs)->env.regs[13] = 0x007F0000u;
+        if (getenv("R8_ML_SP")) {
+            ARM_CPU(cs)->env.regs[13] = strtoul(getenv("R8_ML_SP"), NULL, 0);
+        }
+        fprintf(stderr, "[r8] ML SP = 0x%08x\n",
+                (unsigned)ARM_CPU(cs)->env.regs[13]);
+    }
+    cpu_set_pc(cs, (getenv("R8_ML_BIN") && !getenv("R8_ML_JUMP_MS"))
+                    ? 0x800001u : R8_ENTRY);
+        /* SCTLR.TE=1: vector ngoai le chay Thumb (bang vector R8 la Thumb-2).
+         * TE=0 -> CPU doc 4 byte vector thanh 1 lenh ARM -> UNDEF loop. */
+        ARM_CPU(cs)->env.cp15.sctlr_el[1] |= (1u << 30);
+        fprintf(stderr, "[r8] cpu0 -> 0x%08x (Thumb, SCTLR.TE=1)\n",
+                (unsigned)R8_ENTRY);
+    }
+    /*
+     * CPU1: dat san PC/SP SAU qemu_devices_reset (neu dat truoc se bi xoa ve 0,
+     * khien CPU1 chay RAM rong 0x0.. roi vao vector ARM -> UNDEF loop).
+     * Giu halted=1 cho toi khi firmware ban SGI 12.
+     */
+    {
+        CPUState *c1 = qemu_get_cpu(1);
+        if (c1) {
+            cpu_set_pc(c1, R8_ENTRY);
+            ARM_CPU(c1)->env.cp15.sctlr_el[1] |= (1u << 30);
+            ARM_CPU(c1)->env.regs[13] = 0x2000;
+            c1->halted = 1;
+            fprintf(stderr, "[r8] cpu1 prepared -> 0x%08x (halted)\n",
+                    (unsigned)R8_ENTRY);
+        }
+        fprintf(stderr, "[r8] MPIDR: cpu0=0x%08x cpu1=0x%08x  idx0=%d idx1=%d\n",
+                cs ? (unsigned)ARM_CPU(cs)->mp_affinity : 0,
+                c1 ? (unsigned)ARM_CPU(c1)->mp_affinity : 0,
+                cs ? (int)cs->cpu_index : -1,
+                c1 ? (int)c1->cpu_index : -1);
+    }
+}
+
+/*
+ * =========================================================================
+ * Display: MARV / XIMR framebuffer reader
+ * =========================================================================
+ */
+#define R8_MARV_LAYER0      0x18AF8   /* _rgb_vram_info (ML R8 1.5.0): con tro struct MARV */
+#define R8_MARV_SIGNATURE   0x5652414D
+#define R8_FB_REFRESH_MS    33          /* ~30 Hz poll */
+
+static uint32_t r8_ldl(hwaddr addr)
+{
+    return address_space_ldl(&address_space_memory, addr,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static uint32_t r8_gfx_stride(uint32_t w)
+{
+    const char *env = g_getenv("R8_FB_STRIDE_WORDS");
+
+    if (env) {
+        return (uint32_t)atoi(env) * 4;
+    }
+    if (w <= 1024) {
+        return 1024 * 4;
+    }
+    if (w <= 2048) {
+        return 2048 * 4;
+    }
+    return w * 4;
+}
+
+static void r8_gfx_unmap_destroy(pixman_image_t *image, void *unused)
+{
+    void *data = pixman_image_get_data(image);
+    uint64_t size = (uint64_t)pixman_image_get_stride(image) *
+                    pixman_image_get_height(image);
+    cpu_physical_memory_unmap(data, size, 0, 0);
+}
+
+static void r8_gfx_refresh(void *opaque)
+{
+    R8GfxState *s = opaque;
+    uint32_t marv, bitmap, w, h;
+    {
+        static int ptrs_done;
+
+        /* R8_PTRS_PERIODIC: in moi 5s de thay dien bien cua _pXCM */
+        {
+            static int64_t last__;
+
+            if (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) - last__ > 5000) {
+                last__ = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+                ptrs_done = 0;
+            }
+        }
+        if (!ptrs_done && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 2500) {
+            uint32_t pXCM = r8_ldl(0x145950);
+            uint32_t vram = r8_ldl(0x18AF8);
+            uint32_t l0 = pXCM ? r8_ldl(pXCM + 0x1658) : 0;
+
+            ptrs_done = 1;
+            fprintf(stderr,
+                    "[r8] PTRS: _pXCM=0x%08x _rgb_vram_info=0x%08x "
+                    "DISPLAY_IS_ON=0x%08x layer0=0x%08x\n",
+                    (unsigned)pXCM, (unsigned)vram,
+                    (unsigned)r8_ldl(0x10340), (unsigned)l0);
+        }
+    }
+    {
+        static int64_t last;
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+        if (now - last > 2000) {
+            last = now;
+            fprintf(stderr,
+                    "[r8] gfxprobe t=%lld con=%p slot=0x%08x desc=0x%08x\n",
+                    (long long)now, (void *)s->con,
+                    (unsigned)r8_ldl(R8_MARV_LAYER0),
+                    (unsigned)r8_ldl(0x52D424));
+        }
+    }
+
+    if (!s->con) {
+        return;
+    }
+
+    marv = r8_ldl(R8_MARV_LAYER0);
+    /*
+     * 0x14B000 la O CHUA CON TRO (r6 doan). Tren R8, descriptor that nam o
+     * 0x0052D424 (tim thay bang quet RAM, xem R8_QEMU_BUILD_LOG.md muc 46).
+     * Neu o con tro khong hop le thi dung truc tiep descriptor do.
+     */
+    if (!marv || r8_ldl(marv) != R8_MARV_SIGNATURE) {
+        static int fallback = -1;
+
+        if (fallback < 0) {
+            const char *e = getenv("R8_MARV_ADDR");
+
+            fallback = e ? (int)strtoul(e, NULL, 0) : 0;   /* 0x52D424 la SAI (bang format string) */
+        }
+        if (fallback && r8_ldl(fallback) == R8_MARV_SIGNATURE) {
+            marv = fallback;
+        }
+    }
+    if (!marv || r8_ldl(marv) != R8_MARV_SIGNATURE) {
+        static int dbg;
+        if (dbg < 6 && qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 5000) {
+            dbg++;
+            fprintf(stderr,
+                    "[r8] gfx: slot(0x14b000)=0x%08x  desc(0x52d424)=0x%08x "
+                    "w1=0x%08x w2=0x%08x\n",
+                    (unsigned)r8_ldl(R8_MARV_LAYER0),
+                    (unsigned)r8_ldl(0x52D424),
+                    (unsigned)r8_ldl(0x52D428),
+                    (unsigned)r8_ldl(0x52D42C));
+        }
+        return;
+    }
+
+    bitmap = r8_ldl(marv + 0x04);
+    w = r8_ldl(marv + 0x1C);
+    h = r8_ldl(marv + 0x20);
+    if (!bitmap || w < 64 || h < 32 || w > 8192 || h > 8192) {
+        static int dumped;
+        if (!dumped) {
+            uint32_t d[16];
+            int i;
+
+            dumped = 1;
+            cpu_physical_memory_read(marv, d, sizeof(d));
+            fprintf(stderr, "[r8] MARVDESC @0x%08x:", (unsigned)marv);
+            for (i = 0; i < 16; i++) {
+                fprintf(stderr, " %08x", (unsigned)d[i]);
+            }
+            fprintf(stderr, "\n");
+        }
+        return;
+    }
+
+    {
+        uint32_t stride = r8_gfx_stride(w);
+        uint64_t size = (uint64_t)stride * (h - 1) + (uint64_t)w * 4;
+        uint64_t mapsize = size;
+        void *data = cpu_physical_memory_map(bitmap, &mapsize, false);
+        DisplaySurface *ds;
+
+        if (mapsize < size) {
+            cpu_physical_memory_unmap(data, mapsize, 0, 0);
+            return;
+        }
+
+        ds = qemu_create_displaysurface_from(w, h, PIXMAN_a8r8g8b8,
+                                             stride, data);
+        if (!ds) {
+            cpu_physical_memory_unmap(data, mapsize, 0, 0);
+            return;
+        }
+        pixman_image_set_destroy_function(ds->image,
+                                          r8_gfx_unmap_destroy, NULL);
+
+        if (s->last_bitmap != bitmap || s->last_w != w || s->last_h != h) {
+            fprintf(stderr,
+                    "[r8] display: MARV@0x%08x bitmap=0x%08x %ux%u "
+                    "stride=%u B\n",
+                    (unsigned)marv, (unsigned)bitmap, w, h, stride);
+            s->last_bitmap = bitmap;
+            s->last_w = w;
+            s->last_h = h;
+        }
+
+        dpy_gfx_replace_surface(s->con, ds);
+        dpy_gfx_update_full(s->con);
+    }
+}
+
+static void r8_gfx_invalidate(void *opaque)
+{
+}
+
+static void r8_gfx_tick(void *opaque)
+{
+    R8GfxState *s = opaque;
+    static int n;
+
+    if (n < 5) {
+        n++;
+        fprintf(stderr, "[r8] gfx_tick #%d tai %" PRId64 " ms\n",
+                n, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+    }
+    r8_gfx_refresh(opaque);
+    /* BUG cu: khong re-arm -> refresh chi chay 1 lan luc ~33ms, truoc khi
+     * descriptor MARV ton tai, va khong bao gio chay lai. */
+    if (s->timer) {
+        timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                  R8_FB_REFRESH_MS);
+    }
+}
+
+static const GraphicHwOps r8_gfx_ops = {
+    .invalidate = r8_gfx_invalidate,
+    .gfx_update = r8_gfx_refresh,
+};
+
+/*
+ * =========================================================================
+ * Machine
+ * =========================================================================
+ */
+static void r8_machine_init(MachineState *machine)
+{
+    R8MachineState *s = CANON_R8(machine);
+    MemoryRegion *sysmem = get_system_memory();
+    Object *cpuobj;
+    CPUState *cpu0;
+    CPUState *cpu1;
+    Chardev *chr;
+    DeviceState *uart;
+
+    fprintf(stderr,
+        "\n[r8] === Canon EOS R8 (DIGIC X, dual Cortex-A9) ===\n"
+        "[r8] RAM  1 GB @ 0x%08x + 2 GB @ 0x%08x\n"
+        "[r8] GIC  custom shim @ 0x%08x (DIGIC X layout)\n"
+        "[r8] flash 96 MB @ 0x%08x\n"
+        "[r8] entry 0x%08x\n",
+        (unsigned)R8_RAM_BASE, (unsigned)R8_UCRAM_BASE,
+        (unsigned)R8_GIC_BASE, (unsigned)R8_FLASH_BASE,
+        (unsigned)R8_ENTRY);
+
+    /*
+     * CPUs: dual Cortex-A9.  Core 2 starts powered-off; the firmware
+     * releases it by firing GIC SGI 12 (caught by the GIC shim).
+     */
+    cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a9"));
+    object_property_set_bool(cpuobj, "has_el3", false, &error_fatal);
+    if (object_property_find(cpuobj, "has_el2")) {
+        object_property_set_bool(cpuobj, "has_el2", false, &error_fatal);
+    }
+    qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+
+    cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a9"));
+    object_property_set_bool(cpuobj, "has_el3", false, &error_fatal);
+    if (object_property_find(cpuobj, "has_el2")) {
+        object_property_set_bool(cpuobj, "has_el2", false, &error_fatal);
+    }
+    object_property_set_bool(cpuobj, "start-powered-off", true, &error_fatal);
+    qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+
+    cpu0 = qemu_get_cpu(0);
+    cpu1 = qemu_get_cpu(1);
+
+    /*
+     * DIGIC X GIC shim (custom, non-standard layout).
+     */
+    s->gic.cpu[0] = cpu0;
+    s->gic.cpu[1] = cpu1;
+    s->gic.nirq[0] = qdev_get_gpio_in(DEVICE(cpu0), ARM_CPU_IRQ);
+    s->gic.nirq[1] = qdev_get_gpio_in(DEVICE(cpu1), ARM_CPU_IRQ);
+    s->gic.pmr[0] = s->gic.pmr[1] = 0xFF;
+    r8_gic_global = &s->gic;
+    if (getenv("R8_FORCE_CTR")) {
+        /* Thi nghiem: bat CPU interface tu dau, de xem viec BAT GIC co phai
+         * nguyen nhan panic khi ROM da vá (skip GIC-init). */
+        s->gic.ctr[0] = s->gic.ctr[1] = 1;
+        fprintf(stderr, "[r8] R8_FORCE_CTR -> CTR=1 tu dau\n");
+    }
+    memory_region_init_io(&s->gic.mr, NULL, &r8_gic_ops, &s->gic,
+                          "r8.gic", R8_GIC_SIZE);
+
+    /* R8 debug UART @ 0xC0800000 (xem dinh nghia o tren) */
+    memory_region_init_io(&r8_dbguart_mr, NULL, &r8_dbguart_ops, NULL,
+                          "r8.uart", 0x1000);
+    memory_region_add_subregion(sysmem, R8_DBGUART_BASE, &r8_dbguart_mr);
+    fprintf(stderr, "[r8] debug uart @ 0x%08x (data +0x00, status +0x14)\n",
+            (unsigned)R8_DBGUART_BASE);
+    r8_pc_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, r8_pc_tick, s);
+    timer_mod(r8_pc_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2000);
+
+    /* Timer IRQ that (R8_TICK_IRQ=n) de bom interrupt dinh ky vao GIC */
+    {
+        const char *e = getenv("R8_TICK_IRQ");
+        if (e) {
+            r8_tick_irq = atoi(e);
+            r8_tick_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, r8_tick, s);
+            timer_mod(r8_tick_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+            fprintf(stderr, "[r8] tick IRQ %d moi 1ms\n", r8_tick_irq);
+        }
+    }
+
+    /* R8 INTC phu @ 0xD2310000 (vung 64 KB, xem dinh nghia o tren) */
+    memory_region_init_io(&r8_intc_mr, NULL, &r8_intc_ops, NULL,
+                          "r8.intc", 0x10000);
+    memory_region_init_io(&r8_memif_mr, NULL, &r8_memif_ops, NULL,
+                          "r8.memif", 0x30);
+    memory_region_add_subregion(sysmem, 0xD2044080, &r8_memif_mr);
+    if (getenv("R8_XIMR_PROBE")) {
+        memory_region_init_io(&r8_ximr_mr, NULL, &r8_ximr_ops, NULL,
+                              "r8.ximr", 0x1000);
+        memory_region_add_subregion(sysmem, 0xD0060000, &r8_ximr_mr);
+        fprintf(stderr, "[r8] XIMR probe @0xD0060000\n");
+    }
+    if (getenv("R8_SRAM_PROBE")) {
+        memory_region_init_io(&r8_sramp_mr, NULL, &r8_sramp_ops, NULL,
+                              "r8.sramprobe", 0x200000);
+        memory_region_add_subregion(sysmem, 0xBFE00000, &r8_sramp_mr);
+        fprintf(stderr, "[r8] SRAM probe @0xBFE00000\n");
+    }
+    memory_region_add_subregion(sysmem, R8_INTC_BASE, &r8_intc_mr);
+    fprintf(stderr, "[r8] intc @ 0x%08x (msg +0xA010, ctrl +0xA200)\n",
+            (unsigned)R8_INTC_BASE);
+    /*
+     * Firmware cung doc INTC tai 0xD231A000 (thay trong TRACE: RD 0xd231a000
+     * tra 0 -> IRQ handler khong tim duoc nguon -> safe loop). Map them alias.
+     */
+    {
+        static MemoryRegion r8_intc_mr_alias;
+
+        memory_region_init_io(&r8_intc_mr_alias, NULL, &r8_intc_ops, NULL,
+                              "r8.intc.alias", 0x10000);
+        memory_region_add_subregion(sysmem, 0xD231A000, &r8_intc_mr_alias);
+        fprintf(stderr, "[r8] intc alias @ 0xD231A000\n");
+    }
+
+    /* Bat Marius tick (mac dinh SPI 32, doi bang R8_INTC_TICK=<irq>) */
+    {
+        const char *e = getenv("R8_INTC_TICK");
+        if (e) {
+            r8_intc_tick_irq = atoi(e);
+        }
+        if (r8_intc_tick_irq >= 0) {
+            r8_intc_gic = &s->gic;
+            {
+                const char *d = getenv("R8_INTC_TICK_DELAY");
+                const char *m = getenv("R8_INTC_TICK_MS");
+                int delay = d ? atoi(d) : 500;
+
+                if (m) {
+                    r8_intc_tick_ms = atoi(m);
+                    if (r8_intc_tick_ms < 1) {
+                        r8_intc_tick_ms = 1;
+                    }
+                }
+
+                r8_intc_tick_start = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL)
+                                     + delay;
+            }
+            r8_intc_tick_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                              r8_intc_tick, NULL);
+            timer_mod(r8_intc_tick_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+            fprintf(stderr, "[r8] Marius tick -> GIC SPI %d moi 1ms\n",
+                    r8_intc_tick_irq);
+        }
+    }
+
+    /* R8 timer block @ 0xC0210000 (16 kenh, stride 0x100) */
+    memory_region_init_io(&r8_timer2_mr, NULL, &r8_timer2_ops, NULL,
+                          "r8.timer2", R8_TIMER2_CHANS * R8_TIMER2_STRIDE);
+    memory_region_add_subregion(sysmem, R8_TIMER_BASE, &r8_timer2_mr);
+    fprintf(stderr, "[r8] timer @ 0x%08x (%d kenh)\n",
+            (unsigned)R8_TIMER_BASE, R8_TIMER2_CHANS);
+
+    /* R8 MPU mailbox @ 0xDEF00000 (thay 5 poke cua harness) */
+    memory_region_init_io(&r8_mpu_mr, NULL, &r8_mpu_ops, NULL,
+                          "r8.mpu", 0x100);
+    memory_region_add_subregion(sysmem, R8_MPU_BASE, &r8_mpu_mr);
+    fprintf(stderr, "[r8] mpu mailbox @ 0x%08x (bit4 dao moi lan doc)\n",
+            (unsigned)R8_MPU_BASE);
+    /* mapped after the MMIO stub (below) so it wins disambiguation */
+    fprintf(stderr, "[r8] GIC shim @ 0x%08x (IAR@+0x10C EOIR@+0x110 "
+            "SGIR@+0x1F00)\n", (unsigned)R8_GIC_BASE);
+
+    /* PL011 UART @ 0xBF002000 (primary debug console, best-guess base). */
+    uart = qdev_new(TYPE_PL011);
+    chr = serial_hd(0);
+    if (!chr) {
+        chr = qemu_chr_new("r8-uart0", "pty", NULL);
+    }
+    if (chr) {
+        qdev_prop_set_chr(uart, "chardev", chr);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    s->uart = uart;
+    /* mapped after the MMIO stub (below) so it wins disambiguation */
+    fprintf(stderr, "[r8] UART @ 0x%08x\n", (unsigned)R8_UART_BASE);
+
+    /*
+     * DRAM: 1 GB first window + 2 GB second window.
+     */
+    memory_region_add_subregion(sysmem, R8_RAM_BASE, machine->ram);
+
+    /*
+     * R8_RAM_ALIAS: theo DIGIC X IBus & Memory Guide (R8 1.4.0):
+     *   0x00000000-0x3FFFFFFF = RAM cached
+     *   0x40000000-0x7FFFFFFF = CUNG RAM do, alias UNCACHED
+     *   0x80000000-0xBFFFFFFF = them RAM (nua sau moi channel), uncached
+     * Truoc day ta map 0x40000000 la 2GB RAM RIENG -> sai (firmware ghi qua
+     * dia chi uncached roi doc qua cached se thay du lieu khac nhau).
+     */
+    memory_region_init_alias(&r8_ram_alias, NULL, "r8.ram_uncached",
+                             machine->ram, 0, R8_RAM_SIZE);
+    memory_region_add_subregion(sysmem, 0x40000000, &r8_ram_alias);
+
+    memory_region_init_ram(&s->ucr, NULL, "r8.ucram", (uint64_t)1 * GiB,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, 0x80000000, &s->ucr);
+
+    /*
+     * Internal flash: gang100 (64 MB) + gang200 (32 MB).
+     */
+    memory_region_init_ram(&s->flash0, NULL, "r8.flash0", R8_GANG100_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, R8_FLASH_BASE, &s->flash0);
+
+    memory_region_init_ram(&s->flash1, NULL, "r8.flash1", R8_GANG200_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, R8_GANG200_BASE, &s->flash1);
+
+    if (!qtest_enabled()) {
+        char *fn = qemu_find_file(QEMU_FILE_TYPE_BIOS, "gang100.bin");
+        if (fn) {
+            int64_t sz = load_image_targphys(fn, R8_FLASH_BASE,
+                                             R8_GANG100_SIZE);
+            if (sz < 0) {
+                fprintf(stderr, "[r8] ERROR: failed to load gang100.bin\n");
+            } else {
+                fprintf(stderr, "[r8] gang100: %ld bytes @ 0x%08x\n",
+                        (long)sz, (unsigned)R8_FLASH_BASE);
+            }
+            g_free(fn);
+        } else {
+            fprintf(stderr, "[r8] WARNING: gang100.bin not found\n");
+        }
+
+        fn = qemu_find_file(QEMU_FILE_TYPE_BIOS, "gang200.bin");
+        if (fn) {
+            int64_t sz = load_image_targphys(fn, R8_GANG200_BASE,
+                                             R8_GANG200_SIZE);
+            if (sz < 0) {
+                fprintf(stderr, "[r8] ERROR: failed to load gang200.bin\n");
+            } else {
+                fprintf(stderr, "[r8] gang200: %ld bytes @ 0x%08x\n",
+                        (long)sz, (unsigned)R8_GANG200_BASE);
+            }
+            g_free(fn);
+        } else {
+            fprintf(stderr, "[r8] WARNING: gang200.bin not found\n");
+        }
+    }
+
+    /*
+     * 512 MB MMIO window: logging stub for everything not modelled yet.
+     * Lower priority than the real devices (GIC/UART/LED/power) so they win.
+     */
+    {
+        R8StubInfo *info = g_new0(R8StubInfo, 1);
+        info->name = "mmio";
+        info->base = R8_MMIO_BASE;
+        memory_region_init_io(&s->mmio, NULL, &r8_stub_ops, info,
+                              "r8.mmio", R8_MMIO_SIZE);
+    }
+    memory_region_add_subregion(sysmem, R8_MMIO_BASE, &s->mmio);
+
+    /*
+     * Real MMIO devices are mapped AFTER the stub so they win QEMU's
+     * disambiguation (equal priority -> newest-added wins).
+     */
+    memory_region_add_subregion(sysmem, R8_GIC_BASE, &s->gic.mr);
+    sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, R8_UART_BASE);
+
+    /*
+     * Power/clock block; 0x4FA0 mailbox releases core 2 (fallback path).
+     */
+    {
+        R8StubInfo *info = g_new0(R8StubInfo, 1);
+        info->name = "power";
+        info->base = R8_POWER_BASE;
+        info->wake_secondary = true;
+        info->gic = &s->gic;
+        memory_region_init_io(&s->power, NULL, &r8_stub_ops, info,
+                              "r8.power", R8_POWER_SIZE);
+
+        uint8_t *p;
+        int i;
+
+        memory_region_init_ram(&s->pwrsleep, NULL, "r8.pwrsleep",
+                               0x10000, &error_fatal);
+    /* R8_IRQ_STACK_RAM: IRQ stack [0x1014] = 0xDFFC6000 (full-descending)
+     * nam trong vung power (device). Neu khong phai RAM thi push bi nuot. */
+    {
+        static MemoryRegion r8_irqstk;
+
+        memory_region_init_ram(&r8_irqstk, NULL, "r8.irqstack", 0x2000,
+                               &error_fatal);
+        memory_region_add_subregion_overlap(sysmem, 0xDFFC5000, &r8_irqstk, 1);
+        fprintf(stderr, "[r8] IRQ stack RAM @0xDFFC5000..0xDFFC6FFF\n");
+    }
+        p = memory_region_get_ram_ptr(&s->pwrsleep);
+        for (i = 0; i < 0x8000; i++) {
+            p[2 * i] = 0x70;
+            p[2 * i + 1] = 0x47;
+        }
+        memory_region_add_subregion(&s->power, 0x7000, &s->pwrsleep);
+    }
+    memory_region_add_subregion(sysmem, R8_POWER_BASE, &s->power);
+
+    /*
+     * Status/LED GPIO (Magic Lantern verified: 0x24D0002 on, 0x24C0003 off).
+     */
+    {
+        R8StubInfo *info = g_new0(R8StubInfo, 1);
+        info->name = "led";
+        info->base = R8_LED_BASE;
+        memory_region_init_io(&s->led, NULL, &r8_stub_ops, info, "r8.led",
+                              0x40);
+    }
+    memory_region_add_subregion(sysmem, R8_LED_BASE, &s->led);
+
+    /*
+     * Battery/temperature parameter block (verified hardware address):
+     * 0x11D28C = battery mV, 0x11D290 = temperature (C).
+     */
+    {
+        uint32_t mv = 7400, temp = 25;
+        address_space_stl(&address_space_memory, 0x11D28C, mv,
+                          MEMTXATTRS_UNSPECIFIED, NULL);
+        address_space_stl(&address_space_memory, 0x11D290, temp,
+                          MEMTXATTRS_UNSPECIFIED, NULL);
+        fprintf(stderr, "[r8] battery: 7400 mV / 25 C @ 0x0011d28c\n");
+    }
+
+    /*
+     * Display: poll the DryOS MARV descriptor (~30 Hz) and render the GUI.
+     */
+    s->gfx.con = graphic_console_init(NULL, 0, &r8_gfx_ops, &s->gfx);
+    s->gfx.timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, r8_gfx_tick, &s->gfx);
+    timer_mod(s->gfx.timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+              R8_FB_REFRESH_MS);
+    fprintf(stderr, "[r8] display: MARV reader @ 0x%08x (~30Hz)\n",
+            (unsigned)R8_MARV_LAYER0);
+}
+
+static void r8_machine_class_init(ObjectClass *oc, void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Canon EOS R8 (DIGIC X, dual Cortex-A9)";
+    mc->init = r8_machine_init;
+    mc->reset = r8_reset;
+    mc->max_cpus = 2;
+    mc->default_cpus = 2;
+    mc->ignore_memory_transaction_failures = true;
+    mc->default_ram_size = R8_RAM_SIZE;
+    mc->default_ram_id = "r8.ram";
+}
+
+static const TypeInfo r8_machine_type = {
+    .name = TYPE_CANON_R8,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(R8MachineState),
+    .class_init = r8_machine_class_init,
+};
+
+static void r8_machine_register_types(void)
+{
+    type_register_static(&r8_machine_type);
+}
+
+type_init(r8_machine_register_types)
