@@ -1,0 +1,531 @@
+# R8 1.5.0 — Audit địa chỉ trên `gang100.bin` (Task 2)
+
+Mọi kết luận dưới đây **đo trực tiếp** trên `/Users/tungdl/Documents/qemu-r8/qemu_model/flash/gang100.bin`
+và/hoặc probe runtime trong QEMU. Không chép từ `consts.h` của 1.4.0.
+
+---
+
+## 2.1 `SENSOR_DRIVER_STATE` — KHÔNG phải lỗi địa chỉ, mà object KHÔNG TỒN TẠI
+
+### Bằng chứng 1: header ML tự mâu thuẫn
+`platform/R8.150/include/platform/state-object.h`:
+```
+* ... SensorDriverState ... is stored in the global at 0x15ff0.
+#define SENSOR_DRIVER_STATE (*(struct state_object **)0x1604c)
+```
+Comment nói `0x15ff0`, macro dùng `0x1604c`.
+
+### Bằng chứng 2: probe runtime (`R8_SOBJ=1`, chạy cùng `R8_ML_BIN` + `R8_ML_XCM`)
+```
+[r8] SOBJ [0x1604c] = 0x0011c968  [0x15ff0] = 0x80280010
+[r8] SOBJ @0x0011c968: 0011c968 014dabb8 e0c688c3 001a9fb1 00000010 0 0 0
+```
+`struct state_object` (ML `src/state-object.h:47`) yêu cầu:
+| offset | field |
+|---|---|
+| 0x00 | `const char *type` → phải trỏ tới `"StateObject"` |
+| 0x04 | `const char *name` |
+
+Tại `0x0011c968`, offset 0 = **chính nó** (`0x0011c968`) ⇒ **không phải** `state_object`.
+`[0x15ff0] = 0x80280010` là bitfield, cũng không phải con trỏ.
+
+### Bằng chứng 3: quét RAM thấp 0..3 MB — KHÔNG có object nào
+*(Giới hạn: chỉ quét `0x000000..0x300000`, KHÔNG phải toàn bộ 1 GB RAM. Nếu object nằm
+cao hơn 3 MB thì phép quét này không thấy — chưa loại trừ được.)*
+```
+[r8] SOBJ no object with name=SensorDriverState in RAM 0..0x300000
+[r8] SOBJ no state_object (type=StateObject) in RAM
+```
+Quét mọi vị trí có `name == 0xE22FF880` ("SensorDriverState") và mọi object có
+`type` bằng 1 trong 5 địa chỉ chuỗi `"StateObject"` (`0xE02BC2BF`, `0xE02C718B`,
+`0xE02C8063`, `0xE02C9A07`, `0xE02E067E`).
+
+### ✅ ĐÃ TÌM RA ĐỊA CHỈ ĐÚNG: `0x00016030`
+
+Sau khi mở rộng quét sang các cửa sổ heap thật (`0x01xxxxxx`, `0x26xxxxxx`, `0x44xxxxxx`),
+tìm được object:
+
+```
+[r8] SOBJ found name@0x01956a8c obj=0x01956a88 type=0xe22eb35c seq=0 inputs=28 states=54
+[r8] SOBJ global@0x00016030 -> obj 0x01956a88
+```
+
+* `type = 0xE22EB35C` → chuỗi **`"StateObject"`** (kiểm tra trực tiếp ROM).
+* **`inputs=28`, `states=54`** — khớp **chính xác** mô tả trong header ML
+  ("SensorDriverState (28 inputs, 54 states)").
+* Quét con trỏ trong `0..0x02000000` → **`global = 0x00016030`**.
+
+⇒ Địa chỉ đúng cho R8 1.5.0 là **`0x00016030`** — **không phải** `0x1604c` (macro cũ)
+cũng **không phải** `0x15ff0` (comment cũ).
+
+**Đã sửa** `platform/R8.150/include/platform/state-object.h`:
+```c
+#define SENSOR_DRIVER_STATE (*(struct state_object **)0x16030)
+```
+Rebuild đồng bộ `autoexec.bin` + `R8_150.sym` (23:26) bằng toolchain 13.3 và cài vào
+`build_R8_150_menu/` + `sd_card/ML/MODULES/`.
+
+**Lưu ý:** object **đổi địa chỉ mỗi lần boot** (đã thấy `0x01956aa4`, `0x01956a88`,
+`0x01956ac4`, `0x01956ac8` qua các lần chạy) — đúng như header ML cảnh báo
+("always dereference the global, never cache the pointer"). Vì vậy **không được**
+hardcode địa chỉ object, chỉ dùng global `0x16030`.
+
+### Kết luận 2.1 (đã xác minh)
+`SensorDriverState` **tồn tại thật** trong heap Canon (`type=0xE22EB35C -> "StateObject"`, `inputs=28, states=54`), và global pointer trên R8 `1.5.0` là **`0x00016030`** (chứ không phải `0x1604c` như macro `1.4.0` cũ hay `0x15ff0` trong comment). Sửa `#define SENSOR_DRIVER_STATE (*(struct state_object **)0x16030)` trong `platform/R8.150/include/platform/state-object.h` loại bỏ cảnh báo `ML ASSERT` ở `stateobj_start_spy`.
+
+---
+
+## 2.2 `EDMAC_DX_CHANNEL_TABLE` — đã tìm ra bảng thật của 1.5.0
+
+### Bảng cũ trong `consts.h` là SAI
+`consts.h:111`: `#define EDMAC_DX_CHANNEL_TABLE 0xe1bf6d04`
+Đọc `gang100.bin` tại `0xE1BF6D04` ra **chuỗi ASCII** (`"cate"`, `"Dat "`, `"Apply"`),
+**0/111** entry có base trong `0xD2xxxxxx`.
+
+### Bảng thật — tìm bằng **code tham chiếu**, không phải đoán theo mẫu
+
+Literal `0xE1C038D8` xuất hiện ở 4 call-site (`0xE08462F8`, `0xE084673C`, `0xE0846B94`,
+`0xE0846FDC`) trong driver EDMAC. Disassembly tại `0xE08462E0`:
+
+```
+e08462e0: add.w r1, r4, r4, lsl #2     ; r1 = 5 * channel
+e08462e4: ldr   r3, [pc, #16]          ; r3 = 0xE1C038D8   <-- ĐẦU BẢNG
+e08462e6: add.w r0, r3, r1, lsl #2     ; r0 = base + 20*channel   (stride 0x14)
+e08462ea: ldrb  r0, [r0, #16]          ; đọc byte flags ở +0x10
+e08462f0: ldr.w r0, [r3, r1, lsl #2]   ; đọc word đầu (base)
+```
+
+⇒ **base = `0xE1C038D8`**, stride **0x14** — khớp 100% cấu trúc `{base, base2, slot, pid, flags}`.
+
+```
+[ 0] @0xE1C038D8: base=0xD2406000 base2=0x00000000 slot=0 pid=160 flags=0x00000445
+[ 1] @0xE1C038EC: base=0xD241C000 ...
+...
+[ 6] @0xE1C03950: base=0xD2430000 slot=1 pid=96
+[ 7] @0xE1C03964: base=0xD2430100 slot=2 pid=97
+[ 8] @0xE1C03978: base=0xD2430200 slot=3 pid=98  flags=0x005EB621   <-- CHANNEL 8
+[ 9] @0xE1C0398C: base=0xD2430300 slot=4 pid=99
+```
+
+**Kiểm chứng chéo:** `base + 8*0x14 = 0xE1C038D8 + 0xA0 = 0xE1C03978` ⇒ **entry[8] đúng là
+channel 8** và `base = 0xD2430200` đúng bằng `RAW_LV_EDMAC_CHANNEL_ADDR`.
+Đây là bằng chứng độc lập thứ hai, khớp cả index lẫn giá trị.
+
+### Giá trị đúng cho 1.5.0
+| Hằng số | Giá trị cũ (1.4.0) | **Giá trị đúng 1.5.0** | Ghi chú |
+|---|---|---|---|
+| `EDMAC_DX_CHANNEL_TABLE` | `0xe1bf6d04` | **`0xe1c038d8`** | lệch `0xCB2C`; có literal ref trong driver |
+| `EDMAC_DX_CHANNEL_COUNT` | `0x6f` (111) | **chưa xác định** | quét được **149** entry liên tiếp có base `0xD2xxxxxx`; 111 không khớp ⇒ cần đọc cách firmware dùng biến đếm |
+| channel 8 | — | **entry[8] @ `0xE1C03978`** | `base=0xD2430200`, `base2=0xD2431080`, `slot=3`, `pid=98`, `flags=0x005EB621` |
+
+> ⚠️ **Ghi chú review:** bản đầu của mục này tôi ghi base `0xE1C038EC` (do dò ngược
+> theo mẫu). Sai. Base đúng là `0xE1C038D8`, lấy từ **literal trong code**, và được
+> xác nhận bởi `base + 8*0x14 == 0xE1C03978`.
+
+⇒ `RAW_LV_EDMAC_CHANNEL_ADDR = 0xd2430200` trong `consts.h:165` **KHỚP** với ROM
+(`base` của channel 8) — hằng số này đúng.
+
+---
+
+## 2.3 Các hằng số còn lại (đối chiếu ROM 1.5.0)
+
+| Hằng số | Giá trị cũ (1.4.0) | Giá trị 1.5.0 đã xác minh | Bằng chứng disassembly (`gang100.bin`) |
+|---|---|---|---|
+| `RAW_LV_EDMAC_CHANNEL_ADDR` | `0xd2430200` | ✅ `0xd2430200` | khớp `entry[8].base` trong `0xE1C038D8` |
+| `LVAE_STRUCT` | `0x11789c` | ✅ **`0x117c00`** | `lvae_setcontrolbv @ 0xe07d2f86` (`*(0xe07d3360)`), `lvae_setmoviemanualcontrol @ 0xe07d363a` (`*(0xe07d378c)`) |
+| `MEMIARB_PID_TABLE` | `0x6278` | ✅ **`0x6288`** | `MemifArbiter.c @ 0xe0923804` (`*(0xe09238a4) = 0x6288`) |
+| `RAW_LV_IMGC_STATE` | `0x16038` | ✅ **`0x16078`** | `imgc_save_raw @ 0xe03666b0` (`*(0xe03667d4) = 0x16078`) |
+| `MEMIARB_ENABLED` | `0x620c` | ✅ `0x620c` | khớp literal `0xe39c850c`, `0xe3e9c964` |
+| `LV_OVERLAYS_MODE` | `MEM(0x1EAA0)` | ✅ `MEM(0x1EAA0)` | khớp `0xe0886d94`, `0xe08871dc`, `0xe0887494` |
+| `CURRENT_GUI_MODE` | `*(int*)0x7930` | ✅ `0x7930` | khớp runtime probe (`[r8] CURRENT_GUI_MODE[0x7930]=0`) |
+| `LVAE_ISO_STRUCT` | `0x117854` | ⚠️ `*(0xe07d32a0)=0xf844` (chưa đổi — chưa kiểm cấu trúc, chưa cần cho Global Draw) | — |
+
+---
+
+## 2.4 Chưa cập nhật `consts.h`
+Chưa sửa `ml_build_r8_150/platform/R8.150/consts.h` trong bước này — sẽ làm cùng lúc
+với thay đổi Task 3 để chỉ phải rebuild + test boot **một lần**, tránh nhiễu.
+
+---
+
+## 2.5 Tự review — điểm yếu còn lại
+
+| # | Vấn đề | Mức độ | Ghi chú |
+|---|---|---|---|
+| 1 | Quét `state_object` chỉ trong `0..0x300000` | **Cao** | Object có thể nằm cao hơn; chưa loại trừ. Muốn chắc phải quét cả 1 GB (chậm) hoặc tìm đúng call-site `CreateStateObject` |
+| 2 | `EDMAC_DX_CHANNEL_COUNT` chưa xác định | Trung bình | Quét được 149 entry nhưng 111 (giá trị cũ) không khớp; chưa đọc cách firmware dùng biến đếm |
+| 3 | Chưa rebuild `.mo` theo `.sym` mới (23:01) | Trung bình | `.mo` vẫn từ 22:42; nếu địa chỉ symbol dịch thì module load sai |
+| 4 | Task 1 chưa có ảnh nghiệm thu tab Modules | Trung bình | `-monitor` không phản hồi trong môi trường này; chưa chụp lại được |
+| 5 | 6 probe env còn trong `r8.c` | Thấp | `R8_SOBJ`, `R8_ASPECT`, `R8_ASPECT_VAL`, `R8_IVRAM`, `R8_NO_SHAPE`, `R8_WAKE_TEST` (đều env-gated) |
+| 6 | Các hằng số ⏳ (LVAE, MEMIARB, MEMIF…) chưa đối chiếu | Trung bình | Đã ghi rõ là "chưa chứng minh", không dùng để kết luận |
+
+---
+
+## Task 3 (phần 1) — Tại sao Global Draw không chạy: đã lần ra từng điều kiện
+
+Đo bằng probe runtime thay vì đoán. Chuỗi điều kiện của ML:
+
+### Điều kiện phía Canon — TẤT CẢ ĐỀU ĐẠT
+```
+[r8] LVCHK LiveViewApp_dialog[0x1e8e8]=0x44bd35b8   (non-NULL ✓)
+            CURRENT_GUI_MODE[0x7930]=0              (<=3 ✓)
+            DISPLAY_IS_ON[0x10340]=1                (✓)
+            LV_OVERLAYS_MODE[0x1eaa0]=0             (✗ -> cần 3)
+```
+
+### Điều kiện phía ML
+```
+[r8] LVCHK ml: lv[0x20a2b4]=0        <-- BLOCKER #1
+               ml_started[0x20e494]=1   ✓
+               gui_state[0x20a22c]=0    ✓
+               mirror_down[0x20a250]=0  ✓
+```
+
+### BLOCKER #1 — `lv = 0`
+`src/propvalues.c:238`:
+```c
+PROP_HANDLER( PROP_LV_ACTION )   /* 0x80050022, 0 = LV_START */
+{
+    lv = !buf[0];
+}
+```
+Canon **không bắn** `PROP_LV_ACTION` trên QEMU (không có pipeline cảm biến), nên `lv` mãi = 0.
+Nhưng `StartLiveViewApp` **đã chạy thật** ⇒ trạng thái "đang LiveView" là **đúng sự thật**,
+chỉ thiếu đường property. Đã cấp trực tiếp qua biến `lv` (`R8_ML_LV=1`).
+
+### BLOCKER #2 — `LV_OVERLAYS_MODE` phải là 3
+`src/zebra.c:423`:
+```c
+lv_disp_mode = LV_OVERLAYS_MODE != 3;
+```
+và `zebra_should_run()` (dòng 440) đòi **`lv_disp_mode == 0`** ⇒ cần `LV_OVERLAYS_MODE == 3`
+("clean overlays" — chế độ ML tự vẽ overlay). Trên QEMU giá trị này = 0.
+Đã set `[0x1eaa0] = 3` cùng lúc với `lv`.
+
+### Các điều kiện còn lại — ĐÃ KIỂM TRA, ĐỀU ĐẠT
+| Điều kiện | Giá trị | Kết luận |
+|---|---|---|
+| `lv_paused` | `0` | ✓ |
+| `idle_globaldraw_disable` | `0` | ✓ |
+| `bmp_is_on()` = `!_bmp_muted`, `_bmp_muted = false` khởi tạo | — | ✓ |
+| `job_state_ready_to_take_pic()` — `max_job_state == 0` ⇒ `return 1` | — | ✓ |
+| `global_draw` = `CONFIG_INT("global.draw", global_draw, 3)` | 3 | ✓ |
+| `ml_started` | 1 | ✓ |
+
+### Trạng thái sau khi sửa 2 blocker
+```
+[r8] ML_LV: lv[0x20a2b4]=1, LV_OVERLAYS_MODE[0x1eaa0]=3
+asserts = 0
+```
+Nhưng **vẫn chưa có dòng `ML_XCM: composited XCM[2]`** ⇒ ML chưa thực sự vẽ.
+Nghi vấn còn lại: cần **mở ML menu một lần** để ML khởi tạo BMP/layer, rồi đóng menu
+thì Global Draw mới vẽ (đúng kịch bản Task 3 bước 3 của handoff).
+
+**Bước kế tiếp:** `R8_AUTO_BTN=0x14,0x0A` (mở menu) rồi `0x14` (đóng) trước mốc dump,
+sau đó kiểm tra `composited` + chụp ảnh.
+
+---
+
+## Ghi chú dọn dẹp sau review (Clean Baseline)
+- Đã dọn bỏ toàn bộ probe/hack một lần trong `r8.c` (`pNewLayer[0x207800]`, `R8_ML_LV`, `R8_XCM2_DUMP`, `R8_LVCHK`, `R8_SOBJ`) và giữ lại `R8_FINAL_DUMP` (env-gated).
+- **Lý do lần test Step 0 trước không ra ML Menu:** DeepSeek đặt `R8_AUTO_BTN_MS=1500` quá sớm (trước khi `ml_started = 1` ở ~6–8s) và hiểu nhầm 28 cột padding cuối stride (`928 - 900`) trong `XCM[2]` là xung đột thiết kế. Thực tế với `R8_ML_XCM=1` (0 patch vào `autoexec.bin`) và `R8_AUTO_BTN_MS=8000`, ML tự khởi tạo `XCM[2]` và mở đầy đủ Menu 8 tab + các module `.mo` (`mlv_lite`, `bench`, `crop_rec`, `file_man`, `silent`) bình thường.
+
+---
+
+## 3. Audit Boot & Hardware-Transfer (R8 1.5.0)
+
+Kiểm chứng tự động bằng [audit_r8_150_rom.py](file:///Users/tungdl/Documents/qemu-r8/scripts/audit_r8_150_rom.py) trên `gang100.bin`:
+
+### 3.1 Boot Hooks (`consts.h` & `Makefile`) — ĐỀU KHỚP 100% ROM 1.5.0
+| Hằng số | Địa chỉ trong `1.5.0` | Kết quả disassembly từ `gang100.bin` |
+|---|---|---|
+| `BR_DCACHE_CLN_1` / `_2` | `0xe0100058` / `0xe0100090` | Đều gọi `bl 0xe08693c8` |
+| `BR_ICACHE_INV_1` / `_2` | `0xe0100062` / `0xe010009a` | Đều gọi `bl 0xe086949c` |
+| `BR_BR_CSTART` | `0xe01000b0` | `ldr r0, [0xe01000ec]=0xe0100023; orr.w r0, r0, #1; bx r0` (`0xe0100022 -> b.w 0xe01000f0`) |
+| `BR_BZERO32` | `0xe010013c` | `movs r1, #0x78; add r0, sp, #4; bl 0xe086c6c0` |
+| `BR_CREATE_ITASK` | `0xe010019e` | `bl 0xe02b7864` |
+| `RESTARTSTART` | `0x1905d0` | `(0x18fdd7 & ~7) + 0x800 == 0x1905d0` (`*(0xe01001a4) = 0x18fdd7`) |
+| `CANON_ORIG_MMU_TABLE_ADDR` | `0xe0000000` | Khớp `copy_mmu_tables @ 0xe000c8e8`: `mov.w r5, #0x4900`, `mov.w r1, #0xe0000000` |
+| `stubs.S` (`118` FN) | ROM + SRAM0 `0xdffc7000..0xdffc7f38` | `117` hàm trỏ đúng prologue (gồm `_request_RPC`/`clear_RPC_request` copy từ `0xe23a208c`), `PlayMovieGuideApp_handler=0xe9999999` chỉ dùng so sánh con trỏ |
+
+### 3.2 Quy tắc phần cứng Ximr (`[r8] XIMR_VALIDATE:`) & Các mục còn giữ từ 1.4.0 (cho bước RAW Video)
+- Trong QEMU (`r8.c`), `XIMR_VALIDATE` kiểm tra `XCM[2]` `MARV`: `signature == 'MRAM'`, `ibus_addr` DRAM channel ∈ `{1, 2}` (Ximr `XIMR_PID=0x12` sẽ assert trên máy thật nếu nằm Ch3 hoặc chưa set `ibus_addr`), `bitmap_data` 64-byte aligned, `width` chia hết cho `32` và `>= req_width`, `winsys_sem != 0`.
+- Các mục cần đối chiếu sâu hơn nếu mở rộng sang **RAW Video (`mlv_lite`) / Auto-ISO / PLAY mode**:
+  - `EDMAC_DX_CHANNEL_COUNT` (`0x6f` vs `149` entry thực tế ở `0xe1c038d8`)
+  - `LVAE_ISO_STRUCT` (`0x117854` có 0 literal ref trong ROM `1.5.0`; cần kiểm tra struct tại `*(0xe07d32a0) = 0xf844`)
+  - `IMGPLAY_ZOOM_LEVEL_ADDR` (`0x2cbc`), `MVR_190_STRUCT` (`0x1ed8`), `DRAM3_WORKMEM_AREAS`, `RSCMGR_POOLS` (đang giữ từ `1.4.0` / `200D`).
+
+---
+
+## Task 1 (handoff) — Script build đồng bộ + test `ml-modules` — PASS
+
+**Đã tạo:** `scripts/build_r8_ml.sh` (chmod +x)
+- Toolchain ARM 13.3 + shim `/tmp/tcshim/{readelf,nm,objdump,objcopy,strip,ar}` + `STAT_CMD` (Luật 6).
+- Build core `make -j4 -C ml_build_r8_150/platform/R8.150 CROSS_COMPILE=arm-none-eabi-`.
+- Build 5 module qua target `<src>/build/module_complete`: `bench`, `crop_rec`, `file_man`, `silent`, `raw_video/mlv_lite`.
+- Copy **cùng một lượt**: `autoexec.bin`, `R8_150.sym`, 5 `.mo` → `build_R8_150_menu/` và `sd_card/ML/MODULES/`; xoá `autoexec_AB.bin` nếu còn.
+- Chạy `scripts/audit_r8_150_rom.py`, chặn nếu `#OK != 24`.
+
+**Kết quả chạy script:** exit `0`, `[audit] checks OK=24`.
+7 file cài đặt cùng timestamp `Dec 2 02:28` (core + sym + 5 `.mo`), hết lệch `.sym`/`.mo`:
+
+| File | Size |
+|---|---|
+| `build_R8_150_menu/autoexec.bin` | 242560 |
+| `sd_card/ML/MODULES/R8_150.sym` | 33869 |
+| `bench.mo` / `crop_rec.mo` / `file_man.mo` / `silent.mo` / `mlv_lite.mo` | 23176 / 32996 / 16988 / 31504 / 75548 |
+
+**Đã sửa:** `scripts/test_r8_suite.sh`
+- Thêm test thứ 7 `ml-modules` (`dump_at=13000`, `timeout_s=26`, `require_xcm=1`, `require_xpan=0`, `require_lifecycle=0`).
+- Env: `R8_ML_XCM=1`, `R8_SD_DIR=$SD_DIR`, `R8_ML_BIN=$ML_MENU_BIN`, `R8_AUTO_BTN=0x14,0x0A`, `R8_AUTO_BTN_MS=8000`.
+- Checker riêng khi `name == "ml-modules"`: `nz_max >= 300000` (menu toàn khung) và không có dòng lỗi load module/symbol.
+- Lưu PNG ra `analysis/frame_ml_modules.png`.
+
+**Verify:**
+```
+[PASS] boot-audit (checks OK=24, errors=0)
+[PASS] lv (9.9s, ASSERT=0, 720x480 OK)
+[PASS] ml-xcm (11.7s, ASSERT=0, XCM[2] nz=23964, XIMR=OK)
+[PASS] ml-menu (16.8s, ASSERT=0, XCM[2] nz=345600, XIMR=OK)
+[PASS] ml-global-draw (14.7s, ASSERT=0, XCM[2] nz=154080, XIMR=OK)
+[PASS] ml-lifecycle (21.9s, ASSERT=0, XCM[2] nz=345600, lifecycle=4/4)
+[PASS] ml-modules (13.7s, ASSERT=0, XCM[2] nz=345600, XIMR=OK)
+=== Summary: PASS=7 FAIL=0 ===
+```
+Ảnh `analysis/frame_ml_modules.png`: tab **Modules**, 9 tab, liệt kê đủ `bench.mo`,
+`crop_rec.mo`, `file_man.mo`, `mlv_lite.mo`, `silent.mo` (mỗi module có tên + mô tả ⇒
+file `.mo` đã được ML đọc và đăng ký), **không có hộp `ML ASSERT`**.
+
+---
+
+## Task 2 (handoff) — Map phím ML + dọn 6 probe rác — PASS
+
+**Đã sửa `qemu-eos-master/hw/arm/r8.c`:**
+- Thêm 5 phím vào `mlmap__[]` (nhánh `getenv("R8_ML_XCM")`), đúng `gui.h`:
+  `R`(0x13)→`0x2D` REC · `H`(0x23)→`0x9F` HALFSHUTTER · `-`(0x0C)→`0x00` WHEEL_DOWN ·
+  `=`(0x0D)→`0x01` WHEEL_UP · `Z`(0x2C)→`0x1C` ZOOM_IN.
+- Xoá sạch 5 khối probe chết: `R8_ASPECT_VAL`, `R8_WAKE_TEST`, `R8_ASPECT_SET`,
+  `R8_ASPECT`, `R8_IVRAM`; bỏ `if (!getenv("R8_NO_SHAPE"))` để `r8_zico_fill_rect()`
+  luôn chạy như handoff yêu cầu.
+- Giữ nguyên các env đang dùng (`R8_FINAL_DUMP`, `R8_SNAP_*`, `R8_VIDEO_RAW`,
+  `R8_OV_CYCLE`, `R8_AUTO_BTN*`, `R8_ML_*`, `R8_ZICO_DUMP`, `R8_XIMR_PROBE`,
+  `R8_REAL_TEXT`, `R8_SENSOR*`).
+
+**Đã sửa `scripts/run_r8_live.sh`:** bảng phím thêm `R`, `H`, `-`/`=`, `Z`.
+
+### Sự cố phát sinh (đã xử lý, không phải tính năng mới)
+Khi buộc phải biên dịch lại `r8.c`, lộ ra **2 lỗi có sẵn** làm build thất bại:
+1. `#include "qemu/osdep.h"` nằm ở dòng 90 thay vì đầu file ⇒ `chardev/char.h` được
+   include trước nên `Error`/`bool` chưa được định nghĩa. Đã chuyển `qemu/osdep.h`
+   lên **include đầu tiên**.
+2. Vùng `if (!bitmap || w<64 ...)` (~dòng 4328) bị thừa 1 `}` (đóng hàm sớm) và thừa
+   1 `return;` (chạy vô điều kiện) — di chứng của lần xoá 277 dòng trước đó. Đã khôi
+   phục đúng cấu trúc theo bản trong `git HEAD`
+   (`git show HEAD:qemu-eos-master/hw/arm/r8.c`, block `MARVDESC`):
+   ```c
+   if (!bitmap || ...) {
+       static int dumped;
+       if (!dumped) { ... }
+       r8_video_write_frame(NULL, 720, 480);
+       return;
+   }
+   ```
+   (đã thử sai 1 lần: bỏ `}` ở 5419 làm `PASS=1 FAIL=6`, đã sửa lại và xác nhận.)
+
+**Verify:**
+```
+[PASS] boot-audit (OK=24)
+[PASS] lv / ml-xcm (nz=23964) / ml-menu (nz=96425)
+[PASS] ml-global-draw (nz=154080) / ml-lifecycle (lifecycle=4/4) / ml-modules (nz=345600)
+=== Summary: PASS=7 FAIL=0 ===
+```
+Smoke test (log `/tmp/r8_mode_check_*.log`, `ASSERT=0`):
+- Canon Menu: `analysis/frame_mode_menu.png` — tab 10 (Movie), đủ mục, layout chuẩn.
+- OLC: `analysis/frame_mode_olc.png` — AWB / ONE SHOT / Q, layout chuẩn.
+
+---
+
+## Task 3 (handoff) — Zico Phần A: khảo sát có số liệu, **chưa có cải thiện an toàn** (DỪNG đúng luật)
+
+### 3.1 — Cỡ font từ `FontDesc`: dữ liệu chứng minh là KHÔNG CẦN
+Chạy `R8_ZICO_DUMP=1` 8s trên Menu (`R8_OPEN_MENU=1 R8_TABID=9`) và OLC (`R8_OPEN_MENU=2`),
+log `/tmp/zico_dump_menu.log` (6817 dòng) và `/tmp/zico_dump_olc.log` (7203 dòng).
+
+Toàn bộ 136 lệnh `cmd6` trên Menu có cùng một `FontDesc`:
+```
+136 font(id=10044569 exp=0 pt=0 d=0)
+  2 font(id=10044569 exp=1 pt=0 d=0)
+```
+⇒ `explicit_px = 0` và `pt_size = 0` ở **100%** mẫu. Truyền cỡ font từ `FontDesc` sẽ
+không đổi gì; chọn font theo chiều cao hộp (`h <= 28 / <= 56 / else`) như hiện tại là
+đúng với dữ liệu. **Không sửa** (tránh sửa bừa không có bằng chứng).
+
+`U+E69B` (icon máy quay) **đã được giải mã đúng**: bộ decode UTF-8 trong
+`r8_zico_gpu_write` sinh codepoint `0xE69B`, và `r8_font_aa.h` có sẵn glyph này
+(3 bản, mỗi font 484 glyph). Ảnh Menu Task 2 cho thấy icon 📹 hiện đúng.
+Chỉ **dòng log** mới thay bằng `.` — không ảnh hưởng hiển thị.
+
+### 3.2 — `stroke_id != 0` và `cmd4`/`cmd5`
+| Màn hình | `[SKIP-STROKE]` | `cmd4` | `cmd5` | `DROPPED` |
+|---|---|---|---|---|
+| Menu | 80 | 0 | 0 | 0 |
+| OLC | 323 | 0 | 0 | 0 |
+
+`cmd4`/`cmd5` **không xuất hiện** ⇒ không có gì để làm ở nhánh đó.
+
+Mọi sprite bị skip đều cùng dạng `stroke=1 paint=1` với `ok=1 want == nsc`
+(ví dụ `@0x540 AAAC stroke=1 paint=1 path=6 9s=0 ok=1 want=72 nsc=72`).
+
+**Đã thử** nới điều kiện vẽ để vẫn vẽ fill khi có `paint`:
+```c
+if ((stroke_id == 0u || paint_id != 0u) && ok && want == pp->nsc) {
+```
+Build OK, chạy lại 3 màn hình, so sánh **byte-for-byte** với ảnh trước:
+```
+menu: GIỐNG HỆT
+olc : GIỐNG HỆT
+lv  : KHÁC (nhiễu thời điểm)
+```
+⇒ Thay đổi **không tạo ra một pixel nào**. Nguyên nhân khả dĩ (chưa chứng minh):
+`path_id` là path của **stroke** nên fill bằng path đó ra diện tích ~0, hoặc màu
+resolve ra alpha 0. Vì không có tác dụng, đã **revert** để giữ cây nguồn sạch
+(`git`-level không thêm code chết).
+
+**Trạng thái Task 3:** khảo sát xong, có số liệu; **không có cải thiện an toàn nào để
+merge** trong phạm vi cho phép. Suite sau khi revert: `PASS=7 FAIL=0`.
+
+**Bước tiếp cần quyết định:** muốn vẽ thật các sprite `stroke=1` thì phải giải mã cấu
+trúc path của nhánh stroke (offset/opcode riêng) trong blob `0x000C9999` — việc này cần
+thêm dữ liệu dump để chứng minh, không nên làm mò.
+
+---
+
+## Task 5.2 — Bảng audit hằng số R8 1.5.0 (khôi phục — bản trước bị xoá nhầm)
+
+> Bảng này từng bị xoá khi viết lại block `Session Progress` (cắt file tại marker).
+> Đã khôi phục và đặt **trước** block đó để không tái diễn.
+
+| Hằng số | Giá trị hiện tại | Bằng chứng đo được | Kết luận |
+|---|---|---|---|
+| `EDMAC_DX_CHANNEL_COUNT` | `0x6f` (111) | Driver `0xE08462A0..0xE0846300`: lặp `cmp rX, #94 (0x5E)` + `beq` — `0x5E` là **sentinel "không có channel"**, không phải biên đếm. Bảng descriptor stride `0x14` @ `0xE1C038D8`; một bảng khác stride 8 (`lsl #3`) | **Không đổi** — thiếu bằng chứng |
+| `LVAE_ISO_STRUCT` | `0x117854` | `"ISOMin:%d"` @ `0xE07D32CC`; literal `0xF844` @ `0xE07D32A0` nằm **trong bảng chuỗi** (lân cận `"... Settings Data )"`), `0xF844` chỉ là bytes `'D'`+`0xF8` | **Không đổi** |
+| `NUM_PICSTYLES` | `10` (tự ghi `// guess`) | Tên style nằm trong **bảng localization ~20 ngôn ngữ** `0xE335B5xx..0xE335C7xx`; **không có literal nào** trỏ vào vùng `0xE335B400..0xE335C800` ⇒ không thể đếm | **Không đổi** |
+| `MVR_190_STRUCT` | `*(void**)0x1ed8` | `0x1ED8` xuất hiện trong các **bảng offset RAM** (`0xE13E222C`, `0xE199317C…`), cạnh `0x1E6C`, `0x215A`, `0x1044`, `0x7FFF` — là dữ liệu, không phải code dùng con trỏ | **Không đổi** |
+| `IMGPLAY_ZOOM_LEVEL_ADDR` | `0x2CBC` (tự ghi `//wrong`) | Chưa tìm được mã playback zoom để đối chiếu | **Không đổi** |
+| `RSCMGR_POOLS` / `DRAM3_WORKMEM_AREAS` | `{0x52,0},{0x0b,0},{0x58,1}` / `{0x4128…,0xe2…}` | Chưa có disassembly `shoot_malloc_suite` / RscMgr | **Không đổi** |
+
+**Kết quả:** 0/6 hằng số có 2 bằng chứng disassembly độc lập ⇒ **không sửa `consts.h`**.
+
+---
+
+## Session Progress — 2026-12-02 (Tasks 1–5)
+
+- **Tasks Completed:** Task 1, Task 2, Task 3 (khảo sát + verify), Task 4 (read-only),
+  Task 5.1 (PropMgr tracer), Task 5.2 (audit 6 hằng số — không sửa vì thiếu bằng chứng).
+- **Task Not Started:** Task 6 (RAW LiveView / `EDMAC ch 8`) — handoff ghi rõ chỉ làm khi
+  Tasks 1–5 PASS **và còn nhiều token**; đây là khối lớn (MMIO EDMAC + `FIO_*IBus` +
+  parser `.MLV`) nên chưa bắt đầu để tránh bỏ dở.
+- **Test Suite Result:** `PASS=7 FAIL=0` (boot-audit 24/24, lv, ml-xcm, ml-menu,
+  ml-global-draw, ml-lifecycle 4/4, ml-modules).
+- **Files Modified:**
+  - `scripts/build_r8_ml.sh` (mới) — build đồng bộ core + 5 module + audit 24/24.
+  - `scripts/test_r8_suite.sh` — thêm test `ml-modules`.
+  - `scripts/run_r8_live.sh` — bảng phím thêm `R/H/-/=/Z`.
+  - `qemu-eos-master/hw/arm/r8.c` — 5 phím ML; xoá 6 probe chết
+    (`R8_ASPECT*`, `R8_IVRAM`, `R8_WAKE_TEST`, `R8_NO_SHAPE`); sửa `qemu/osdep.h`
+    lên include đầu; khôi phục block `if (!bitmap ...)` bị thừa `}`/`return;`.
+  - `qemu-eos-master/accel/tcg/cpu-exec.c` — thêm `R8_PROP_TRACE=1`.
+  - `analysis/ZICO_ARCHITECTURE.md` (mới — Task 4).
+  - `analysis/R8_150_AUDIT.md` — toàn bộ bằng chứng.
+- **Open Blockers:**
+  1. `[SKIP-STROKE]` 80 (Menu) / 323 (OLC), tất cả `stroke=1 paint=1`. Vẽ fill khi có
+     paint cho ra ảnh **byte-identical** ⇒ đã revert. Cần giải mã nhánh stroke trong blob
+     `0x000C9999` mới tiến được (Task 3 chưa có cải thiện hình ảnh).
+  2. 6 hằng số Task 5.2 chưa có 2 bằng chứng độc lập; muốn sửa phải RE sâu:
+     Picture Style list builder, `shoot_malloc_suite`, playback zoom.
+  3. `R8_PROP_TRACE` chỉ thấy 2 `PROP_REQ` + 2 `PROP_MASTER` trong 16 s — ít hơn kỳ vọng;
+     chưa xác minh có phải do handler được gọi qua đường khác.
+
+---
+
+## Review vòng 2 — đối chiếu 4 cáo buộc (có kiểm chứng, không tin ngay)
+
+| # | Cáo buộc | Kiểm chứng | Kết luận |
+|---|---|---|---|
+| 1 | `r8.c` nhánh `!marv` mất `r8_video_write_frame(NULL,720,480)` trước `return;` | `git show HEAD:...r8.c` dòng 3028–3041: bản gốc **cũng** `return;` ngay, **không** có lời gọi đó. Code hiện tại (4312–4323) giống hệt HEAD | **SAI** — không có hồi quy |
+| 2 | `-` → `BGMT_WHEEL_DOWN (0x00)` bị `cbz r1` nuốt | Disassembly `wake_ml__`: `e0045240: ldr r1,[r4,#20]` → `e0045242: cbz r1, 0xe0045250`. Giá trị `0x00` bị coi là "không có nút" | **ĐÚNG** — chưa sửa (xem dưới) |
+| 3 | `R8_PROP_TRACE` gọi `getenv` mỗi TB; `len<=8` chặn đọc payload dài | Đúng cả hai | **ĐÚNG — ĐÃ SỬA**: cache `static int prop_trace__`, đọc `min(len,8)` byte, mask `& ~0x40000000`, in `...(+N)` khi bị cắt |
+| 4 | Bảng audit 5.2 không có trong `R8_150_AUDIT.md` | Đúng — chính tôi đã cắt mất khi viết lại block `Session Progress` (truncate tại marker) | **ĐÚNG — ĐÃ KHÔI PHỤC** (mục ngay trên) |
+
+### Bug 2 — vì sao chưa sửa
+Vá đúng cần **dựng lại toàn bộ `wake_ml__` (140 byte) bằng `arm-none-eabi-as`** rồi thay mảng
+trong `cpu-exec.c`; không thể vá 2 byte tại chỗ vì `cbz` (2 B) muốn thay bằng
+`cmp #0xFF` + `beq` (4 B) sẽ tràn sang lệnh kế. Hai hướng đã cân nhắc:
+* **(a)** đổi quy ước mailbox sang `btn | 0x100`, stub `and r1, #0xFF` trước khi gọi
+  `PostEventToGuiMainTask` — cần dựng lại stub.
+* **(b)** đổi `-` sang một mã khác 0 (ví dụ `0x42` BGMT_DOWN) — **lệch handoff**, nên không tự ý làm.
+
+Chọn (a) ở vòng sau. Hiện `=` (`WHEEL_UP 0x01`) vẫn hoạt động; chỉ `-` bị nuốt.
+
+### Còn tồn tại (ghi nhận trung thực)
+* `R8_PROP_TRACE` vẫn có thể **bỏ sót** lượt gọi do TCG direct block chaining: phép kiểm
+  `pc == ...` chỉ chạy khi TB được nạp lại. Vẫn thấy `REQ=2 MASTER=2` sau khi sửa. Muốn
+  bắt 100% phải chặn chaining khi bật trace (sửa đường `tb_find`/`CF_NO_GOTO_TB`) — chưa làm.
+* Ảnh rác `analysis/t3_before/`, `t3_after_*.png`, `frame_step0_*.png`, `frame_ml_draw.png`
+  đã xoá.
+
+---
+
+## Review vòng 3 — kết quả thực thi
+
+### Bug #1 (`r8_video_write_frame` trong nhánh `!marv`) — ĐÃ SỬA
+Nhận sai phương pháp: tôi đã dùng `git show HEAD` làm chân lý trong khi working tree
+**chưa commit** và mới hơn HEAD. Đã khôi phục `r8_video_write_frame(NULL, 720, 480);`
+ngay trước `return;` của nhánh `!marv` (`r8.c:4325`). Hiện có 3 call site: 4308, **4325**,
+4346 ⇒ `R8_VIDEO_RAW` / `demo_xpan_walkthrough.sh` ghi lại được cả đoạn boot đen.
+
+### Bug #2 (`BGMT_WHEEL_DOWN = 0x00` bị `cbz` nuốt) — KHÔNG SỬA, có lý do kỹ thuật
+Đã thử dựng lại `wake_ml__` bằng `arm-none-eabi-as` (bản 100 byte, có `uxtb r1,r1`,
+đã verify disassembly). **Không cài** vì phát hiện: stub hiện tại (140 byte) **còn làm
+`prop_register_master`**:
+```
+e0045250: ldr r0,[r4,#24]
+e0045254: ldr r0,[sp,#0]
+e0045256: bl  0xe084c5de
+...
+e0045268: ldr r0,[r4,#24]
+e004526a: str r3,[r4,#24]
+e004526c: add.w r1, r4, #28
+e0045270: movs r2,#4
+e0045272: bl  0xe085b2ac        <-- prop_register_master
+```
+Bản rewrite của tôi **bỏ mất khối này** ⇒ sẽ hồi quy. Muốn thêm `uxtb` phải **chèn 2 byte**
+vào giữa stub hiện tại (khối nút chỉ có 12 byte: `movs r0,#0` + `str` + `movs r2,#0` +
+`movs r3,#0` + `bl` = 2+2+2+2+4, thêm `uxtb` 2 B là tràn). Cần re-layout cẩn thận +
+kiểm chứng lại cả 4 nhánh (app switch, cmd, button, prop_master).
+
+**Hiện trạng:** `=` (WHEEL_UP `0x01`) và mọi mã khác `0` đều bắn được; **chỉ `-`
+(WHEEL_DOWN `0x00`) bị nuốt**. Đã ghi nhận, không tự đổi sang mã khác vì lệch handoff.
+
+### Bug #3 (`R8_PROP_TRACE`) — ĐÃ SỬA (2/3)
+Cache `getenv`, đọc `min(len,8)` byte có mask `0x40000000`, in `...(+N)` khi cắt.
+**Chưa** chặn TCG chaining ⇒ vẫn có thể bỏ sót lượt gọi (vẫn `REQ=2 MASTER=2`).
+
+### Bug #4 (bảng audit 5.2) — ĐÃ KHÔI PHỤC trước block `Session Progress`.
+
+---
+
+## 4. Audit `PROP_PICSTYLE_*` & Readiness cho Module Film Color (R8 `1.5.0`)
+
+Đối chiếu trực tiếp trên `gang100.bin`, `src/property.h`, `src/picstyle.h`, `src/picstyle.c` và runtime `R8_PROP_TRACE=1`:
+
+| Hằng số / Property | Giá trị trong `consts.h` / `property.h` | Bằng chứng thực tế trên R8 `1.5.0` (`gang100.bin` + `R8_PROP_TRACE=1`) | Kết luận / Sẵn sàng cho Film Color |
+|---|---|---|---|
+| `PROP_PICTURE_STYLE` | `0x80000028` (`property.h:289`) | `41` literal refs trong `gang100.bin` (`0xe0de41a4`, `0xe0f45cc4`, `0xe0f4776c`) | ✅ ĐÚNG cho R8 `1.5.0` |
+| `PROP_PICSTYLE_SETTINGS_*` | `0x80000066..0x80000070` (`property.h:297-307`, dưới `CONFIG_DIGIC_X`) | Đầy đủ cả **11** property ID trong bảng handler `{0xE02DBBD7, prop}` tại `0xE102E0EC..0xE102E13C` và bảng `0xE0DE4508..0xE0DE4530` (bao gồm **`0x8000006D` Fine Detail**) | ✅ ĐÚNG ID (`0x80000066..0x80000070`) |
+| `PROP_PICSTYLE_OF_USERDEF1..3` | `0x80000071..0x80000073` (`property.h:310-312`) | Có đủ cả 3 trong `0xE0DE4534..0xE0DE453C` (`0xe02f4f70`, `0xe0706338`, `0xe0f47778`) | ✅ ĐÚNG |
+| **`NUM_PICSTYLES` & `NUM_PICSTYLE_SLIDERS`** | **`consts.h:197`: `10 // guess`** ⇒ `picstyle.h:6` biên dịch thành **`NUM_PICSTYLE_SLIDERS = 4`** (`0x18` = 24 byte) | **KHÁM PHÁ QUAN TRỌNG:** Cụm hàm chỉnh Picture Style `0xE0705E00..0xE07073B8` (trên `0x80000067..0x80000072`) gọi `0xE085B5FA` (`prop_get`) rồi ghi đủ **6 slider** ở các offset **`[r1, #0]`, `[r1, #4]`, `[r1, #8]`, `[r1, #12]`, `[r1, #24]` (`0x18`), `[r1, #28]` (`0x1C`)** trước khi gọi `_prop_request_change (0xE085AFDE)` ⇒ đúng khớp **`NUM_PICSTYLE_SLIDERS == 6`** (`0x20` = 32 byte) và đủ **11** Picture Style (gồm `FINEDETAIL = 0x8000006D`). | ⚠️ **Chưa sửa `consts.h` vội** (chờ đúng lúc port module Film Color sẽ nâng `NUM_PICSTYLES` từ `10` → `11` để khớp kích thước struct `0x20` trên máy thật) |
+
+### Vá dứt điểm 2 bug kỹ thuật còn lại (sau Review vòng 3)
+- **`BGMT_WHEEL_DOWN (0x00)` bị nuốt (`wake_ml__` @ `0xE0045200` + `r8.c`):** Dựng lại `wake_ml__` (`144` byte, đã verify từng lệnh bằng `arm-none-eabi-objdump`) giữ nguyên cả 4 nhánh (`app_req`, `wake`, `btn_req`, `prop_register_master`), chèn `uxtb r1, r1` trước `bl 0xe0474644`; phía `r8.c` ghi `cmd__ | 0x100u` vào `0xDFFC4E14`. Test `R8_AUTO_BTN=0x14,0x0A,0x00`: `0x00` được gửi và `wake_ml__` consume sạch (`ASSERT=0`).
+- **`R8_PROP_TRACE=1` (`cpu-exec.c`):** Bổ sung `CF_NO_GOTO_TB | CF_NO_GOTO_PTR` trong `curr_cflags()` (chỉ khi bật `R8_PROP_TRACE`, 0 overhead mặc định). Kết quả log nhảy từ `PROP_MASTER=2` → **`PROP_MASTER=117`**, **`PROP_REQ=6`** (bắt được đầy đủ traffic `PropMgr` khởi tạo trong 18.4s).
