@@ -55,3 +55,11 @@ analysis/ghidra_cfg/
 # macOS build artifacts (see RUN_MACOS.md)
 .mesonvenv/
 third_party/
+
+# Local development backups of patched QEMU sources (never commit these)
+*.bak
+*.bak[0-9]
+*.bak_*
+*.orig
+*.rej
+analysis/fsgui_*.png

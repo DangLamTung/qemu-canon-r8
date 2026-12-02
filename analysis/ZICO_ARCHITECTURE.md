@@ -115,3 +115,98 @@ Dump trực tiếp từ blob thật `0xE3836748` (`sz=480` B), `0xE3842794` (`sz
 1. **Ý nghĩa của `0xCCC0` / `0xCCC4`:** Trong `zico_fw.bin`, chuỗi `"9SLICE STROKE"` / `"MITER"` / `"ROUND"` / `"BEVEL"` / `"BUTT"` / `"SQUARE"` nằm cùng cụm parser vector `0xCCC0` (`88` lần xuất hiện trong `zico_fw.bin`) và `0xCCC4` (`3` lần). Tag `0xCCC0` định nghĩa bảng **Stroke Style (`stroke_id = 1..N`)**, với `0xCCC4` chứa **độ dày nét (`0x0050 = 80`)** + cờ cap/join/miter (`0x0a00`).
 2. **Tại sao fill `path=2` ra 0 pixel:** Trên nhiều icon viền hở hoặc nét mảnh (`0xE3836748` `path=2` là polyline không khép kín hoặc nét viền trùng biên `path=3`), khi rasterize theo fill thay vì mở rộng nét (`stroke width`), nó bị triệt tiêu hoặc bị thân chữ đè lên.
 3. **Hướng cải thiện nếu muốn làm đẹp OLC/Menu sau này:** đọc `stroke_id` → tra bảng `0xCCC0`/`0xCCC4` lấy độ dày nét (scale theo `cw/ch` sang `dw/dh`), rồi vẽ dày đường polyline của `pp` bằng màu `paint_id` (lớp viền đen ngoài chữ trắng trên OLC).
+
+---
+
+## 7. Task A — `XimrExe` / Zico và cấu trúc `XCM[2]` (Read-only, R8 1.5.0)
+
+### 7.1 `XimrExe` (`0xE01AC2C8`) — chỉ post message, KHÔNG đụng MMIO Zico
+```
+e01ac2c8: push {r4, lr}
+e01ac2ca: movs r4, r0              ; context
+e01ac2cc: beq 0xE01AC2EA           ; NULL -> log "XimrExe: null"
+e01ac2ce: bl  0xE09C01BE           ; guard (kết quả phải != 0)
+e01ac2d4: dsb sy                   ; <-- ĐỒNG BỘ BỘ NHỚ BẮT BUỘC
+e01ac2d8: ldr r1, =0xC1100730      ; literal @0xE01AC33C
+e01ac2dc: str r0(=0), [r1]         ; ghi 0 vào thanh ghi 0xC1100730
+e01ac2e0: bl  0xE03ED1E0           ; lõi
+e01ac2e8: pop {r4, pc}
+```
+* Thanh ghi **`0xC1100730`** được **ghi 0 ngay sau `dsb sy`** — đây là bước flush/coherence
+  trước khi phần cứng đọc buffer. Trong QEMU nó bị bỏ qua vì `XimrExe` bị stub.
+* Bảng hằng tại `0xE01AC340` = `0x524D4958` = **`"XIMR"`**; `0xE01AC358` = `"Grap"` (tên file log).
+
+### 7.2 Lõi `0xE03ED1E0` — tạo message rồi post, không tự kick GPU
+```
+e03ed1e0: push {r4,r5,r6,lr}; mov r5, r0        ; context
+e03ed1e4: ldr r6, =0x000058A8                   ; con trỏ global (RAM thấp)
+e03ed1e6: movs r3,#4; movs r2,#0x1D; movs r1,#0x17
+e03ed1ec: ldr r0,[r6]; bl 0xE082FD76            ; tạo message (id 0x17, len 0x1D, 4)
+e03ed1f6: mov r1,r4; str r5,[r4,#12]            ; message+12 = context
+e03ed200: ldr r0,[r6]; bl 0xE082FE7E
+e03ed206: ldr r0,[r6]; mov r1,r4; bl 0xE082FF76 ; post message
+```
+⇒ `XimrExe` **chỉ đẩy context vào message queue**; việc chạm phần cứng Zico nằm ở **task nhận**
+(gần `0xE03ED21A`: đọc `[ctx+3768]`, `ctx+0x3C`, `ctx+0x5B8`, `ctx+0x3000+0x8C0`, `ctx+0x9C0`,
+`ctx+0x9A0`, … rồi gọi các hàm `0xE075xxxx`).
+
+**Hệ quả cho QEMU:** stub `XimrExe -> 0` chỉ bỏ bước *post message*, KHÔNG bỏ bước đọc MARV
+(việc đó nằm ở task khác). Vì vậy QEMU không thể phát hiện lệch field `XCM[2]` — đúng như
+lo ngại trong kế hoạch.
+
+### 7.3 Bảng hằng `ZicoKick` (`0xE0409A90..0xE0409AD4`) — có 3 địa chỉ MMIO
+| Địa chỉ | Giá trị | Ý nghĩa |
+|---|---|---|
+| `0xE0409A90` | `0xD2030000` | **MMIO Zico** |
+| `0xE0409A94..A0` | `"Grap" "hic:" ":Zic" "oKic" "k.c\0"` | tên file `Graphic::ZicoKick.c` |
+| `0xE0409AA8..B8` | `"Zico" "Kick" "/Zic" "oKic" "k.c\0"` | tên hàm/ký hiệu |
+| `0xE0409AC0` | `0xE1DED20C` | con trỏ bảng ROM |
+| `0xE0409AC8` | `0xE1F28C94` | con trỏ bảng ROM |
+| `0xE0409ACC` | `0x7FEA0000` | mask/hằng |
+| `0xE0409AD0` | `0xD2370600` | **MMIO Zico** |
+| `0xE0409AD4` | `0xD2564000` | **MMIO Zico** |
+
+### 7.4 `XCM[2]` được tạo bằng chính hàm ROM của Canon
+* `compositor.c:247` → `XCM_SetSourceSurface(_pXCM, newLayerID, pNewLayer)` — **cùng hàm Canon
+  dùng cho `XCM[0]`**, ⇒ cấu trúc `MARV` do Canon tạo, không phải ML tự bịa.
+* `compositor.c:59` → **`sync_caches()`** trước khi dùng layer (đúng yêu cầu coherence).
+* `bmp.c:375/378` → `XimrExe((void *)XIMR_CONTEXT)` sau khi cập nhật buffer RGBA.
+* Log QEMU xác nhận cấu trúc hợp lệ:
+  `seen XCM[2] marv=0x0023cf48 magic=0x5652414d bmp=0x01ab0f00(raw=0x41ab0f00) stride=928 h=600 vis=900`
+  và `XIMR_VALIDATE: XCM[2] OK (ibus=1:0x01ab0f00 ...)`.
+
+**Lưu ý quan trọng:** `raw=0x41ab0f00` có **bit `0x40000000`** (uncacheable alias), trong khi
+`bmp=0x01ab0f00` là địa chỉ đã mask. Vì buffer nằm ở alias uncacheable nên `sync_caches()`
+là đủ; nếu máy thật yêu cầu alias cached thì cần `dcache_clean` thêm — **chưa chứng minh được
+trong QEMU**.
+
+### 7.5 Kết luận Task A
+| Câu hỏi | Kết luận | Mức chắc chắn |
+|---|---|---|
+| `XimrExe` có tự kick Zico không? | **Không** — chỉ tạo + post message, context ở `msg+12` | ✅ Chắc chắn (disasm) |
+| MMIO Zico nằm ở đâu? | `0xD2030000`, `0xD2370600`, `0xD2564000` (trong `ZicoKick`) | ✅ Chắc chắn (pool) |
+| `XCM[2]` tạo bằng hàm Canon? | **Có** — `XCM_SetSourceSurface` | ✅ Chắc chắn (code) |
+| Có gọi `sync_caches()` trước khi dùng? | **Có** (`compositor.c:59`) | ✅ Chắc chắn (code) |
+| Field-level `XCM[0]` vs `XCM[2]` khớp 100%? | **CHƯA CHỨNG MINH ĐƯỢC** — cần dump MARV của cả hai, mà việc đó đòi sửa `r8.c` (bị cấm bởi Luật 1) | ⚠️ Còn mở |
+
+### 7.6 Bổ sung Task A.2 — `XCM_SetSourceSurface` KHÔNG kiểm tra MARV
+Disassemble thân hàm (`0xE018772C`, sau khi validate `pXCM != NULL` và `layer < 4`):
+```
+e018772c: add.w r1, r1, r1, lsl #3     ; r1 = layer * 9
+e0187730: add.w r1, r4, r1, lsl #2     ; r1 = pXCM + layer*36
+e0187734: add.w r4, r4, #0x1000        ; r4 = pXCM + 0x1000
+e0187738: add.w r1, r1, #0x1000        ; r1 = pXCM + 0x1000 + layer*36
+e018773c: str.w r2, [r1, #0x658]       ; <-- CHỈ LƯU con trỏ MARV
+e0187740: movs  r1, #1
+e0187742: strh.w r1, [r4, #0x6f0]      ; bật cờ layer-dirty tại pXCM+0x16F0
+e0187746: pop   {r4, pc}
+```
+⇒ **Canon không kiểm tra bất kỳ field nào của `MARV`** khi set layer. Toàn bộ tính đúng đắn
+của `XCM[2]` phụ thuộc vào việc ML điền đủ field mà **consumer Zico** đọc sau đó (task nhận
+message từ `XimrExe`). Vì QEMU stub `XimrExe`, consumer này **không chạy** ⇒ QEMU **không thể**
+phát hiện lệch field. Đây là giới hạn cố hữu của harness, không phải lỗi code.
+
+`compositor.c:101-114` điền các field: `signature=0x5652414D`, `bitmap_data`,
+`opacity_data=0`, `flags=XIMR_FLAGS_LAYER_RGBA`, `unused_0c=0`, `ibus_addr`, `req_width`,
+`unused_2c=0`, `width=pitch`, `height`, `pmem=0` — khớp layout `MARV` của Canon; nhưng
+**chưa đối chiếu được với consumer thật** (xem trên).
