@@ -529,3 +529,227 @@ Cache `getenv`, đọc `min(len,8)` byte có mask `0x40000000`, in `...(+N)` khi
 ### Vá dứt điểm 2 bug kỹ thuật còn lại (sau Review vòng 3)
 - **`BGMT_WHEEL_DOWN (0x00)` bị nuốt (`wake_ml__` @ `0xE0045200` + `r8.c`):** Dựng lại `wake_ml__` (`144` byte, đã verify từng lệnh bằng `arm-none-eabi-objdump`) giữ nguyên cả 4 nhánh (`app_req`, `wake`, `btn_req`, `prop_register_master`), chèn `uxtb r1, r1` trước `bl 0xe0474644`; phía `r8.c` ghi `cmd__ | 0x100u` vào `0xDFFC4E14`. Test `R8_AUTO_BTN=0x14,0x0A,0x00`: `0x00` được gửi và `wake_ml__` consume sạch (`ASSERT=0`).
 - **`R8_PROP_TRACE=1` (`cpu-exec.c`):** Bổ sung `CF_NO_GOTO_TB | CF_NO_GOTO_PTR` trong `curr_cflags()` (chỉ khi bật `R8_PROP_TRACE`, 0 overhead mặc định). Kết quả log nhảy từ `PROP_MASTER=2` → **`PROP_MASTER=117`**, **`PROP_REQ=6`** (bắt được đầy đủ traffic `PropMgr` khởi tạo trong 18.4s).
+
+---
+
+## Task B (theo R8_HARDWARE_READINESS_PLAN.md) — `PROP_PC_FLAVOR1_PARAM` (0x04010001)
+
+### B.1 Tìm `len` kỳ vọng bằng disassembly — KHÔNG tìm được bằng chứng tĩnh
+* Bảng tại `0xE06D2E34`, `0xE06D49FC` có dạng **`{desc_ptr, name_ptr, prop_id, handler_ptr}`**
+  (ví dụ `e06d2e34: e1380890 e06d17e8 04010001 e06d1cb0`), **không có trường size**.
+* Bảng tại `0xE08F7174` chỉ là **cặp `ID + tên`** (`04010001` rồi `"PROP_PC_FLAVOR1_PARAM"`)
+  dùng cho thông báo `"... Cannot Find"`, không phải descriptor có size.
+* Các "size" tìm thấy khi quét (`0x15CA8` tại `0xE06D3E24`, `0x2964` tại `0xE08F7174`) đều là
+  **false positive** — kiểm tra disassembly quanh `0xE06D3DE0..0xE06D3E4E` cho thấy đó là **code**,
+  không phải literal pool.
+* `PTP_SetPictureStylePCFlavorParam` (`0xE048E41E`) **không tự kiểm size**: nó lấy `len` từ
+  `buf[0..3]`, rồi chuyển `buf+8` với `len-8` — không so với hằng số nào.
+
+**Kết luận B.1:** Không thể suy ra `len` kỳ vọng của R8 `1.5.0` bằng phân tích tĩnh trong phạm vi
+này. **Bắt buộc đo trên máy thật** (Bước 3.2 của kế hoạch: nạp `.pf3` bằng EOS Utility → Dump).
+
+### B.2 Round-trip trong QEMU — bị chặn bởi 2 giới hạn của harness
+1. **`R8_PROP_TRACE=1` quá chậm:** cờ này tắt TCG block chaining (`CF_NO_GOTO_TB`), QEMU chậm
+   hơn >10 lần. Đo thực tế: chạy 240 s wall-clock **không tới được mốc `21000 ms` virtual**
+   (`AUTO_BTN=0`, dump rỗng), nên không bắt được dòng `PROP_REQ: prop=0x04010001`.
+2. **FIO ghi là stub rỗng:** `r8.c` xử lý `case 8 (_FIO_CreateFile)` và `case 9 (_FIO_WriteFile)`
+   bằng `break;` (host dir read-only) ⇒ module **không thể** ghi `ML/LOGS/FLAVOR1.BIN` trong QEMU,
+   nên vòng lặp kín `SET → PropMgr → PROP_HANDLER → Dump → so byte` **không thực hiện được ở đây**.
+
+**Bằng chứng QEMU duy nhất thu được** (không tracer): dòng trạng thái trên màn hình sau khi bấm
+`SET` — `SET x1 [VELVIA50] rc=0 len=3072`, `ASSERT=0`; và khi chỉ bấm `RIGHT` thì **không** có
+dòng trạng thái (không gọi apply). Xem `analysis/fsgui_shelf_final.png`.
+
+**Kết luận B.2:** `_prop_request_change(0x04010001, buf, size)` chạy **không assert**, nhưng
+**chưa chứng minh được** PropMgr của Canon chấp nhận đúng `len` — phải kiểm trên máy thật.
+
+---
+
+## Task C (theo R8_HARDWARE_READINESS_PLAN.md) — Audit `consts.h`
+
+### C.1 P1 — `PROP_WB_SHIFT` trên R8 `1.5.0` ⇒ **SAI, phải dùng cặp 0x80000010 + 0x80000011**
+**Bằng chứng 1 (quét literal toàn ROM 64 MB):** `0x80000014` có **0 ref** ⇒ property này
+**không tồn tại** trên R8 `1.5.0`. Trong khi các ID cùng họ đều có:
+| ID | Số ref | Ví dụ |
+|---|---|---|
+| `0x80000010` | **23** | `0xE01D3418`, `0xE03421B0` |
+| `0x80000011` | **37** | `0xE0225120`, `0xE02710C0` |
+| `0x80000012` | 17 | `0xE0F45CB8` |
+| `0x80000013` | 16 | `0xE0F45CBC` |
+| `0x80000015` | 3 | `0xE07F3E28` |
+| `0x80000014` | **0** | — |
+
+**Bằng chứng 2 (định nghĩa sẵn có trong ML `src/property.h:274-275`):**
+```c
+#define PROP_WBS_GM 0x80000010 // signed 8-bit, len=4
+#define PROP_WBS_BA 0x80000011 // idem
+```
+⇒ WB Shift trên R8 là **hai property riêng** (Green/Magenta và Blue/Amber), **không** phải một
+`PROP_WB_SHIFT = 0x80000014` như code cũ giả định.
+
+**Kết luận:** `consts.h` của R8 **không** định nghĩa WB (phần này nằm ở `src/property.h` dùng
+chung). Việc cần làm khi nối màn White Balance của `fsgui`: ghi `0x80000010` (GM) và
+`0x80000011` (BA) thay vì `0x80000014`. **Chưa sửa file dùng chung** vì thay đổi đó ảnh hưởng
+mọi port khác; ghi nhận tại đây để làm ở module WB.
+
+### C.2 P2 — `LV_BOTTOM_BAR_DISPLAYED` & `LVAE_ISO_STRUCT`: **CHƯA ĐỦ BẰNG CHỨNG**
+* `LV_BOTTOM_BAR_DISPLAYED` (`consts.h:222`, hiện `0x0 // wrong, fake bool`): chưa tìm được
+  biến trạng thái tương ứng trong `gang100.bin`. **Giữ nguyên.**
+* `LVAE_ISO_STRUCT` (`consts.h`, hiện `0x117854`): mới có 1 bằng chứng phủ định (0 literal ref,
+  và `0xF844` @ `0xE07D32A0` đã chứng minh là chuỗi ASCII). **Chưa đủ 2 bằng chứng ⇒ giữ nguyên.**
+
+### C.3 P3 — Playback / RAW video: **CHƯA AUDIT, GIỮ NGUYÊN**
+`IMGPLAY_ZOOM_LEVEL_ADDR`, `MVR_190_STRUCT`, `MVR_BUFFER_USAGE`, `RSCMGR_POOLS`,
+`DRAM3_WORKMEM_AREAS`, `EDMAC_DX_CHANNEL_COUNT`: **không sửa**. Trạng thái: quay RAW video và
+playback-zoom **chưa được phép bật trên máy thật**.
+
+### C.4 Không có thay đổi nào vào `consts.h` trong Task C
+Theo Luật 6 (chỉ sửa khi có ≥2 bằng chứng độc lập), Task C **không sửa dòng nào** trong
+`consts.h`; toàn bộ kết quả ghi ở trên.
+
+---
+
+## Task D — Cổng dừng & Báo cáo tổng (R8_HARDWARE_READINESS_PLAN.md)
+
+### D.1 Xác nhận không sửa source nào
+`git status --porcelain | grep -E "\.(c|h|S)$"` → **rỗng**. Trong suốt Task A→D **không sửa**
+`r8.c`, `cpu-exec.c`, `consts.h`, hay bất kỳ file `.c/.h/.S` nào. Chỉ thêm/sửa tài liệu
+(`analysis/*.md`) và `scripts/test_r8_suite.sh` (sửa timing đã bị thay đổi nhầm rồi trả lại gốc).
+
+### D.2 Nguyên nhân thật của các lần suite "flaky" (đã tìm ra)
+**67 tiến trình `qemu-system-arm` bị treo ngầm**, load average lên **92.4**. Nguyên nhân: các
+lệnh chạy nền dạng `( cd ... && qemu ... & echo $! > pid )` chỉ `kill` subshell, **không kill**
+`qemu-system-arm`. Máy quá tải ⇒ virtual clock chậm ⇒ hàng loạt test timeout giả.
+Đã dọn bằng `pkill -f qemu-system-arm`; load về ~5. **Đây không phải lỗi code.**
+
+### D.3 Cổng dừng
+`./scripts/test_r8_suite.sh` sau khi dọn tiến trình và trả timing về gốc:
+```
+[PASS] boot-audit (24/24) | [PASS] lv | [PASS] ml-xcm | [PASS] ml-menu
+[PASS] ml-global-draw | [PASS] ml-lifecycle (4/4) | [PASS] ml-modules
+=== Summary: PASS=7 FAIL=0 ===
+```
+
+### D.4 Tổng kết Task A / B / C
+| Task | Kết quả | Bằng chứng |
+|---|---|---|
+| **A — `XimrExe`/Zico/`XCM[2]`** | `XimrExe` chỉ **post message** (`0xE082FD76`/`0xE082FF76`), context ở `msg+12`; cache reg `0xC1100730` ghi 0 sau `dsb sy`; **3 MMIO Zico**: `0xD2030000`, `0xD2370600`, `0xD2564000`; `XCM_SetSourceSurface` **chỉ lưu con trỏ**, không validate MARV | `analysis/ZICO_ARCHITECTURE.md` §7 |
+| **B — `0x04010001`** | **Không suy được `len` tĩnh**: bảng ROM là `{desc,name,id,handler}` không có size; PTP không tự check size. Round-trip QEMU **bị chặn** (tracer quá chậm + FIO write là stub rỗng) | `analysis/R8_150_AUDIT.md` — Task B |
+| **C — `consts.h`** | **P1 tìm ra:** `0x80000014` **0 ref** ⇒ R8 dùng `PROP_WBS_GM 0x80000010` (23 ref) + `PROP_WBS_BA 0x80000011` (37 ref). **P2/P3 chưa đủ 2 bằng chứng ⇒ không sửa `consts.h`** | `analysis/R8_150_AUDIT.md` — Task C |
+| **D — Cổng dừng** | `PASS=7 FAIL=0`, không sửa source | mục D.1–D.3 |
+
+### D.5 Việc còn phải làm trên máy R8 `1.5.0` THẬT (không thể kết luận từ QEMU)
+1. **Bước 1.2:** boot ML + XPan bar (chưa bật `fsgui`) → xác nhận Zico thật render sạch.
+2. **Bước 3.2:** nạp 1 `.pf3` bằng EOS Utility → `Debug → Dump User Def 1 -> SD` → so byte với
+   tool PF3 để chốt `len` thật của `0x04010001`.
+3. **Bước 3.3:** chỉ sau khi khớp 100% mới bấm `SET` hot-swap `.BIN`.
+4. **Chưa được phép** bật quay RAW video / playback-zoom (Task C P3 chưa audit).
+
+---
+
+## Lens Info (RF) — thử simulate trên QEMU: KHÔNG hoạt động, camera sở hữu property
+
+### Đã làm
+* Thêm vào `modules/fsgui/fsgui.c`:
+  - `fsgui_inject_test_lens()`: dựng payload **đúng `0x1DC` byte** (476 B, khớp
+    `SIZE_CHECK_STRUCT(prop_lens_static_data, 0x1DC)`), điền `attached=1 @0x000`,
+    `type=0x91 (RF) @0x001`, `lens_id=0x1234 @0x028`, `fl_wide=fl_tele=50 @0x02C/0x02E`,
+    `lens_firm_ver={1,2,3} @0x053`, `lens_name_len @0x05C`, `lens_name="RF50mm F1.8 STM" @0x05D`,
+    `lens_is_funct_exists=1 @0x0EC`; gọi `prop_request_change_unfiltered(0x8003009a, b, 0x1DC)`.
+  - Đọc ngược `lens_info` (export `0x001c7f00`) để chứng minh parser đã chạy.
+  - Menu `Inject test lens (RF50)` + cờ test `ML/SETTINGS/fsgui.auto.lens`.
+
+### Kết quả đo (QEMU)
+Dòng trạng thái sau khi inject:
+```
+LENS: 'NO LENS_NAME' id=0000 0-0mm exist=0
+```
+* `ASSERT=0` (nên handler **không** bị gọi với `len` sai — nó không được gọi lần nào).
+* `lens_info` vẫn ở giá trị mặc định ⇒ **PropMgr không publish lại** property sau khi host ghi.
+
+### Kết luận
+`PROP_LENS_STATIC_DATA (0x8003009a)` là **property do driver ngàm/lens sở hữu**, camera chỉ
+*publish* khi có lens thật (hoặc khi lens driver cập nhật). Ghi từ phía host **không tạo ra**
+sự kiện publish ⇒ **không thể exercise `lens.c` parser bằng cách bơm property**.
+
+### Các hướng thay thế (chưa làm)
+1. **QEMU: giả lập lens driver** để Canon tự publish `0x8003009a` — đúng bản chất nhưng phải
+   mô phỏng đường SPI/UART ngàm (lớn).
+2. **Máy R8 thật:** gắn 1 lens RF → ML nhận property thật; nếu `len != 0x1DC` thì
+   `lens.c:1363` sẽ ASSERT ngay ⇒ đây chính là phép đo cần làm (và là rủi ro đã ghi ở mục 10.2).
+3. **Chỉ kiểm tầng hiển thị:** ghi trực tiếp vào `lens_info` (export `0x001c7f00`) rồi
+   `lens_display_set_dirty()` — chứng minh thanh info vẽ đúng, **không** chứng minh parser.
+
+---
+
+## Phần 1 (EVF_AND_R8_BODY_GUI_PLAN.md) — Reverse cơ chế LCD ↔ EVF trên R8 `1.5.0`
+
+### 1.1 Kết quả quét `gang100.bin`
+
+**Chuỗi/chuỗi log tìm được (địa chỉ ROM):**
+| Địa chỉ | Nội dung |
+|---|---|
+| `0xE01967E4` | `"Display::DispDeviceCtrl.c"` — module điều khiển thiết bị hiển thị |
+| `0xE0197C3C` | `"Display::DispDeviceCtrlState.c"` |
+| `0xE0905CD2` | `EvfOutputReq` / `Line1OutputReq` / `Line2OutputReq` / `CVrm2OutputReq` / `InOutVram` / `InMainVram` |
+| `0xE017DAD5` | `VramAddr(Evf)(%d_%d)` · `0xE017DADC` `VramAddr(Evf) NULL` |
+| `0xE017DA94` | `VramAddr(Panel)(%d_%d)` · `0xE017DAAC` `VramAddr(Line)(%d_%d)` |
+| `0xE01976E0` | `"SetDisplayType"` (chỉ là **tên log**, không phải tên hàm) |
+| `0xE01976F0` | `"SetDspTyp<Prv> %#08x H:%d S0:%d S1:%d V:%d E:%d T:%d"` |
+| `0xE0197038` | `"…E:%d  T:%d  J:%d S:%d"` |
+| `0xE0196B74` | `"PROP_GetMulticastProperty : PROP_EVF_BRIGHTNESS"` |
+| `0xE01967C4` | `Disp_DevCtrl_EvfRegularlyUpdate` (đối xứng với `…PanelRegularlyUpdate`) |
+| `0xE04D6BD9` | `"[DOS] dosProximityJudge : …"` — bộ phán đoán cảm biến tiệm cận (eye sensor) |
+| `0xE0AC1899` | `"JudgeChangeDisplay() : (%d)(%d)(%d)(%d)(%d)"` + `angleState(%d)` |
+| `0xE0102411` | `"IMG_SCHE_EVF_MasterInitialize TimeOut(%#x)"` — EVF khởi tạo ở image scheduler |
+
+**Cơ chế thực tế (từ disassembly):**
+1. **`dispDevCtrl_SetDisplayType` @ `0xE019730C`** — state machine lớn; tham số là một word
+   có **bitfield thiết bị ở `bits 12..18`** (`and.w r0, r0, #0x7f000`).
+2. **`0xE017D928`** chọn VRAM theo **bitmask thiết bị**:
+   ```
+   if (flags & 0x0001) → VramAddr(Panel)   // LCD
+   if (flags & 0x0010) → VramAddr(Evf)     // EVF  <-- bit 4
+   if (flags & 0x1000) → VramAddr(Line)
+   ```
+3. **`0xE08E4B1A`** là bộ phân loại thiết bị, giải mã các mask `0x1`, `0x10`, `0x1000`,
+   `0x5000`, `0x9000`, `0x11000`, `0x21000`, `0x41000`, `0x28000000`, `0x48000000`.
+4. **Property liên quan đều tồn tại trên R8** (đếm literal):
+   * `PROP_LV_EVF_OVERLAY_ID = 0x0205003A` → **9 refs** (`0xE1F2B4E0`) — ML `property.h:69`
+   * `PROP_LV_LCD_OVERLAY_ID = 0x02050039` → **15 refs** (`0xE1F2B4B8`)
+   * `PROP_HDMI_CHANGE = 0x8003002C` → **14 refs**
+   (hai overlay này là property **output** camera→host, không phải lệnh để host đổi thiết bị)
+
+### 1.2 Kết luận trung thực
+1. **Không có property hay GUI event đơn lẻ nào để bật/tắt LCD ↔ EVF.** Việc chuyển là do
+   **state machine `Display::DispDeviceCtrl`** (bitmask thiết bị) kết hợp **`dosProximityJudge`**
+   (cảm biến mắt) và setting "Display control" trong menu Canon.
+2. **ML trên DIGIC X KHÔNG có code nhận biết EVF**: `EVF_STATE` chỉ được define cho DIGIC V
+   (`src/edmac-memcpy.c:389`, `src/propvalues.c:325`), `src/evf-hacks.c` chỉ dành cho **6D**.
+3. **Rủi ro thật trên máy R8 thật:** EVF có **vùng VRAM riêng** (`VramAddr(Evf)`) ⇒ nếu Canon
+   dùng `XCM`/compositor khác cho EVF, lớp `XCM[2]` của ML (Global Draw / XPan / ML Menu)
+   **có thể không hiện hoặc hiện sai tỉ lệ khi nhìn qua ống ngắm**. Đây là điều **phải test
+   trên máy thật** — QEMU không thể kết luận vì `r8_gfx_refresh()` chỉ composite một surface.
+4. Vì vậy **KHÔNG sửa `r8.c`** trong Phần 1: không có lệnh firmware sạch để nối vào phím `V`,
+   và bịa một "EVF mode" giả ở host sẽ tạo bằng chứng sai (vi phạm Luật 16 của skill).
+
+### 1.3 Việc cần làm khi có máy R8 thật
+* Bật LiveView → đưa mắt vào EVF → xem ML Global Draw / XPan bar có còn hiện đúng không.
+* Nếu **mất overlay trên EVF** ⇒ cần thêm nhánh EVF vào `compositor.c`/`bmp.c` (dùng
+  `PROP_LV_EVF_OVERLAY_ID 0x0205003A` + VRAM EVF) — việc này phải làm trên phần cứng thật.
+
+---
+
+## Real Hardware Bring-up Findings — Canon EOS R8 `1.5.0` (`5.7.9 0022(0b)`) & Bài học cải thiện QEMU
+
+### 1. Những gì ĐÃ XÁC NHẬN chạy thật trên phần cứng R8 `1.5.0`
+- **Boot chain hoàn chỉnh:** `EnableBootDisk` (`opcode 0x9052` qua Tornado macOS → `0x2001 params=[0]`) + ExFAT MBR `BOOTDISK`/`EOS_DEVELOP` (`set_exfat_bootable.py`) + `autoexec.bin` (`FOOTER_MAGIC 0xE12FFF13`, 32-bit XOR `0x00000000`) nạp và chạy trực tiếp trên R8 thật.
+- **Zico silicon + `XCM[2]` thật:** Cả `Hello, World!` lẫn **FULL Magic Lantern** (`B0_start` → `B7_ml_started`, đủ 15 task + `livev_tasks_create_r8`) đều boot sạch, mở LiveView, ghi `MAGIC.CFG` ra thẻ SD và mở được ML Menu với `0` crash khi tránh race boot.
+
+### 2. Các điểm mù của QEMU vừa phát hiện từ máy R8 thật (để cải thiện QEMU)
+| # | Hiện tượng trên R8 thật | Tại sao QEMU không bắt được | Cách đã vá trên ML & hướng nâng cấp QEMU |
+|---|---|---|---|
+| **1** | **`Prima::SensorDriverState.c:2858` (`INT-10h`, `0xE0C68973`) & `:2841` (`ImgSche`, `0xE0C686D3`)** — `ASSERT: nullptr` trên `*(0x16030 + 8)` lúc boot | QEMU chưa mô phỏng ngắt cảm biến thật (`INT-10h`) và timing song song của `ImgSche` lúc khởi động | **ML:** tạm tắt `SENSOR_DRIVER_STATE` + `CONFIG_RAW_LIVEVIEW` và thêm `msleep(1000)` trên `CONFIG_R8` trong `init.c` trước `DisablePowerSave`. **QEMU:** sau này nên mô phỏng thêm độ trễ/state của `ImgSche` để bắt boot-race sớm. |
+| **2** | **Cropmarks (XPan) không hiện mặc định** dù `crop.enable = 1` | QEMU ép sẵn `R8_OPEN_MENU=3` (`LV_OVERLAYS_MODE == 3`, clean screen), che mất việc máy thật khởi động ở mode HUD (`0`/`1`/`2`) khiến `zebra.c` đặt `lv_disp_mode = 1` | **ML:** đặt `lv_disp_mode = 0` trên `CONFIG_R8` trong `src/zebra.c` để XPan & Global Draw hiện ở mọi chế độ `INFO`. **QEMU:** thêm case test `LV_OVERLAYS_MODE != 3`. |
+| **3** | **Menu mở ra màn hình Welcome (`beta.warn = 2`, `menu.first = -17`)** khiến bấm phím khác `SET` bị thoát ngay | Test suite QEMU luôn gửi `0x14, 0x0A` (`TRASH + SET`) và dùng `MAGIC.CFG` tĩnh (SD FIO read-only không ghi đè lại `MAGIC.CFG`) | **Thẻ SD:** đặt `beta.warn = 0`, `menu.first = 0` trong `MAGIC.CFG`. **QEMU:** cân nhắc hỗ trợ FIO write có kiểm soát vào `/tmp/` để test lưu/đọc lại `MAGIC.CFG` và `Dump User Def 1`. |
+| **4** | **Bẫy `#define CONFIG_HELLO_WORLD`** nằm sót trong `src/init.c:51` | Khi `init.o` chưa bị force rebuild thì QEMU vẫn chạy binary cũ; khi đụng `features.h` mới lộ ra | **ML:** đã gỡ `#define CONFIG_HELLO_WORLD` và bọc `hw_log_line` trong `#ifdef`. **Build check:** nên thêm check `strings autoexec.bin | grep -q "Hello, World!"` vào `scripts/build_r8_ml.sh`. |

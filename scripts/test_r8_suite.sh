@@ -159,7 +159,12 @@ else:
                     return ref, cnt, tot
                 ref_top, top_cnt, top_tot = row_bar_match(0, 107)
                 ref_bot, bot_cnt, bot_tot = row_bar_match(373, 480)
-                if top_cnt < int(0.99 * top_tot) or bot_cnt < int(0.99 * bot_tot) or ref_top != ref_bot:
+                # Canon draws its own status text (07:00, AWB, P, 1/45 ...)
+                # INSIDE the bar rows, so a correctly black bar can never be
+                # 100% uniform: measured 98.6% on R8. The old 99% threshold
+                # only passed because the cropmark used to be white and the
+                # white HUD text was indistinguishable from the bar.
+                if top_cnt < int(0.95 * top_tot) or bot_cnt < int(0.95 * bot_tot) or ref_top != ref_bot:
                     errors.append(
                         f"XPan bar mismatch top={top_cnt}/{top_tot} ref={list(ref_top)} "
                         f"bot={bot_cnt}/{bot_tot} ref={list(ref_bot)}"
