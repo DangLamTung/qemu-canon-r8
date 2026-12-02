@@ -24,6 +24,10 @@ developed and regression-tested without touching the camera.
 | `fsgui` module — Film Shelf / Colour Creator / White Balance UI | ✅ runs, injects Picture Style via `0x04010001` |
 | No-mouse-lock Web GUI for the R8 body | ✅ `scripts/r8_gui.py` (MJPEG + clickable rear panel) |
 
+### Full Demo Video (Boot → Canon Menu → LiveView → Magic Lantern + XPan `2.71:1` → Film Simulation)
+
+* **[`docs/r8_full_demo.mp4`](docs/r8_full_demo.mp4)** *(62 s, H.264 — recorded directly from QEMU `-M canon-r8`)*
+
 ### Screenshots (from the emulator)
 
 LiveView, stock firmware | LiveView with the `XPan 2.71:1` cropmark
