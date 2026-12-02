@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Synchronized Magic Lantern build for Canon EOS R8 (1.5.0).
+#
+# Builds the ML core (autoexec.bin + R8_150.sym) and the five modules used by
+# the QEMU regression suite from a SINGLE pass, then installs all artefacts so
+# a .sym can never be newer than the .mo files that were compiled against it.
+#
+# Toolchain: ARM GNU 13.3 only (Homebrew 16.2 lacks newlib's stdint.h).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+ML="$HERE/ml_build_r8_150"
+PLATFORM="$ML/platform/R8.150"
+TOOLCHAIN="/Users/tungdl/Documents/MagicLatern/toolchain/arm-gnu-toolchain-13.3.rel1-darwin-arm64-arm-none-eabi/bin"
+SHIM="/tmp/tcshim"
+
+# --- Toolchain setup -------------------------------------------------------
+if [ ! -x "$TOOLCHAIN/arm-none-eabi-gcc" ]; then
+    echo "[FAIL] ARM GNU toolchain 13.3 not found at $TOOLCHAIN" >&2
+    exit 1
+fi
+
+mkdir -p "$SHIM"
+for t in readelf nm objdump objcopy strip ar; do
+    printf '#!/bin/bash\nexec "%s/arm-none-eabi-%s" "$@"\n' "$TOOLCHAIN" "$t" > "$SHIM/$t"
+    chmod +x "$SHIM/$t"
+done
+export PATH="$SHIM:$TOOLCHAIN:$PATH"
+STAT_CMD='stat -f "%N: %z bytes"'
+
+# Modules the regression suite loads (see sd_card/ML/MODULES).
+MODULES=(
+    "bench:bench"
+    "crop_rec:crop_rec"
+    "file_man:file_man"
+    "silent:silent"
+    "raw_video/mlv_lite:mlv_lite"
+)
+
+echo "=== [1/5] Building ML core (platform/R8.150) ==="
+make -C "$PLATFORM" -j4 CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD"
+
+echo "=== [2/5] Building ${#MODULES[@]} modules ==="
+for entry in "${MODULES[@]}"; do
+    src="${entry%%:*}"
+    name="${entry##*:}"
+    echo "--- module: $src"
+    make -C "$ML/modules" CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD" \
+        "$src/build/module_complete"
+done
+
+# --- Sanity: every artefact must exist before we copy anything -------------
+CORE_BIN="$PLATFORM/build/autoexec.bin"
+CORE_SYM="$PLATFORM/build/R8_150.sym"
+for f in "$CORE_BIN" "$CORE_SYM"; do
+    if [ ! -f "$f" ]; then
+        echo "[FAIL] Missing build output: $f" >&2
+        exit 1
+    fi
+done
+for entry in "${MODULES[@]}"; do
+    src="${entry%%:*}"
+    name="${entry##*:}"
+    if [ ! -f "$ML/modules/$src/build/$name.mo" ]; then
+        echo "[FAIL] Missing module output: $ML/modules/$src/build/$name.mo" >&2
+        exit 1
+    fi
+done
+
+echo "=== [3/5] Installing artefacts (single synchronized set) ==="
+mkdir -p "$HERE/build_R8_150_menu" "$HERE/sd_card/ML/MODULES"
+cp -f "$CORE_BIN" "$HERE/build_R8_150_menu/autoexec.bin"
+cp -f "$CORE_SYM" "$HERE/sd_card/ML/MODULES/R8_150.sym"
+for entry in "${MODULES[@]}"; do
+    src="${entry%%:*}"
+    name="${entry##*:}"
+    cp -f "$ML/modules/$src/build/$name.mo" "$HERE/sd_card/ML/MODULES/$name.mo"
+done
+
+# Any stray A/B binary from an earlier experiment must not linger.
+rm -f "$HERE/build_R8_150_menu/autoexec_AB.bin"
+
+echo "=== [4/5] Installed artefacts ==="
+ls -l "$HERE/build_R8_150_menu/autoexec.bin" \
+      "$HERE/sd_card/ML/MODULES/R8_150.sym" \
+      "$HERE/sd_card/ML/MODULES/bench.mo" \
+      "$HERE/sd_card/ML/MODULES/crop_rec.mo" \
+      "$HERE/sd_card/ML/MODULES/file_man.mo" \
+      "$HERE/sd_card/ML/MODULES/mlv_lite.mo" \
+      "$HERE/sd_card/ML/MODULES/silent.mo"
+
+echo "=== [5/5] ROM boot audit (must stay 24/24) ==="
+AUDIT_LOG="/tmp/r8_build_ml_audit.log"
+if ! python3 "$HERE/scripts/audit_r8_150_rom.py" >"$AUDIT_LOG" 2>&1; then
+    cat "$AUDIT_LOG"
+    echo "[FAIL] boot audit reported an error" >&2
+    exit 1
+fi
+OK_CNT="$(grep -c '^\[OK\]' "$AUDIT_LOG" || true)"
+echo "[audit] checks OK=$OK_CNT"
+if [ "$OK_CNT" -ne 24 ]; then
+    grep -v '^\[OK\]' "$AUDIT_LOG" || true
+    echo "[FAIL] boot audit expected 24 checks, got $OK_CNT" >&2
+    exit 1
+fi
+
+echo "[PASS] build_r8_ml.sh: core + ${#MODULES[@]} modules installed, audit 24/24"
