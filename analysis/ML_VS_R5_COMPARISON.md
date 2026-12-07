@@ -272,3 +272,72 @@ này rẻ và an toàn hơn nhiều so với máy thật (không thể brick).
 2. Nếu muốn firmware tự vẽ: phải giải quyết bài toán **wake GUI loop** trước
    (dùng `R8_LATE_GUI` hoặc cơ chế wake khác), rồi mới gọi `_prop_request_change`.
 3. File XPan thật: giai đoạn sau, cần patch đường crop/encode.
+
+---
+
+# PHẦN 2 — So sánh mới sau khi đọc `docs/xpan.md` (05/12/2026)
+
+Tham chiếu đầy đủ: [REF_CANON_R5_MOD.md](REF_CANON_R5_MOD.md).
+Nguồn: <https://github.com/WhiteAvocad0/canon-r5-mod> (R5 `2.2.1`).
+
+## 11. GIỐNG nhau
+
+| # | Điểm giống | R5 mod | R8 (dự án này) |
+|---|---|---|---|
+| 1 | Payload resident chạy bằng cơ chế boot của chính Canon | `autoexec.bin`, handoff `0x001994B0` | `autoexec.bin` qua `EnableBootDisk` → ExFAT VBR |
+| 2 | Thay ô `16:9` của Canon (không thêm slot mới) | slot `7` của `0x80040054` | patch slot `16:9` `6000×3368` trên 2 trang ROM |
+| 3 | Patch ROM tại chỗ bằng **remap trang 4 KiB** | 148 trang cho XPan | Dynamic MMU, tối đa 16 trang, đo được 20 trang/lần |
+| 4 | Ảnh ra do **encoder của Canon**, không upscale | JPEG `8192×3024` | JPEG `6000×2208/2512/2560` |
+| 5 | Kiểm tra giá trị stock trước khi ghi | witness + fingerprint contract | `old_value` từng patch + `mmu_reserve_pages_for_patches` |
+| 6 | Có đường **revert/stock replay** | replay lệnh gốc khi bị từ chối | `Revert all patches` (`unpatch_memory`) |
+| 7 | Chỉ phát hành source, không kèm ROM | có | có |
+| 8 | Audio qua loa trong bằng API của Canon | `SE_BeepStart`, 48 kHz | `SE_BeepStart` (`0xE02C739B`), **24 kHz** (R8 bắt buộc) |
+
+## 12. KHÁC nhau — và đây là chỗ mình đã đi sai
+
+### 12.1 LiveView native framing — **khác về bản chất, không phải khác về mức độ**
+
+| | R5 mod | R8 (đã thử) |
+|---|---|---|
+| Cách làm | **Hook hàm dựng khung gốc** `frame_native` (`0xE07C3DAA` / `0xE07F671E` / `0xE0392184`) + sửa **ROI nguồn** và **hằng số hàng** sinh từ **framing table `0xE20CFC64`** (3 360 B) | ① patch bảng cửa sổ hiển thị `0xE233738C` (ROM) ② patch bản `.data` RAM ③ vẽ đè trong `CBR_VSYNC` |
+| Ai vẽ thanh đen | **Canon tự vẽ** (không ghi VRAM, không Global Viewport) | ① ② không vẽ gì; ③ tự vẽ |
+| Kết quả thật | ✅ có thanh live trên LCD **và** EVF | ❌ ① ② không đổi gì; ③ **crash** `AEWBState.c:765 INT-84h` (14×) |
+
+**Kết luận cứng:** cả ba hướng của mình đều **sai loại**. Hướng đúng là **hook + framing
+table**, tức là phải tìm trên R8 `1.5.0`:
+- hàm tương đương `frame_native`,
+- bảng tương đương `0xE20CFC64` (R5 dài 3 360 byte).
+
+Đây là việc **chưa từng làm** — trước giờ mình chỉ đi tìm "bảng cửa sổ", không đi tìm
+"bảng hàng khung".
+
+### 12.2 Các khác biệt khác
+
+| Hạng mục | R5 mod | R8 (dự án này) |
+|---|---|---|
+| Số tỷ lệ | 1 (XPan `512:189`) thay `16:9` | **6** preset: `65:24`, `2.39`, `2.35`, `2.00`, `1.85`, `3:1` |
+| RAW | giữ canvas `8192×5464`, crop metadata trong CR3 | **chưa** làm RAW, chỉ JPEG |
+| Playback masking | hệ hook `fit` `0xE0710D04` + `guide` `0xE06CBFD6` + token theo ảnh | **chưa có** |
+| Review sau chụp | thanh XPan ngay frame đầu (đã sửa qua nhiều build) | **chưa có** |
+| Nhãn `Q` / menu | sửa string `271` → `'XPan'` | nhãn nằm trong menu ML, không đụng Canon |
+| Kiến trúc | **nhiều hook code nhỏ** + witness (34 hook) | **patch dữ liệu** (18 patch) |
+| Quy mô | 148 trang / 34 hook / 10 L2 | 2 trang / 18 patch (+ MMU động tối đa 16 trang) |
+| Mức bằng chứng | proof matrix công khai, nhiều mục owner-confirmed | ảnh tĩnh đã xác nhận; LiveView chưa |
+| Open Gate | **"R6-family ports: not started"** | có nhánh riêng theo R6 `1.9.0` (chưa xong) |
+
+### 12.3 Bài học phương pháp (quan trọng hơn cả kỹ thuật)
+
+1. **Không đoán địa chỉ.** `docs/porting.md` của họ cấm thẳng: *"never port addresses by
+   guessing offsets from another ROM"*. Mình đã vi phạm đúng điều này nhiều round
+   (quét pattern, thử hàng ROM, patch RAM theo mẫu giá trị) → 21 crash log.
+2. **Mọi đường ghi phải có witness + đường từ chối.** Họ replay nguyên lệnh gốc khi nghi ngờ;
+   mình thì áp rồi mới biết sai.
+3. **Không ghi VRAM, không vẽ đè.** Overlay là nguồn crash; native mới là đích.
+4. **LiveView và Playback là hai đường riêng**, phải xử lý riêng.
+
+## 13. Việc tiếp theo rút ra từ so sánh này
+
+Trên `gang100.bin` (R8 `1.5.0`), cần tìm — **bằng đọc, không bằng đoán**:
+1. bảng hàng khung tương đương `0xE20CFC64` (R5: 3 360 byte);
+2. hàm đọc bảng đó (tương đương `frame_native`);
+3. xác nhận bằng probe **chỉ đọc** trên máy trước khi ghi bất cứ gì.
