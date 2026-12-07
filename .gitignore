@@ -15,8 +15,27 @@ analysis/zico/
 !build_R8_150_menu/autoexec.bin
 !build_R8_150_helloworld/autoexec_new.bin
 
-# External ML source clone & local dev experiments
-ml_build_r8_150/
+# External ML source clone: ignore upstream ML & build artefacts, track only R8 1.5.0 port sources
+ml_build_r8_150/*
+!ml_build_r8_150/platform/
+ml_build_r8_150/platform/*
+!ml_build_r8_150/platform/R8.150/
+!ml_build_r8_150/src/
+ml_build_r8_150/src/*
+!ml_build_r8_150/src/patch.h
+!ml_build_r8_150/src/patch.c
+!ml_build_r8_150/modules/
+ml_build_r8_150/modules/*
+!ml_build_r8_150/modules/ogate/
+!ml_build_r8_150/modules/ogprobe/
+!ml_build_r8_150/modules/xpan_mmu/
+!ml_build_r8_150/modules/audiose/
+!ml_build_r8_150/modules/batt_v/
+!ml_build_r8_150/modules/fsgui/
+!ml_build_r8_150/modules/fspost/
+!ml_build_r8_150/modules/lvlut/
+!ml_build_r8_150/modules/mmutest/
+!ml_build_r8_150/modules/mvtest/
 build_R8_150_helloworld/nac1/
 build_R8_150_helloworld/nac2/
 
@@ -63,3 +82,9 @@ third_party/
 *.orig
 *.rej
 analysis/fsgui_*.png
+
+# ML runtime logs, crash locks, and Python caches
+sd_card/ML/MODULES/LOADING.LCK
+sd_card/ML/LOGS/
+**/__pycache__/
+*.pyc
