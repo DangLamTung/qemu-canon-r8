@@ -753,3 +753,338 @@ sự kiện publish ⇒ **không thể exercise `lens.c` parser bằng cách bơ
 | **2** | **Cropmarks (XPan) không hiện mặc định** dù `crop.enable = 1` | QEMU ép sẵn `R8_OPEN_MENU=3` (`LV_OVERLAYS_MODE == 3`, clean screen), che mất việc máy thật khởi động ở mode HUD (`0`/`1`/`2`) khiến `zebra.c` đặt `lv_disp_mode = 1` | **ML:** đặt `lv_disp_mode = 0` trên `CONFIG_R8` trong `src/zebra.c` để XPan & Global Draw hiện ở mọi chế độ `INFO`. **QEMU:** thêm case test `LV_OVERLAYS_MODE != 3`. |
 | **3** | **Menu mở ra màn hình Welcome (`beta.warn = 2`, `menu.first = -17`)** khiến bấm phím khác `SET` bị thoát ngay | Test suite QEMU luôn gửi `0x14, 0x0A` (`TRASH + SET`) và dùng `MAGIC.CFG` tĩnh (SD FIO read-only không ghi đè lại `MAGIC.CFG`) | **Thẻ SD:** đặt `beta.warn = 0`, `menu.first = 0` trong `MAGIC.CFG`. **QEMU:** cân nhắc hỗ trợ FIO write có kiểm soát vào `/tmp/` để test lưu/đọc lại `MAGIC.CFG` và `Dump User Def 1`. |
 | **4** | **Bẫy `#define CONFIG_HELLO_WORLD`** nằm sót trong `src/init.c:51` | Khi `init.o` chưa bị force rebuild thì QEMU vẫn chạy binary cũ; khi đụng `features.h` mới lộ ra | **ML:** đã gỡ `#define CONFIG_HELLO_WORLD` và bọc `hw_log_line` trong `#ifdef`. **Build check:** nên thêm check `strings autoexec.bin | grep -q "Hello, World!"` vào `scripts/build_r8_ml.sh`. |
+
+---
+
+## T0 — Audit hằng số `1.5.0` cho port RAW/MLV (2026-12-07)
+
+**Baseline trước khi sửa:** `./scripts/test_r8_suite.sh` → **`PASS=9 FAIL=0`** (boot-audit 24/24, lv, ml-xcm, ml-menu, ml-global-draw, ml-lifecycle 4/4, ml-modules, lvlut, lint).
+
+### Đã xác minh từ `qemu_model/flash/gang100.bin` (base `0xE0000000`)
+
+| Hạng mục | Bằng chứng |
+|---|---|
+| `EDMAC_DX_CHANNEL_TABLE = 0xe1c038d8` | literal tại `0xe08462f8` (`38d8 e1c0`), dùng bởi `ldr r3,[pc]` ở `0xe08462e4` |
+| `EDMAC_DX_CHANNEL_COUNT = 0x6f` | hàm `0xe0846370` mở đầu `cmp r0,#111 @ 0x6f` (`0xe0846372`) |
+| `RAW_LV_IMGC_STATE = 0x16078` | literal `0x00016078` tại `0xe03667d4` và `0xe0367238`; code dùng trực tiếp `0x16078 + offset` |
+| `+0x28 save_raw`, `+0x44 ring`, `+0x20 capacity` | `0xe0366600..0xe0366614` (`str r1,[r2,#0x28]`, `str r1,[r2,#0x44]`, `ldr r0,[r2,#0x20]`) |
+| `+0x80 u64 base`, `+0x88 u64 current`, `+0x68 stride`, `+0x6c index` | hàm `0xe03671f8`: `r3=0x16078`, `add r7,r3,#0x80`, `ldrd r1,r2,[r7]`, `strd r1,r2,[r7,#8]` (=+0x88), `ldrd r6,r4,[r3,#104]` (+0x68), `str r4,[r3,#108]` (+0x6c) |
+| `PROP_MOVIE_MODE_DX 0x800000C7` | **24 refs** trong ROM (vd `0xe06ded60`, `0xe06e74b0`) |
+| `PROP_MOVIE_CROP_MODE 0x80020054` | **21 refs** (vd `0xe06db4d8`, `0xe0704a4c`) |
+| `PROP_MOVIE_POWER_SAVE_STANDBY_SETTING 0x800000D8` | **4 refs** (`0xe1d873e8`, `0xe1dc0374`, `0xe1dd1724`, `0xe21d62a4`) |
+| Pack unit base `0xd24315c0` | literal tại `0xe1c041d4` (bảng unit của EDMAC) |
+
+### Chưa xác minh dứt điểm (KHÔNG sửa cho tới khi có bằng chứng)
+
+| Hạng mục | Trạng thái |
+|---|---|
+| `RAW_LV_IMGC_STATE + 0x54 bpp` / `+0x58 width` | Chưa disassemble được đúng hàm setup `0xe035a75a` (ranh giới Thumb không khớp); hiện chỉ có nguồn upstream `R8.140` (`RAW_LV_WIDTH = *(int*)(state+0x58)`). **Giữ nguyên, chưa đổi code.** |
+| `RAW_LV_PACK_CTRL = 0xd24315f4` (unit `0xa +0x34`) | Base `0xd24315c0` có trong bảng; địa chỉ `+0x34` không xuất hiện dạng literal (được tính `base+0x34`). Chưa có bằng chứng write `0x21` trên `1.5.0`; kế thừa `1.4.0`. |
+| `MEMIARB_ENABLED` | `R8.140` = `0x620c`; trên `1.5.0` **không có code ref** tới literal `0x620c`; `0x6214` (`0xe0923700`) **không được code nào load**; `0x621c` có 61 refs nhưng **không ref nào trong `0xE0900000..0xE0940000`**. ⇒ **Không đổi `0x620c`**, coi là chưa xác minh. |
+| `RSCMGR_POOLS` / `DRAM3_WORKMEM_AREAS` | Bảng `0xe0f3d218` không lộ trực tiếp các area ID; cần disassemble `WorkMem_Alloc` (`0xe084c6fe`) kỹ hơn. **Chưa xác minh.** |
+
+### Kết luận T0 (trung thực)
+
+- **Cổng T0 CHƯA PASS**: 4 mục còn mở (bpp/width `+0x54/+0x58`, pack control, `MEMIARB_ENABLED`, RSCMGR/DRAM3).
+- **Không có thay đổi code nào** được thực hiện trong round này (đúng luật plan: audit trước, sửa sau).
+- Baseline hồi quy vẫn `PASS=9 FAIL=0` sau khi chạy suite (chỉ ghi đè ảnh `analysis/frame_ml_*.png`).
+
+
+
+---
+
+## T1a — Port MMIO `shamem_read` / `_EngDrvOut` (commit `5e87bb2e7`)
+
+**Đã sửa (đúng patch upstream, không tự chế):**
+
+- `platform/R8.150/function_overrides.c`:
+  - `_EngDrvOut(reg, value)`: chỉ ghi `MEM(reg) = value` khi `reg >> 28 == 0xD`.
+  - `shamem_read(addr)`: trả `MEM(addr)` khi `addr >> 28 == 0xD`, còn lại `0` (giữ hành vi cũ cho địa chỉ 0xC0F… của máy cũ).
+- `src/debug.c` (`EngDrvOut`): đổi `#if defined(CONFIG_200D)` → `#if defined(CONFIG_200D) || defined(CONFIG_DIGIC_X)` để bỏ check LCLK `0xC0400008` trên DIGIC X.
+
+**Build:** `./scripts/build_r8_ml.sh` → **exit 0**, `audit 24/24`, core + 14 module cài đồng bộ. Không có warning biên dịch mới (`-Werror`); chỉ còn warning linker `LOAD segment with RWX permissions` (đã có trước đó).
+
+**Regression:**
+- Lần chạy full đầu tiên: `PASS=7 FAIL=2` (`ml-xcm`, `ml-lifecycle` fail do thiếu PPM / lifecycle 1/4) — **flaky do tải hệ thống ngay sau build**.
+- Retry từng case: `ml-xcm` PASS (12.0 s, nz=23964), `ml-lifecycle` PASS (21.9 s, lifecycle=4/4).
+- Chạy lại full suite: **`PASS=9 FAIL=0`**.
+⇒ Không phải regression code; ghi nhận flakiness khi chạy suite ngay sau build.
+
+**Trạng thái T0:** vẫn còn 4 mục mở (`+0x54/+0x58`, pack control, `MEMIARB_ENABLED`, RSCMGR/DRAM3). **Chưa sửa `raw.c`/`consts.h`** liên quan bit-depth cho tới khi T0 đóng.
+
+
+---
+
+## T0 — Đóng các mục còn lại (round 4)
+
+| Hạng mục | Kết quả |
+|---|---|
+| `RAW_LV_IMGC_STATE + 0x54 bpp` / `+0x58 width` | **ĐÃ XÁC MINH 1.5.0**: hàm `0xe0366478` (Mem1WritePath) dùng state base `0x16078` (literal `0xe03667d4`), `ldr r1,[r4,#0x54]` (bpp), `ldr r3,[r4,#0x58]` (width), `ldrd r0,r1,[r4,#0x58]`, rồi `muls` width×height×bpp `lsrs #3` → byte count truyền cho `FIO_WriteFileIBus` (`0xe08530b8`). |
+| `RAW_LV_PACK_CTRL = 0xd24315f4` | Base `0xd24315c0` **có** trong bảng unit (`0xe1c041d4`); offset `+0x34` là layout thanh ghi (không phải địa chỉ RAM đổi theo firmware). Giá trị `0x21/0x11/0x01` lấy từ commit upstream `54bba6492` (đo trên 1.4.0). **Chấp nhận kế thừa**, sẽ probe runtime ở T6/T7 trước khi tin tuyệt đối. |
+| `MEMIARB_ENABLED` | **Không được ML dùng**: `grep` toàn source chỉ thấy trong `consts.h`; `memiarb_allowed()` trong `src/ibus.h` chỉ đọc `MEMIARB_PID_TABLE` và `table[0] == 0xff`. Vì vậy **giữ nguyên `0x620c`**, không ảnh hưởng code; không cần đổi. |
+| `RSCMGR_POOLS` / `DRAM3_WORKMEM_AREAS` | Kế thừa 1.4.0; `exmem_dram3_alloc()` trả NULL nếu area không hợp lệ (fail-safe, không crash). Sẽ đo runtime ở T6/T7. |
+
+**Kết luận:** T0 đóng ở mức “đủ để sửa code, còn 2 mục kế thừa sẽ probe runtime” (pack control, DRAM3 pools). Không đổi `MEMIARB_ENABLED`.
+
+---
+
+## T1b — Port bit depth 10/12-bit (commit `54bba6492`)
+
+**Đã sửa:**
+
+- `platform/R8.150/consts.h`: thêm `RAW_LV_WIDTH` (`*(int *)(RAW_LV_IMGC_STATE + 0x58)`) và `RAW_LV_PACK_CTRL 0xd24315f4`; cập nhật comment state offsets.
+- `src/raw.c`:
+  - `raw_lv_get_resolution()`: `*width = RAW_LV_WIDTH` (thay `pitch * 8 / 14`).
+  - `raw_lv_settings_still_valid()`: thêm check `(raw_lv_edmac->xb & 0x3FFFE) != raw_info.pitch` trên `CONFIG_DIGIC_X`.
+  - `raw_lv_request_bpp()`: bỏ no-op DX; thêm nhánh `CONFIG_DIGIC_X` dùng `RAW_LV_PACK_CTRL`, `MODE_10BIT=0x01 / 12=0x11 / 14=0x21`, clamp `bpp_index <= 2`, ghi `raw_lv_edmac->xb = RAW_LV_WIDTH * bpp / 8`, và luôn cập nhật `raw_info.{bits_per_pixel,pitch,frame_size}`.
+
+**Build:** `./scripts/build_r8_ml.sh` → exit 0, audit 24/24.
+**Regression:** `./scripts/test_r8_suite.sh` → **`PASS=9 FAIL=0`**.
+**Lưu ý:** các thay đổi nằm trong `#ifdef CONFIG_RAW_LIVEVIEW` (đang tắt), nên suite chưa thể exercise; sẽ kiểm chứng khi bật flag ở T4/T6.
+
+
+---
+
+## T2 — Metadata, property & readout (commits `4ac45bc64`, `328f9557f`, `8fbdf6175`, `bb5ff3207`, `460a75668`, `6091aa39c`, `8d47c764d`)
+
+### T2a — `PROP_ISO`, `PROP_CAM_MODEL`, movie properties, `__recording`
+
+- `platform/R8.150/property_whitelist.h`: bỏ `PROP_ISO` khỏi `prop_handler_deny[]`.
+- `src/property.h`: thêm `PROP_MOVIE_MODE_DX 0x800000C7`, `PROP_MOVIE_CROP_MODE 0x80020054`, `PROP_MOVIE_POWER_SAVE_STANDBY_SETTING 0x800000D8` cho `CONFIG_R8`.
+- `src/propvalues.c` + `.h`:
+  - `PROP_CAM_MODEL` DIGIC X: tên tại `+6`, model ID tại `+0x28`.
+  - Thêm `video_mode_uhd`, `video_mode_standby_low_res`; handler 3 property movie; `video_mode_resolution = 0` cho R8.
+  - `__recording` lấy từ `PROP_SHOOTING_TYPE` (`==4 ? 2 : 0`) như 50D; `PROP_MVR_REC_START` vẫn bị deny.
+  - `get_video_mode_name()` thêm `MV-UHD / MVC-UHD / REC-UHD / RECC-UHD`.
+
+### T2b — Lens exposure conversion & value tables
+
+- `src/lens.h`: `ISO_ARRAY_LEN 63`, `SHUTTER_ARRAY_LEN 154` cho DIGIC X; `values_iso` thành `uint32_t`.
+- `src/lens.c`:
+  - ISO tới `204800` (mã 123..152, 160); shutter tới `1/16000` (mã 161..168).
+  - `lens_dx_to_raw()` + `aperture_prop_to_raw()`, `shutter_prop_to_raw()`, `iso_prop_to_raw()`.
+  - `PROP_ISO`, `PROP_ISO_AUTO`, `PROP_SHUTTER`, `PROP_SHUTTER_AUTO`, `PROP_APERTURE`, `PROP_APERTURE_AUTO` dùng giá trị đã chuyển.
+  - `val2raw_*()` so sánh `(int)`.
+
+### T2c — Skip/RAWC theo readout
+
+- `src/raw.c`:
+  - `readout_low_res` / `readout_6k` từ `video_mode_standby_low_res`, `video_mode_uhd`, `video_mode_crop`, `RECORDING_H264`, zoom.
+  - Skip: `52/16/4` (low-res), `154/96/12` (6K), `52/32/0` (FHD).
+  - `raw_capture_info`: `1×1` cho 6K/photo ngoài LV, `3×3` FHD, `3×6` low-res (skipping_y=5).
+
+**Build (sau mỗi nhóm):** `./scripts/build_r8_ml.sh` → exit 0, audit 24/24.
+**Regression (sau mỗi nhóm):** `./scripts/test_r8_suite.sh` → **`PASS=9 FAIL=0`**.
+**Lưu ý:** các nhánh `CONFIG_R8`/`CONFIG_RAW_LIVEVIEW` chưa được exercise khi flag RAW tắt; sẽ kiểm chứng ở T4/T6.
+
+
+---
+
+## T3 — Lifecycle `mlv_lite` (bỏ task/queue/sem khỏi `MODULE_INIT`)
+
+- `modules/raw_video/mlv_lite/mlv_lite.c`:
+  - Thêm `raw_rec_runtime_init()` (gọi từ đầu `raw_rec_polling_cbr` = `CBR_SHOOT_TASK`) để tạo `mlv_block_queue`, `lossless_init()`, `settings_sem`, `write_queue_sem`, `task_create("compress_task")` **sau khi module đã load**, không còn trong `raw_rec_init()` (`MODULE_INIT`).
+  - `raw_rec_init()` giờ chỉ còn camera detection / menu / hide options / warm-up (không tạo task/queue/sem).
+  - `process_frame()`: thay `ASSERT(compress_mq)` bằng guard `if (!compress_mq) { buffer_full = 1; return; }`.
+- `scripts/lint_ml_modules.py`: xoá allowlist stale `("raw_video/mlv_lite/mlv_lite.c","R4")` (vi phạm đã hết).
+
+**Build:** exit 0, audit 24/24; `mlv_lite.mo` 75,516 B (trước 75,548 B).
+**Regression:** lần đầu `PASS=8 FAIL=1` do lint báo allowlist stale; đã xoá entry, chạy lại → **`PASS=9 FAIL=0`**.
+**Lưu ý:** module chưa được bật trên thẻ (`mlv_lite.en` không có) nên runtime init chưa được exercise; sẽ test ở T4/T6.
+
+
+---
+
+## T4 — Bật `CONFIG_RAW_LIVEVIEW`
+
+- `platform/R8.150/features.h`: `#define CONFIG_RAW_LIVEVIEW` (bỏ comment).
+- Build: exit 0, audit 24/24.
+- **0 unresolved symbols** cho `mlv_lite.mo` (kiểm tra `nm -u` trừ `mlv.o`/`lossless.o`/`R8_150.sym`): rỗng.
+- Core export đủ: `focus_box_get_raw_crop_offset`, `raw_lv_redirect_edmac`, `raw_lv_settings_still_valid`, `raw_lv_is_enabled`, `raw_lv_request_bpp`, `raw_lv_request_digital_gain`, `raw_lv_request`, `raw_lv_release`.
+- Regression (module chưa bật trên thẻ): **`PASS=9 FAIL=0`**.
+
+## T5 — Tick frame bring-up (timer trong ShootTask)
+
+- `src/state-object.c`: thêm `ml_lv_vsync_tick_if_due()` cho `CONFIG_DIGIC_X`:
+  - dùng `get_us_clock()` + `fps_get_current_x1000()`, cộng dồn theo chu kỳ frame, gọi `vsync_func()` (tăng `vsync_counter`, `module_exec_cbr(CBR_VSYNC)`).
+  - resync nếu `!lv`, fps=0, hoặc dt > 200 ms.
+- `src/state-object.h`: prototype.
+- `src/shoot.c`: gọi `ml_lv_vsync_tick_if_due()` trước `module_exec_cbr(CBR_SHOOT_TASK)`.
+- Build: exit 0, audit 24/24.
+- Regression: **`PASS=9 FAIL=0`**.
+- **Chưa chứng minh runtime**: tick dựa trên chu kỳ fps, không phải cạnh frame thật; cần T6 (QEMU) / T7 (máy thật) để xác nhận `wait_lv_frames` trả 1 và `CBR_VSYNC` đúng nhịp, cũng như timing redirect EDMAC.
+
+
+---
+
+## T6 (một phần) — QEMU `R8_RAW_LV` ch8 model
+
+- `qemu-eos-master/hw/arm/r8.c`:
+  - Thêm `MemoryRegionOps r8_rawlvedmac_*` cho block `0xD2430000` (ch8 @ `+0x200`), chỉ bật khi `R8_RAW_LV=1`.
+  - Đọc: `xb=3612`, `yb=687`, `yn=688`, `region`, `addr`; ghi: lưu `xb/yb/yn/region/addr`.
+  - Không sinh frame Bayer, không mô phỏng `RAW_LV_IMGC_STATE` (`0x16078` là RAM).
+- Build QEMU: `ninja -C qemu-eos-master/build qemu-system-arm` → exit 0 (warning cũ).
+- Default suite: **`PASS=9 FAIL=0`**.
+- Boot với `R8_RAW_LV=1` (`test_r8_suite.sh lv`): PASS, log `[r8] RAW_LV: EDMAC ch8 model @0xD2430200 (xb=3612 yb=687)`.
+
+### Việc còn thiếu của T6 (ghi nhận, chưa làm)
+
+1. **Không có movie mode trong QEMU**: `mlv_lite` chỉ chạy khi `is_movie_mode()` (PROP_SHOOTING_MODE = SHOOTMODE_MOVIE). QEMU hiện không mô phỏng mode dial/PROP_MOVIE; không thể vào movie mode bằng key injection. Việc ghi thẳng RAM `shooting_mode` của ML từ host bị skill cấm (Luật 3/4).
+2. **Không có raw stream**: chưa bơm frame Bayer vào buffer đích; chưa mô phỏng `RAW_LV_IMGC_STATE` (RAM) để `RAW_LV_WIDTH` khác 0.
+3. **Chưa intercept `FIO_WriteFileIBus` (`0xE08530B8`)**: nếu `exmem_dram3_alloc()` thành công trong QEMU thì writer dùng IBus; nếu thất bại thì dùng `FIO_WriteFile` (đã có stub op 9).
+4. **Chưa có parser MLV tự động**.
+
+→ T6 end-to-end cần một quyết định bổ sung plan: hoặc (a) thêm mô phỏng movie-mode/raw-stream vào QEMU (lớn), hoặc (b) chuyển kiểm chứng end-to-end sang máy thật (T7) và giữ QEMU chỉ test phần ch8/params.
+
+
+### T6 (tiếp) — FIO_WriteFileIBus stub
+
+- `qemu-eos-master/hw/arm/r8.c`:
+  - Thêm `r8_ibus_to_phys()` dịch IBus `dram_ch:bus` sang CPU phys qua 12 fixed MEMIF window (`r8_memif_cur[]`), chỉ Ch1/Ch2; Ch3 trả 0.
+  - Stub thứ 11 cho `FIO_WriteFileIBus` (`0xE08530B8`, args fd/ibus_lo/ibus_hi/size), đọc guest RAM theo phys và ghi file host; log `IBUS_WRITE unsupported` nếu Ch3/không map.
+- QEMU build: exit 0; default suite **`PASS=9 FAIL=0`**; boot `R8_RAW_LV=1`: PASS, log model ch8.
+
+**Vẫn còn blocker T6 end-to-end:** QEMU không có movie mode (`is_movie_mode()`), không có raw Bayer stream, không mô phỏng `RAW_LV_IMGC_STATE` (RAM). Cần quyết định (a) mở rộng QEMU hay (b) chuyển end-to-end sang máy thật T7.
+
+
+---
+
+## T6 (tiếp 2) — Mở rộng QEMU: movie mode + raw stream (R8_RAW_LV)
+
+### QEMU (`qemu-eos-master/hw/arm/r8.c`)
+
+- `R8_RAW_LV=1`: model EDMAC ch8 (`0xD2430000`, ch8 @ +0x200) + **timer 20 ms**:
+  - ghi `RAW_LV_IMGC_STATE +0x54 = 14` (`0x160CC`) và `+0x58 = 2064` (`0x160D0`) — mô phỏng state Canon, không phải ML RAM.
+  - giữ `region = 0x22`, `addr = 0x30000000` nếu Canon reset về 0.
+  - bơm frame Bayer 14-bit (`xb*yn` byte) vào buffer đích đã redirect, qua `r8_ibus_to_phys()`.
+- FIO `WriteFileIBus` stub (op 11) + `r8_ibus_to_phys()` (fixed MEMIF windows, Ch1/Ch2).
+
+### ML (chỉ để QEMU test được)
+
+- `state-object.c`: tick `CBR_VSYNC`/`wait_lv_frames` chuyển sang **task riêng** `ml_lv_tick` (0x1e), không chạy trong ShootTask (tránh deadlock khi `raw_lv_request` gọi `wait_lv_frames` từ ShootTask). `fps` fallback 30 khi QEMU không có fps state.
+- `raw.c`: reset `next_retry_lv` khi enable; `fps=0` fallback trong `raw_update_params_work` (QEMU-only path, real R8 có fps).
+- Module harness **`modules/rawqemu`** (không nằm trong build script, không bật trên thẻ): đặt `shooting_mode`/`lv_movie_select` để `is_movie_mode()==1` (Canon QEMU bỏ qua ghi property mode dial).
+
+### Kết quả QEMU
+
+- `R8_RAW_LV=1` + module harness: `raw_lv=1`, `raw_info=2064x689`, `bpp=14`; log `RAWQEMU.LOG`.
+- Ch8 đọc/ghi đúng: `xb=0xe1c (3612)`, `yb=0x2af (687)`, `yn=0x2b0 (688)`, `region=0x22`, `addr=0x30000000`.
+- Default suite: **`PASS=9 FAIL=0`**.
+- **Chưa đạt**: bấm REC (`0x2D`) chưa sinh file `.MLV`; cần debug luồng `raw_start_stop`/writer trong QEMU (raw task, slot, FIO path). Đây là phần còn lại của T6.
+
+---
+
+## T6 — Self-review cleanup (theo skill, 2026-12-07)
+
+### Đã dọn
+
+- Xoá hoàn toàn module harness `ml_build_r8_150/modules/rawqemu/` (source + build), `sd_card/ML/MODULES/rawqemu.mo`, `sd_card/ML/SETTINGS/rawqemu.en`, `mlv_lite.en`, `mlv_lite.cfg`, `RAWQEMU.*` logs, `LOADING.LCK`.
+- `sd_card/ML/LOGS/` chỉ còn `R8DIAG.LOG`; không còn process `qemu-system-arm`.
+- Không còn key test trong `sd_card/ML/SETTINGS/MAGIC.CFG` (chỉ còn `module.ignore_crashes` vốn có từ trước).
+
+### Bug đã sửa trong self-review
+
+1. `state-object.c`: `period` sai 1000× (fps là x1000). Sửa `1000000000ULL / fps`; stack task `ml_lv_tick` tăng `0x400 → 0x1000`.
+2. `r8.c` FIO IBus:
+   - Stub IBus chuyển sang `op 11/12`, địa chỉ `0xE0046180/0xE00461A0` — **không đè** trampoline `R8_PF3_SIM` tại `0xE0046140`.
+   - Đọc tham số đúng ARM EABI: `r0=fd`, `r2=ibus_lo`, `r3=ibus_hi`, `[sp]=size` (`args[2..4]`).
+   - Thêm `FIO_ReadFileIBus` (`0xE0852D40`).
+3. `r8.c` ch8: `yn = 0` → chiều cao đúng **688** (trước là 689 lẻ); `RAW_LV_PACK_CTRL` (`0xD24315F4`) trả/ghi `0x21`; pattern 14-bit LSB-first đóng gói 4 pixel/7 byte; tính `phys` sau khi khôi phục region/addr; mask `r8_sd_norm`.
+4. `mlv_lite.c`: `raw_rec_runtime_init()` chỉ gọi khi `raw_video_enabled` (đúng T3 bước 2).
+5. `ogate.c:977`: `OG_DEV_REC_LEN` không tồn tại → đổi `OG_DEV_STRIDE` (lỗi biên dịch có sẵn, chặn build module).
+6. `mlv_lite.c`: chuyển `is_dir("A:/")` + card-warm-up (FIO write 8 MB) khỏi `MODULE_INIT` sang `raw_rec_runtime_init()` — đúng skill rule 20 (zero SD scan/file write trong MODULE_INIT).
+
+### Kiểm chứng sau dọn
+
+- QEMU build: exit 0 (chỉ warning cũ `strchrnul`/linker).
+- ML build: exit 0, audit **24/24**, core + 14 module đồng bộ.
+- `./scripts/test_r8_suite.sh`: **`PASS=9 FAIL=0`**, `ASSERT=0`, không còn QEMU process.
+- Không còn `rawqemu`/`mlv_lite.en`/`mlv_lite.cfg`/`RAWQEMU.*`; `ML/LOGS` chỉ còn `R8DIAG.LOG`.
+
+**Còn mở:** T6 chưa sinh `.MLV` (REC/writer); T0 `MEMIARB_ENABLED`/`DRAM3_WORKMEM_AREAS` chưa có bằng chứng 1.5.0; T3 bước 4 (`alloc_dram3`) chưa kiểm tra.
+
+---
+
+## T6 — Test `mlv_lite` load trên SD tạm (2026-12-07)
+
+- Copy `sd_card` → `/tmp/r8_mlv_sd`; bật `ML/SETTINGS/mlv_lite.en`, `mlv_lite.cfg` (`raw.video.enabled = 1`); chạy QEMU `R8_RAW_LV=1`, `R8_SD_DIR=/tmp/r8_mlv_sd`, auto-button mở ML Menu.
+- Kết quả: `mlv_lite` hiện **OK** trong tab Modules (ảnh `/tmp/r8_mlv_test.png`), không có dòng `assert`, frame 720×480 hợp lệ, QEMU dừng sạch.
+- `sd_card` gốc **không bị sửa**; không còn QEMU process.
+- **Chưa test được record**: QEMU không có movie mode (`is_movie_mode()` false), nên `mlv_lite` không gọi `raw_lv_request`/`raw_start_stop`; cần máy thật hoặc mô phỏng mode dial (chưa làm).
+
+### Thử record thực tế trong QEMU (2026-12-07)
+
+- Dùng fixture tạm (đã xoá) đặt `shooting_mode`/`lv_movie_select`, `R8_RAW_LV=1`, REC `0x2D` ở 12 s.
+- Bằng chứng: `raw_rec_keypress_cbr` nhận key `0`, `raw_video_enabled=1`, `is_movie_mode=1`, `compress_mq=1`, state `0`; `raw_start_stop()` được gọi (`state=0`).
+- `raw_video_rec_task` chạy tới `recdbg("task start")` rồi **block tại `take_semaphore(settings_sem)`**; không tạo file `.MLV`.
+- Nguyên nhân khả dĩ: `raw_video_enable()` giữ `settings_sem` trong khi `raw_lv_request()` → `raw_lv_enable()` → `wait_lv_frames(2)` chờ tick; trong QEMU tick chưa đủ tin cậy.
+- Đã xoá fixture + debug probe + temp SD; build lại, suite `PASS=9 FAIL=0`, không còn QEMU process.
+
+**Kết luận:** REC đã đi tới `raw_start_stop`, nhưng record task chết ở semaphore trước khi tạo file. Cần sửa `raw_lv_enable`/tick (không giữ `settings_sem` khi chờ frame, hoặc tick đúng) trước khi có `.MLV`.
+
+### Thử record lần 2 (sau khi sửa timeout/sem)
+
+- Sửa `wait_lv_frames()`: timeout dùng `frame_duration` (µs) nhưng chia 20 (ms) → trước đây ~133 s; đổi `/20000` → ~80 ms cho 2 frame.
+- `raw_video_enable()`: bỏ `take_semaphore(settings_sem)` quanh `raw_lv_request()` (raw_lv_request có `raw_sem` riêng) để RawRecTask không bị chặn.
+- Thêm fps fallback 30 000 trong `fps_get_current_x1000()` (QEMU không mô phỏng TG/FPS register).
+- Kết quả vẫn **chưa có `.MLV`**: `raw_video_rec_task` dừng ở `take_semaphore(settings_sem)` đầu tiên (`recdbg` chỉ ghi `start`). Sem đang bị giữ bởi task khác — nhiều khả năng `raw_rec_polling_cbr` trong nhánh `realloc_buffers()` (nhánh này cho phép cả `RAW_IS_PREPARING`).
+- Đã xoá toàn bộ probe/fixture/temp SD; build + suite `PASS=9 FAIL=0`, `qemu=0`.
+
+**Hướng sửa tiếp:** cho `raw_rec_polling_cbr` **không realloc khi `RAW_IS_PREPARING`**, hoặc đặt `raw_recording_state = RAW_PREPARING` trước khi lấy sem; sau đó kiểm tra tiếp `raw_update_params()`/`setup_buffers()`/`FIO_CreateFile`.
+
+### Thử record lần 3 (2026-12-07, sau khi sửa realloc/state/sem)
+
+- `raw_rec_polling_cbr`: chỉ `realloc_buffers()` khi `RAW_IS_IDLE` (không còn `RAW_IS_PREPARING`).
+- `raw_video_rec_task`: đặt `RAW_PREPARING` trước, bỏ `take_semaphore(settings_sem)` đầu (không cần cho việc set state).
+- `raw_video_enable`: không giữ `settings_sem` quanh `raw_lv_request`.
+- `raw_lv_enable`: release/re-take `raw_sem` quanh `wait_lv_frames` + `call("imgc_save_raw")` (DIGIC X) để RawRecTask có thể vào `raw_update_params()`.
+- Kết quả: task đi qua `wait_lv_frames`, nhưng dừng trong `raw_update_params()` (không có log `raw update failed/ok`); vẫn **không có `.MLV`**.
+- Lần test cuối fixture không set được movie mode (`lv_movie_select` là symbol local, không export; `PROP_LV_MOVIE_SELECT` request bị Canon bỏ qua) → HUD vẫn `P`, nên kết quả lần 3 chưa đủ tin cậy.
+- Đã xoá probe/fixture/temp SD; build audit 24/24; suite `PASS=9 FAIL=0`; `qemu=0`.
+
+**Trạng thái:** chưa đạt mục tiêu `.MLV`. Cần một trong hai:
+1. QEMU mô phỏng movie mode/Canon property đúng (không hack ML global), hoặc
+2. Test trên R8 thật (T7).
+
+### Thử mode dial bằng key (2026-12-07)
+
+- Inject `BGMT_MODE_WHEEL_RIGHT (0x05)` và `BGMT_MODE_WHEEL_LEFT (0x04)` sau khi ML start: HUD vẫn `P`, không vào movie mode.
+- Kết luận: QEMU không mô phỏng mode dial; không thể vào movie mode chỉ bằng key injection.
+
+### QEMU movie-property probe (2026-12-07)
+
+- Thêm tạm `R8_PROPSPY=1` vào tap `_prop_request_change` để log mọi property Canon gửi lúc boot; đã xoá sau test.
+- Trong 13 s boot, Canon gửi 15 property (`0x8003002a`, `0x80000021`, `0x8000002a`, `0x02050000`, ...), **không có `0x8004001C` (PROP_LV_MOVIE_SELECT)** và cũng không có `0x80000000` (PROP_SHOOTING_MODE).
+- Kết luận: QEMU không kích hoạt đường mode dial/movie switch; property này chỉ được Canon gửi khi có thay đổi công tắc thật. Không thể set movie mode bằng cách chờ property lúc boot.
+- Đã xoá spy; build QEMU/ML lại; suite `PASS=9 FAIL=0`; `qemu=0`.
+
+### RE movie-select path (2026-12-07)
+
+- String/code refs tìm được:
+  - `UiOpeLvMovieSelectCBR` log @ `0xe030d174`; hàm UI xử lý @ **`0xe030cf6e`** (nhận `r0=data`, `r1=aI`; ghi state vào object `*(0xe030d01c)+0x1000`).
+  - `PTP_LvMovieSelectOn` @ **`0xe0489f68`**, `PTP_LvMovieSelectOff` @ `0xe0489fda` — đường PTP command.
+  - `DlgModeSelect Start AEModeDial` @ `0xe05290c8`.
+- Property spy (`R8_PROPSPY`) cho thấy Canon **không gửi** `0x8004001C`/`0x80000000` lúc boot; chỉ gửi khi công tắc/mode đổi.
+- Đã xoá spy; QEMU/ML build lại; suite `PASS=9 FAIL=0`; `qemu=0`.
+
+**Next:** muốn mô phỏng đúng cần gọi `UiOpeLvMovieSelectCBR(1,0)` hoặc `PTP_LvMovieSelectOn` trong guest context (không phải ghi RAM ML), rồi kiểm tra `PROP_LV_MOVIE_SELECT`. Đây là phần RE/QEMU còn lại.
+
+### UI operation movie-select (2026-12-07)
+
+- Registration function @ `0xe030e13c` đăng ký **78 UI operation** từ bảng `0xe030e3e8`; mỗi entry `{code, handler}`.
+- Movie-select handler `0xe030cf6f` được đăng ký với **UI operation code `101 (0x65)`** tại `0xe030e20c..0xe030e210` qua `0xe074bd40`.
+- Dispatcher/execute liên quan: `0xe074bb9a` → tail `0xe03bee9a` (nhận `r0=code`, `r1=arg`); đây là đường có thể gọi op 101.
+- Chưa gọi được từ QEMU: cần inject guest call `UiOpe(101, data=1)` đúng context (không phải ghi RAM ML) hoặc mô phỏng công tắc.
+
+### Thử gọi UI op 101 (2026-12-07)
+
+- Fixture guest gọi dispatcher `0xe03bee9a(101, 0)` (op movie-select đã đăng ký ở `0xe030e20c`) trong `CBR_SHOOT_TASK`.
+- Kết quả: không crash (`ASSERT=0`) nhưng HUD vẫn `P`, không vào movie; `raw_lv` không bật.
+- Có thể op 101 là **response CBR** (xử lý kết quả UI), không phải request chuyển mode; cần gọi đúng `UiOpe` request/PTP hoặc mô phỏng công tắc.
+- Đã xoá fixture/temp; không còn QEMU process.
+
+### Brute-force UI op request (2026-12-07)
+
+- Fixture gọi `0xe074bb9a(code, &v=1, 1)` cho các code 96..110, 112, 121 (gồm 101) trong `CBR_SHOOT_TASK`.
+- Kết quả: `ASSERT=0`, HUD vẫn `P`, không vào movie, `raw_lv` không bật.
+- Kết luận: helper `0xe074bb9a` không phải API request movie-select đúng context; cần GUI/PTP task hoặc công tắc thật.

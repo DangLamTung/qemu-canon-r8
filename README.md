@@ -101,6 +101,10 @@ Key documents:
 * [`analysis/ZICO_ARCHITECTURE.md`](analysis/ZICO_ARCHITECTURE.md) — Zico / `XCM` / `XimrExe` architecture
 * [`analysis/R8_150_AUDIT.md`](analysis/R8_150_AUDIT.md) — address audit + real-hardware bring-up findings
 * [`analysis/KEYMAP.md`](analysis/KEYMAP.md) — QEMU key mapping for the R8 body
+* [`analysis/REF_CANON_R5_MOD.md`](analysis/REF_CANON_R5_MOD.md) — reference card for
+  [`WhiteAvocad0/canon-r5-mod`](https://github.com/WhiteAvocad0/canon-r5-mod) (EOS R5 `2.2.1`
+  resident XPan mod): addresses, the `frame_native` + `0xE20CFC64` framing-table mechanism,
+  and its evidence boundaries
 
 ---
 
