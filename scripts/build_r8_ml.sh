@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Synchronized Magic Lantern build for Canon EOS R8 (1.5.0).
 #
-# Builds the ML core (autoexec.bin + R8_150.sym) and the five modules used by
+# Builds the ML core (autoexec.bin + R8_150.sym) and the modules used by
 # the QEMU regression suite from a SINGLE pass, then installs all artefacts so
 # a .sym can never be newer than the .mo files that were compiled against it.
 #
+# `fsgui` (Film Sim GUI) ships with the card build, so it is rebuilt here too:
+# it links against R8_150.sym and would silently go stale otherwise.
+
 # Toolchain: ARM GNU 13.3 only (Homebrew 16.2 lacks newlib's stdint.h).
 set -euo pipefail
 
@@ -35,6 +38,15 @@ MODULES=(
     "file_man:file_man"
     "silent:silent"
     "raw_video/mlv_lite:mlv_lite"
+    "fsgui:fsgui"
+    "audiose:audiose"
+    "xpan_mmu:xpan_mmu"
+    "fspost:fspost"
+    "ogprobe:ogprobe"
+    "ogate:ogate"
+    "lvlut:lvlut"
+    "mvtest:mvtest"
+    "batt_v:batt_v"
 )
 
 echo "=== [1/5] Building ML core (platform/R8.150) ==="
@@ -45,6 +57,11 @@ for entry in "${MODULES[@]}"; do
     src="${entry%%:*}"
     name="${entry##*:}"
     echo "--- module: $src"
+    # The generic pattern rule only exists for the stock ML_MODULES list, so for
+    # our out-of-tree modules (ogate/ogprobe/lvlut) descend into the module dir
+    # as well; otherwise a clean build would silently skip them.
+    make -C "$ML/modules/$src" CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD" \
+        >/dev/null 2>&1 || true
     make -C "$ML/modules" CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD" \
         "$src/build/module_complete"
 done

@@ -437,6 +437,67 @@ static const MemoryRegionOps r8_memif_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
+/* R8_RAW_LV: minimal EDMAC ch8 + pack unit model for the raw_lv harness (T6).
+ * ch8 is at 0xd2430200 (block 0xd243xxxx, slot 3); pack control is at
+ * 0xd24315f4 (unit 0xa +0x34, default 0x21 = 14 bpp). Mem1WritePath programs
+ * xb / yb (yn = 0) and the destination address; r8_raw_lv_tick feeds frames. */
+static MemoryRegion r8_rawlvedmac_mr;
+static uint32_t r8_rawlvedmac_addr = 0x30000000;
+static uint32_t r8_rawlvedmac_region = 0x22;
+static uint32_t r8_rawlvedmac_xb = 3612;   /* 2064 px * 14 bpp / 8 */
+static uint32_t r8_rawlvedmac_yb = 687;    /* lines - 1 -> 688 lines */
+static uint32_t r8_rawlvedmac_yn = 0;      /* Mem1WritePath leaves yn = 0 */
+static uint32_t r8_rawlv_pack_ctrl = 0x21; /* 0x21=14b, 0x11=12b, 0x01=10b */
+
+static uint64_t r8_rawlvedmac_read(void *opaque, hwaddr addr, unsigned size) {
+  (void)opaque;
+  (void)size;
+  if (addr == 0x15f4) {
+    return r8_rawlv_pack_ctrl;
+  }
+  if (addr >= 0x200 && addr < 0x300) {
+    uint32_t off = (uint32_t)addr - 0x200;
+
+    switch (off) {
+    case 0x48: return r8_rawlvedmac_xb;
+    case 0x4c: return r8_rawlvedmac_yb;
+    case 0x54: return r8_rawlvedmac_yn;
+    case 0xa0: return r8_rawlvedmac_region;
+    case 0xa4: return r8_rawlvedmac_addr;
+    default: return 0;
+    }
+  }
+  return 0;
+}
+
+static void r8_rawlvedmac_write(void *opaque, hwaddr addr, uint64_t val,
+                                unsigned size) {
+  (void)opaque;
+  (void)size;
+  if (addr == 0x15f4) {
+    r8_rawlv_pack_ctrl = (uint32_t)val;
+    return;
+  }
+  if (addr >= 0x200 && addr < 0x300) {
+    uint32_t off = (uint32_t)addr - 0x200;
+
+    switch (off) {
+    case 0x48: r8_rawlvedmac_xb = (uint32_t)val; break;
+    case 0x4c: r8_rawlvedmac_yb = (uint32_t)val; break;
+    case 0x54: r8_rawlvedmac_yn = (uint32_t)val; break;
+    case 0xa0: r8_rawlvedmac_region = (uint32_t)val; break;
+    case 0xa4: r8_rawlvedmac_addr = (uint32_t)val; break;
+    default: break;
+    }
+  }
+}
+
+static const MemoryRegionOps r8_rawlvedmac_ops = {
+    .read = r8_rawlvedmac_read,
+    .write = r8_rawlvedmac_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
 static MemoryRegion r8_ram_alias;
 static R8GicState *r8_gic_global; /* de cac ham som truy cap GIC */
 
@@ -1032,6 +1093,393 @@ static int r8_sd_next_dirent(int idx, uint32_t guest_fio_ptr) {
   return -1;
 }
 
+/* ---- R8_PF3_SIM / R8_LV_IMAGE / R8_XPAN_NATIVE (all opt-in, default OFF) ---- */
+static uint16_t *r8_pf3_lut;
+static uint32_t r8_pf3_lut_n;
+static int32_t r8_pf3_wbs_ba;
+static int32_t r8_pf3_wbs_gm;
+static int r8_pf3_dirty = 1;
+static uint8_t *r8_lv_img_rgb;
+static uint32_t r8_lv_img_w;
+static uint32_t r8_lv_img_h;
+static int r8_lv_img_tried;
+static uint32_t *r8_lv_graded;
+static uint32_t r8_lv_graded_px;
+
+static int r8_pf3_parse_flut(const uint8_t *buf, uint32_t len) {
+  uint16_t n;
+  uint32_t need;
+
+  if (len < 8u || memcmp(buf, "FLUT", 4) != 0) {
+    return 0;
+  }
+  n = lduw_le_p(buf + 4);
+  if (n < 2u || n > 65u) {
+    return 0;
+  }
+  need = 8u + (uint32_t)n * n * n * 6u;
+  if (len < need) {
+    return 0;
+  }
+  g_free(r8_pf3_lut);
+  r8_pf3_lut = g_malloc((size_t)n * n * n * 3u * sizeof(uint16_t));
+  if (!r8_pf3_lut) {
+    r8_pf3_lut_n = 0;
+    return 0;
+  }
+  for (uint32_t i = 0; i < (uint32_t)n * n * n * 3u; i++) {
+    r8_pf3_lut[i] = lduw_le_p(buf + 8u + i * 2u);
+  }
+  r8_pf3_lut_n = n;
+  r8_pf3_dirty = 1;
+  return 1;
+}
+
+static int r8_pf3_parse_container(const uint8_t *buf, uint32_t len) {
+  uint32_t pos = 16u;
+
+  if (len < 64u || memcmp(buf, "PF3\0", 4) != 0) {
+    return 0;
+  }
+  /* Scan TLV tags for Tag 0x40001070 (sRGB 33x33x33 12-bit 3D LUT = 215,628 B) */
+  while (pos + 8u <= len) {
+    uint32_t tag = ldl_le_p(buf + pos);
+    uint32_t tlen = ldl_le_p(buf + pos + 4u);
+
+    pos += 8u;
+    if (tlen > len - pos) {
+      break;
+    }
+    if (tag == 0x40001070u && tlen >= 33u * 33u * 33u * 6u) {
+      const uint32_t n = 33u;
+
+      g_free(r8_pf3_lut);
+      r8_pf3_lut = g_malloc((size_t)n * n * n * 3u * sizeof(uint16_t));
+      if (!r8_pf3_lut) {
+        r8_pf3_lut_n = 0;
+        return 0;
+      }
+      for (uint32_t i = 0; i < n * n * n * 3u; i++) {
+        uint16_t v12 = lduw_le_p(buf + pos + i * 2u) & 0x0FFFu;
+        r8_pf3_lut[i] = (uint16_t)((v12 << 4) | (v12 >> 8));
+      }
+      r8_pf3_lut_n = n;
+      r8_pf3_dirty = 1;
+      return 1;
+    }
+    pos += tlen;
+  }
+  return 0;
+}
+
+static void r8_pf3_on_prop_change(uint32_t prop, uint32_t addr, uint32_t len) {
+  uint32_t phys = addr & ~0x40000000u;
+
+  if (prop == 0x04010001u && phys >= 0x1000u && len >= 8u && len <= 1048576u) {
+    uint8_t *buf = g_malloc(len);
+
+    if (buf) {
+      const char *fmt = "RAW";
+      uint32_t magic;
+
+      cpu_physical_memory_read(phys, buf, len);
+      magic = ldl_le_p(buf);
+      if (r8_pf3_parse_flut(buf, len)) {
+        fmt = "FLUT";
+      } else if (r8_pf3_parse_container(buf, len)) {
+        fmt = "PF3_33";
+      } else if (len >= 4u && lduw_le_p(buf) == 0x4041u) {
+        fmt = "SLOT1";
+      }
+      fprintf(stderr,
+              "[PF3_SIM] rx 0x04010001 len=%u magic=0x%08x format=%s lut_n=%u\n",
+              len, magic, fmt, r8_pf3_lut_n);
+      g_free(buf);
+    }
+  } else if (prop == 0x80000011u && phys >= 0x1000u && len >= 4u) {
+    int32_t v = 0;
+
+    cpu_physical_memory_read(phys, &v, 4);
+    if (v > 9) {
+      v = 9;
+    }
+    if (v < -9) {
+      v = -9;
+    }
+    r8_pf3_wbs_ba = v;
+    r8_pf3_dirty = 1;
+    fprintf(stderr, "[PF3_SIM] rx PROP_WBS_BA (0x80000011) -> %d\n", v);
+  } else if (prop == 0x80000010u && phys >= 0x1000u && len >= 4u) {
+    int32_t v = 0;
+
+    cpu_physical_memory_read(phys, &v, 4);
+    if (v > 9) {
+      v = 9;
+    }
+    if (v < -9) {
+      v = -9;
+    }
+    r8_pf3_wbs_gm = v;
+    r8_pf3_dirty = 1;
+    fprintf(stderr, "[PF3_SIM] rx PROP_WBS_GM (0x80000010) -> %d\n", v);
+  }
+}
+
+static void r8_pf3_load_lv_image(void) {
+  const char *p = getenv("R8_LV_IMAGE");
+  FILE *f;
+  char magic[8];
+  int w = 0, h = 0, maxv = 0;
+
+  if (r8_lv_img_tried || !p || !*p) {
+    return;
+  }
+  r8_lv_img_tried = 1;
+  f = fopen(p, "rb");
+  if (!f) {
+    fprintf(stderr, "[PF3_SIM] R8_LV_IMAGE: cannot open %s\n", p);
+    return;
+  }
+  if (fscanf(f, "%7s %d %d %d", magic, &w, &h, &maxv) == 4 &&
+      strcmp(magic, "P6") == 0 && w > 0 && h > 0 && w <= 2048 && h <= 2048 &&
+      maxv == 255) {
+    fgetc(f); /* single whitespace after maxv */
+    r8_lv_img_rgb = g_malloc((size_t)w * h * 3u);
+    if (r8_lv_img_rgb &&
+        fread(r8_lv_img_rgb, 1, (size_t)w * h * 3u, f) == (size_t)w * h * 3u) {
+      r8_lv_img_w = (uint32_t)w;
+      r8_lv_img_h = (uint32_t)h;
+      r8_pf3_dirty = 1;
+      fprintf(stderr, "[PF3_SIM] R8_LV_IMAGE: loaded %s (%ux%u)\n", p,
+              r8_lv_img_w, r8_lv_img_h);
+    } else {
+      g_free(r8_lv_img_rgb);
+      r8_lv_img_rgb = NULL;
+    }
+  }
+  fclose(f);
+}
+
+static inline uint8_t r8_clamp_u8(int v) {
+  return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static void r8_pf3_sample_lut(uint8_t r, uint8_t g, uint8_t b, uint8_t *or_,
+                              uint8_t *og_, uint8_t *ob_) {
+  const uint32_t n = r8_pf3_lut_n;
+  float rf = (float)r * (float)(n - 1u) / 255.0f;
+  float gf = (float)g * (float)(n - 1u) / 255.0f;
+  float bf = (float)b * (float)(n - 1u) / 255.0f;
+  uint32_t ir = (uint32_t)rf, ig = (uint32_t)gf, ib = (uint32_t)bf;
+  float fr, fg, fb;
+  uint32_t n2 = n * n;
+  uint8_t *out[3] = {or_, og_, ob_};
+
+  if (ir >= n - 1u) {
+    ir = n - 2u;
+  }
+  if (ig >= n - 1u) {
+    ig = n - 2u;
+  }
+  if (ib >= n - 1u) {
+    ib = n - 2u;
+  }
+  fr = rf - (float)ir;
+  fg = gf - (float)ig;
+  fb = bf - (float)ib;
+  for (int c = 0; c < 3; c++) {
+    uint32_t i000 = ((ib * n2 + ig * n + ir) * 3u) + (uint32_t)c;
+    uint32_t i100 = i000 + 3u;
+    uint32_t i010 = i000 + n * 3u;
+    uint32_t i110 = i010 + 3u;
+    uint32_t i001 = i000 + n2 * 3u;
+    uint32_t i101 = i001 + 3u;
+    uint32_t i011 = i001 + n * 3u;
+    uint32_t i111 = i011 + 3u;
+    float c00 = r8_pf3_lut[i000] * (1.0f - fr) + r8_pf3_lut[i100] * fr;
+    float c10 = r8_pf3_lut[i010] * (1.0f - fr) + r8_pf3_lut[i110] * fr;
+    float c01 = r8_pf3_lut[i001] * (1.0f - fr) + r8_pf3_lut[i101] * fr;
+    float c11 = r8_pf3_lut[i011] * (1.0f - fr) + r8_pf3_lut[i111] * fr;
+    float val = (c00 * (1.0f - fg) + c10 * fg) * (1.0f - fb) +
+                (c01 * (1.0f - fg) + c11 * fg) * fb;
+    *out[c] = r8_clamp_u8((int)(val * 255.0f / 65535.0f + 0.5f));
+  }
+}
+
+static void r8_pf3_apply_to_simg(uint32_t *simg, uint32_t dw, uint32_t dh) {
+  int pf3_en = getenv("R8_PF3_SIM") != NULL;
+  int xpan_en = getenv("R8_XPAN_NATIVE") != NULL;
+  int bars_en = getenv("R8_XPAN_BARS") != NULL;
+
+  if (!pf3_en && !xpan_en && !bars_en && !getenv("R8_LV_IMAGE")) {
+    return;
+  }
+  (void)xpan_en;
+  r8_pf3_load_lv_image();
+  if (r8_lv_img_rgb && (pf3_en || getenv("R8_LV_IMAGE"))) {
+    uint32_t need = dw * dh;
+
+    if (r8_lv_graded_px != need) {
+      g_free(r8_lv_graded);
+      r8_lv_graded = g_malloc((size_t)need * 4u);
+      r8_lv_graded_px = r8_lv_graded ? need : 0u;
+      r8_pf3_dirty = 1;
+    }
+    if (r8_lv_graded && r8_pf3_dirty) {
+      float gr = 1.0f + 0.025f * (float)r8_pf3_wbs_ba;
+      float gg = 1.0f + 0.025f * (float)r8_pf3_wbs_gm;
+      float gb = 1.0f - 0.025f * (float)r8_pf3_wbs_ba;
+
+      r8_pf3_dirty = 0;
+      for (uint32_t y = 0; y < dh; y++) {
+        uint32_t sy = y * r8_lv_img_h / dh;
+
+        for (uint32_t x = 0; x < dw; x++) {
+          uint32_t sx = x * r8_lv_img_w / dw;
+          const uint8_t *p =
+              r8_lv_img_rgb + ((size_t)sy * r8_lv_img_w + sx) * 3u;
+          uint8_t r = p[0], g = p[1], b = p[2];
+
+          if (pf3_en && r8_pf3_lut && r8_pf3_lut_n >= 2u) {
+            r8_pf3_sample_lut(r, g, b, &r, &g, &b);
+          }
+          if (pf3_en && (r8_pf3_wbs_ba != 0 || r8_pf3_wbs_gm != 0)) {
+            r = r8_clamp_u8((int)((float)r * gr + 0.5f));
+            g = r8_clamp_u8((int)((float)g * gg + 0.5f));
+            b = r8_clamp_u8((int)((float)b * gb + 0.5f));
+          }
+          r8_lv_graded[(size_t)y * dw + x] =
+              0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+        }
+      }
+    }
+    if (r8_lv_graded) {
+      memcpy(simg, r8_lv_graded, (size_t)dw * dh * 4u);
+    }
+  } else if (pf3_en &&
+             ((r8_pf3_lut && r8_pf3_lut_n >= 2u) || r8_pf3_wbs_ba != 0 ||
+              r8_pf3_wbs_gm != 0)) {
+    float gr = 1.0f + 0.025f * (float)r8_pf3_wbs_ba;
+    float gg = 1.0f + 0.025f * (float)r8_pf3_wbs_gm;
+    float gb = 1.0f - 0.025f * (float)r8_pf3_wbs_ba;
+
+    for (uint32_t i = 0; i < dw * dh; i++) {
+      uint32_t p = simg[i];
+      uint8_t r = (uint8_t)((p >> 16) & 0xFFu);
+      uint8_t g = (uint8_t)((p >> 8) & 0xFFu);
+      uint8_t b = (uint8_t)(p & 0xFFu);
+
+      if (r8_pf3_lut && r8_pf3_lut_n >= 2u) {
+        r8_pf3_sample_lut(r, g, b, &r, &g, &b);
+      }
+      if (r8_pf3_wbs_ba != 0 || r8_pf3_wbs_gm != 0) {
+        r = r8_clamp_u8((int)((float)r * gr + 0.5f));
+        g = r8_clamp_u8((int)((float)g * gg + 0.5f));
+        b = r8_clamp_u8((int)((float)b * gb + 0.5f));
+      }
+      simg[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+    }
+  }
+  if (bars_en) {
+    /* HOST-SIDE SIMULATION ONLY (not real firmware behaviour): paint the
+     * 2.71:1 (65:24) bars directly on the sensor plane, underneath Canon's
+     * XCM[0] HUD. Kept separate from R8_XPAN_NATIVE so a run can prove what
+     * Canon itself does.
+     * active_h = dw * 24 / 65 (~266 px on 720x480 -> 107 px bar top+bottom). */
+    uint32_t active_h = (dw * 24u) / 65u;
+    uint32_t bar = (dh > active_h) ? ((dh - active_h) / 2u) : 0u;
+
+    for (uint32_t y = 0; y < dh; y++) {
+      if (y < bar || y >= dh - bar) {
+        uint32_t *row = simg + (size_t)y * dw;
+        for (uint32_t x = 0; x < dw; x++) {
+          row[x] = 0xFF000000u;
+        }
+      }
+    }
+  }
+}
+
+/* Translate a 64-bit IBus address (dram_ch << 32 | bus) to a CPU physical
+ * address using the fixed MEMIF windows (Ch1/Ch2 only; Ch3 has no fixed
+ * window). Returns 0 when no window maps it. */
+static uint32_t r8_ibus_to_phys(uint32_t dram_ch, uint32_t bus) {
+  int i;
+
+  if (dram_ch < 1 || dram_ch > 2) {
+    return 0;
+  }
+  for (i = 0; i < 12; i++) {
+    uint32_t v = r8_memif_cur[i];
+    uint32_t ch = v & 7u;
+    uint32_t nib = (v >> 28) & 0xFu;
+
+    if (ch == dram_ch && nib == (bus >> 28)) {
+      return ((uint32_t)i << 28) | (bus & 0x0FFFFFFFu);
+    }
+  }
+  return 0;
+}
+
+/* R8_RAW_LV: feed the emulated ch8 stream. Mem1WritePath state at 0x16078
+ * (+0x54 bpp, +0x58 width) is RAM, so keep it valid; fill the ML destination
+ * buffer with a 14-bit pattern every 20 ms. This is test-harness emulation of
+ * Canon's sensor state, not an ML RAM patch. */
+static QEMUTimer *r8_raw_lv_timer;
+static uint8_t *r8_raw_lv_frame;
+static uint32_t r8_raw_lv_frame_size;
+
+static void r8_raw_lv_tick(void *opaque) {
+  uint32_t bpp = 14;
+  uint32_t width = 2064;
+  uint32_t lines = (r8_rawlvedmac_yb & 0x7FFFu) + 1u;
+  uint32_t bytes = r8_rawlvedmac_xb * lines;
+  uint32_t dram_ch;
+  uint32_t phys;
+
+  (void)opaque;
+
+  /* Mem1WritePath state: +0x54 = bpp, +0x58 = width */
+  cpu_physical_memory_write(0x00160CCu, &bpp, 4);
+  cpu_physical_memory_write(0x00160D0u, &width, 4);
+
+  /* Canon resets ch8 while probing; keep a valid default destination so
+   * raw_get_default_lv_buffer() is non-NULL before ML redirects it. */
+  if (!r8_rawlvedmac_region) {
+    r8_rawlvedmac_region = 0x22;
+  }
+  if (!r8_rawlvedmac_addr) {
+    r8_rawlvedmac_addr = 0x30000000;
+  }
+
+  dram_ch = r8_rawlvedmac_region & 0xFu;
+  phys = r8_ibus_to_phys(dram_ch, r8_rawlvedmac_addr);
+
+  if (phys && bytes && bytes <= (8u << 20)) {
+    if (!r8_raw_lv_frame || r8_raw_lv_frame_size != bytes) {
+      g_free(r8_raw_lv_frame);
+      r8_raw_lv_frame = g_malloc0(bytes);
+      r8_raw_lv_frame_size = bytes;
+      /* 14-bit LSB-first packed pattern (4 pixels = 56 bits = 7 bytes),
+       * base ~2048 (R8 black level) + mild ramp so it is verifiable. */
+      for (uint32_t i = 0; i + 7 <= bytes; i += 7) {
+        uint64_t p0 = (2048u + ((i / 7u) & 0x3FFu)) & 0x3FFFu;
+        uint64_t p1 = (2048u + (((i / 7u) + 1u) & 0x3FFu)) & 0x3FFFu;
+        uint64_t p2 = (2048u + (((i / 7u) + 2u) & 0x3FFu)) & 0x3FFFu;
+        uint64_t p3 = (2048u + (((i / 7u) + 3u) & 0x3FFu)) & 0x3FFFu;
+        uint64_t packed = p0 | (p1 << 14) | (p2 << 28) | (p3 << 42);
+        for (int b = 0; b < 7; b++) {
+          r8_raw_lv_frame[i + b] = (uint8_t)((packed >> (b * 8)) & 0xFFu);
+        }
+      }
+    }
+    cpu_physical_memory_write(r8_sd_norm(phys), r8_raw_lv_frame, bytes);
+  }
+
+  timer_mod(r8_raw_lv_timer,
+            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20);
+}
+
 static void r8_sd_exec(uint32_t op) {
   char gpath[256];
   char hpath[1024];
@@ -1197,8 +1645,153 @@ static void r8_sd_exec(uint32_t op) {
     r8_sd_ret_hi = 0;
     break;
   }
-  case 8: /* _FIO_CreateFile (read-only host dir) */
-  case 9: /* _FIO_WriteFile  (read-only host dir) */
+  case 8: { /* _FIO_CreateFile(path)
+             * ML creates ML/MODULES/LOADING.LCK before it loads any module and
+             * SKIPS module loading when that file cannot be created.  The host
+             * directory used to be read-only, so no .mo module ever loaded in
+             * the emulator.  Implement real create/write here.
+             *
+             * r8_sd_resolve() requires every component to already exist, so the
+             * parent directory is resolved and the new file name appended. */
+    int fd, i;
+    char dir[256];
+    char full[1024];
+    const char *name, *sep;
+
+    r8_sd_read_str(r8_sd_args[0], gpath, sizeof(gpath));
+    sep = strrchr(gpath, '/');
+    if (!sep) {
+      sep = strrchr(gpath, '\\');
+    }
+    if (!sep || !sep[1]) {
+      break;
+    }
+    name = sep + 1;
+    snprintf(dir, sizeof(dir), "%.*s", (int)(sep - gpath), gpath);
+    if (r8_sd_resolve(dir, hpath, sizeof(hpath), false) != 0) {
+      break;
+    }
+    snprintf(full, sizeof(full), "%s/%s", hpath, name);
+    fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+      for (i = 1; i < R8_SD_MAXFD; i++) {
+        if (r8_sd_fds[i] <= 0) {
+          r8_sd_fds[i] = fd;
+          r8_sd_ret_lo = (uint32_t)i;
+          r8_sd_ret_hi = 0;
+          return;
+        }
+      }
+      close(fd);
+    }
+    break;
+  }
+  case 9: { /* _FIO_WriteFile(fd, buf, len) */
+    int h = (int)r8_sd_args[0];
+    uint32_t gbuf = r8_sd_args[1];
+    uint32_t len = r8_sd_args[2];
+    uint32_t done = 0;
+
+    if (h <= 0 || h >= R8_SD_MAXFD || r8_sd_fds[h] <= 0) {
+      break;
+    }
+    while (done < len) {
+      uint8_t tmp[4096];
+      uint32_t chunk = len - done;
+      ssize_t n;
+
+      if (chunk > sizeof(tmp)) {
+        chunk = sizeof(tmp);
+      }
+      cpu_physical_memory_read(r8_sd_norm(gbuf) + done, tmp, chunk);
+      n = write(r8_sd_fds[h], tmp, chunk);
+      if (n <= 0) {
+        break;
+      }
+      done += (uint32_t)n;
+    }
+    r8_sd_ret_lo = done;
+    r8_sd_ret_hi = 0;
+    break;
+  }
+  case 11: { /* FIO_WriteFileIBus(fd, u64 ibus, size) — ARM EABI: r0, pad, r2, r3, [sp] */
+    int h = (int)r8_sd_args[0];
+    uint32_t ilo = r8_sd_args[2];
+    uint32_t ihi = r8_sd_args[3];
+    uint32_t len = r8_sd_args[4];
+    uint32_t done = 0;
+    uint32_t phys = r8_ibus_to_phys(ihi, ilo);
+
+    if (h <= 0 || h >= R8_SD_MAXFD || r8_sd_fds[h] <= 0) {
+      break;
+    }
+    if (!phys) {
+      fprintf(stderr, "[r8] IBUS_WRITE unsupported: %u:%08x len=%u\n",
+              (unsigned)ihi, (unsigned)ilo, (unsigned)len);
+      break;
+    }
+    while (done < len) {
+      uint8_t tmp[4096];
+      uint32_t chunk = len - done;
+      ssize_t n;
+
+      if (chunk > sizeof(tmp)) {
+        chunk = sizeof(tmp);
+      }
+      cpu_physical_memory_read(r8_sd_norm(phys) + done, tmp, chunk);
+      n = write(r8_sd_fds[h], tmp, chunk);
+      if (n <= 0) {
+        break;
+      }
+      done += (uint32_t)n;
+    }
+    r8_sd_ret_lo = done;
+    r8_sd_ret_hi = 0;
+    break;
+  }
+  case 12: { /* FIO_ReadFileIBus(fd, u64 ibus, size) — ARM EABI: r0, pad, r2, r3, [sp] */
+    int h = (int)r8_sd_args[0];
+    uint32_t ilo = r8_sd_args[2];
+    uint32_t ihi = r8_sd_args[3];
+    uint32_t len = r8_sd_args[4];
+    uint32_t done = 0;
+    uint32_t phys = r8_ibus_to_phys(ihi, ilo);
+
+    if (h <= 0 || h >= R8_SD_MAXFD || r8_sd_fds[h] <= 0) {
+      break;
+    }
+    if (!phys) {
+      fprintf(stderr, "[r8] IBUS_READ unsupported: %u:%08x len=%u\n",
+              (unsigned)ihi, (unsigned)ilo, (unsigned)len);
+      break;
+    }
+    while (done < len) {
+      uint8_t tmp[4096];
+      uint32_t chunk = len - done;
+      ssize_t n;
+
+      if (chunk > sizeof(tmp)) {
+        chunk = sizeof(tmp);
+      }
+      n = read(r8_sd_fds[h], tmp, chunk);
+      if (n < 0) {
+        return;
+      }
+      if (n == 0) {
+        break;
+      }
+      cpu_physical_memory_write(r8_sd_norm(phys) + done, tmp, (size_t)n);
+      done += (uint32_t)n;
+    }
+    r8_sd_ret_lo = done;
+    r8_sd_ret_hi = 0;
+    break;
+  }
+  case 10: /* R8_PF3_SIM: non-invasive tap on _prop_request_change */
+    r8_pf3_on_prop_change(r8_sd_args[0], r8_sd_args[1], r8_sd_args[2]);
+    r8_sd_ret_lo = 0;
+    r8_sd_ret_hi = 0;
+    break;
   default:
     break;
   }
@@ -1235,10 +1828,163 @@ static const MemoryRegionOps r8_sd_ops = {
 
 static MemoryRegion r8_sd_mr;
 
+/*
+ * AUDIO_SNIFF: capture the PCM that Canon's AudioSE engine is asked to play.
+ *
+ * The player (0xE02E2358) writes a 3-word descriptor to 0xD8000670
+ * (pointer, length, format) and then a trigger word to 0xD80004BC.  The R8
+ * model has no audio device: all of 0xBF000000-0xDEFFFFFF is a logging stub,
+ * so nothing is audible.  With R8_AUDIO_SNIFF=<file.wav> we follow those
+ * writes, copy the guest PCM into a host WAV file and log each transfer.
+ * This verifies that a module really feeds the expected samples to the engine
+ * (the hardware speaker itself still needs a real camera).
+ */
+static struct {
+  uint32_t desc[3];
+  uint32_t spk_ptr, spk_len;
+  FILE *f;
+  int init;
+  uint32_t total;
+  int transfers;
+} r8_sniff;
+
+#define R8_SNIFF_DESC 0xD8000670u
+#define R8_SNIFF_TRIG 0xD80004BCu
+/* Real speaker PCM DAC block used by AudioSE_PlayPCM (0xE02C63BC): the
+ * controller object at 0xD8800000 receives pcm_ptr at +0x30 and pcm_len at
+ * +0x34, and bit 3 of +0x1C enables playback. */
+#define R8_SNIFF_SPK   0xD8800000u
+/* Read-back store for the audio controller block: the model has no audio
+ * device, so without this every register reads 0 and the driver cannot be
+ * inspected. Enabled together with R8_AUDIO_SNIFF. */
+static uint32_t r8_spk_regs[0x100 / 4];
+#define R8_SNIFF_SPK_CTL  0x1Cu
+#define R8_SNIFF_SPK_PTR  0x30u
+#define R8_SNIFF_SPK_LEN  0x34u
+#define R8_SNIFF_RATE 24000u /* all stock SE clips are 24 kHz mono 16-bit */
+
+static void r8_sniff_close(void) {
+  if (!r8_sniff.f) {
+    return;
+  }
+  /* Patch the RIFF header with the final sizes. */
+  if (fseek(r8_sniff.f, 0, SEEK_SET) == 0) {
+    uint8_t h[44];
+    uint32_t data = r8_sniff.total;
+    uint32_t riff = data + 36;
+    uint32_t byte_rate = R8_SNIFF_RATE * 2u;
+
+    memcpy(h, "RIFF", 4);
+    h[4] = riff & 0xFF; h[5] = (riff >> 8) & 0xFF; h[6] = (riff >> 16) & 0xFF; h[7] = riff >> 24;
+    memcpy(h + 8, "WAVEfmt ", 8);
+    h[16] = 16; h[17] = 0; h[18] = 0; h[19] = 0;
+    h[20] = 1; h[21] = 0;              /* PCM */
+    h[22] = 1; h[23] = 0;              /* mono */
+    h[24] = R8_SNIFF_RATE & 0xFF; h[25] = (R8_SNIFF_RATE >> 8) & 0xFF;
+    h[26] = (R8_SNIFF_RATE >> 16) & 0xFF; h[27] = R8_SNIFF_RATE >> 24;
+    h[28] = byte_rate & 0xFF; h[29] = (byte_rate >> 8) & 0xFF;
+    h[30] = (byte_rate >> 16) & 0xFF; h[31] = byte_rate >> 24;
+    h[32] = 2; h[33] = 0;              /* block align */
+    h[34] = 16; h[35] = 0;             /* bits per sample */
+    memcpy(h + 36, "data", 4);
+    h[40] = data & 0xFF; h[41] = (data >> 8) & 0xFF;
+    h[42] = (data >> 16) & 0xFF; h[43] = data >> 24;
+    fwrite(h, 1, sizeof(h), r8_sniff.f);
+  }
+  fclose(r8_sniff.f);
+  r8_sniff.f = NULL;
+  fprintf(stderr, "[AUDIO_SNIFF] closed: %d transfer(s), %u PCM bytes\n",
+          r8_sniff.transfers, r8_sniff.total);
+}
+
+static void r8_audio_sniff(uint32_t a, uint32_t v) {
+  if (!r8_sniff.init) {
+    const char *path = getenv("R8_AUDIO_SNIFF");
+
+    r8_sniff.init = 1;
+    if (path && *path) {
+      r8_sniff.f = fopen(path, "wb+");
+      if (r8_sniff.f) {
+        uint8_t zero[44] = {0};
+
+        fwrite(zero, 1, sizeof(zero), r8_sniff.f); /* header patched on close */
+        atexit(r8_sniff_close);
+        fprintf(stderr, "[AUDIO_SNIFF] capturing PCM into %s\n", path);
+      } else {
+        fprintf(stderr, "[AUDIO_SNIFF] cannot open %s\n", path);
+      }
+    }
+  }
+  if (!r8_sniff.f) {
+    return;
+  }
+
+  if (a >= R8_SNIFF_DESC && a <= R8_SNIFF_DESC + 8u) {
+    r8_sniff.desc[(a - R8_SNIFF_DESC) >> 2] = v;
+    return;
+  }
+  /* Real speaker block: latch (ptr, len) and capture on the enable bit. */
+  if (a >= R8_SNIFF_SPK && a < R8_SNIFF_SPK + 0x100u) {
+    uint32_t off = a - R8_SNIFF_SPK;
+
+    r8_spk_regs[off >> 2] = v;
+
+    if (off == R8_SNIFF_SPK_PTR) {
+      r8_sniff.spk_ptr = v;
+    } else if (off == R8_SNIFF_SPK_LEN) {
+      r8_sniff.spk_len = v & 0xFFFFu;
+    } else if (off == R8_SNIFF_SPK_CTL && (v & 8u) &&
+               r8_sniff.spk_ptr && r8_sniff.spk_len) {
+      uint32_t ptr = r8_sniff.spk_ptr;
+      uint32_t len = r8_sniff.spk_len;
+
+      if (len >= 2u && len <= 192000u && (ptr & ~0x40000000u) >= 0x1000u) {
+        uint8_t *buf = g_malloc(len);
+
+        cpu_physical_memory_read(ptr & ~0x40000000u, buf, len);
+        fwrite(buf, 1, len, r8_sniff.f);
+        fflush(r8_sniff.f);
+        r8_sniff.total += len;
+        r8_sniff.transfers++;
+        fprintf(stderr,
+                "[AUDIO_SNIFF] SPEAKER #%d ptr=0x%08x len=%u (ctl=0x%08x)\n",
+                r8_sniff.transfers, ptr, len, v);
+        g_free(buf);
+      }
+    }
+    return;
+  }
+  if (a == R8_SNIFF_TRIG) {
+    uint32_t ptr = r8_sniff.desc[0];
+    uint32_t len = r8_sniff.desc[1];
+    uint32_t fmt = r8_sniff.desc[2];
+
+    if (len >= 2u && len <= 192000u && (ptr & ~0x40000000u) >= 0x1000u) {
+      uint8_t *buf = g_malloc(len);
+
+      /* DIGIC X shares RAM through the 0x40000000 uncached alias: mask it. */
+      cpu_physical_memory_read(ptr & ~0x40000000u, buf, len);
+      fwrite(buf, 1, len, r8_sniff.f);
+      fflush(r8_sniff.f);
+      r8_sniff.total += len;
+      r8_sniff.transfers++;
+      fprintf(stderr,
+              "[AUDIO_SNIFF] transfer #%d ptr=0x%08x len=%u fmt=0x%08x "
+              "trigger=0x%08x\n", r8_sniff.transfers, ptr, len, fmt, v);
+      g_free(buf);
+    }
+    return;
+  }
+}
+
 static void r8_stub_write(void *opaque, hwaddr addr, uint64_t val,
                           unsigned size) {
   R8StubInfo *s = opaque;
   uint32_t slot = (addr >> 2) & 15;
+
+  if (getenv("R8_AUDIO_SNIFF")) {
+    r8_audio_sniff((uint32_t)(s->base + addr), (uint32_t)val);
+  }
 
   /* C120LR: ghi vao DMA/copy engine -> in LR de tim driver */
   if (getenv("R8_C120LR")) {
@@ -1356,6 +2102,16 @@ static void r8_mmio_fix_parse(void) {
 }
 
 static uint64_t r8_stub_read(void *opaque, hwaddr addr, unsigned size) {
+  {
+    R8StubInfo *sx = opaque;
+    uint32_t ax = (uint32_t)(sx->base + addr);
+
+    if (getenv("R8_AUDIO_SNIFF") && ax >= R8_SNIFF_SPK &&
+        ax < R8_SNIFF_SPK + 0x100u) {
+      return r8_spk_regs[(ax - R8_SNIFF_SPK) >> 2];
+    }
+  }
+
   /* SIOLR: log doc SIO CDomain kem LR */
   if (getenv("R8_SIOLR")) {
     R8StubInfo *si__ = opaque;
@@ -2456,6 +3212,16 @@ static void r8_pc_tick(void *opaque) {
             0xE08526B0u, /* 8: _FIO_CreateFile    */
             0xE0852F14u, /* 9: _FIO_WriteFile     */
         };
+        /* IBus FIO stubs live at 0xE0046180+ (op 11, 12) so 0xE0046140 (op 10)
+         * stays reserved for R8_PF3_SIM's _prop_request_change trampoline. */
+        static const struct {
+          uint32_t op;
+          uint32_t saddr;
+          uint32_t faddr;
+        } sd_ibus_fns__[2] = {
+            {11u, 0xE0046180u, 0xE08530B8u}, /* FIO_WriteFileIBus */
+            {12u, 0xE00461A0u, 0xE0852D40u}, /* FIO_ReadFileIBus  */
+        };
         uint32_t op__;
 
         for (op__ = 0; op__ < 10u; op__++) {
@@ -2481,9 +3247,66 @@ static void r8_pc_tick(void *opaque) {
           vlen__ += 4;
           cpu_physical_memory_write(faddr__, ven__, vlen__);
         }
-        fprintf(stderr, "[r8] SD_DIR: %s -> 10 FIO stubs @ 0xE0046000\n",
+        for (op__ = 0; op__ < 2u; op__++) {
+          uint8_t stub__[32];
+          uint32_t saddr__ = sd_ibus_fns__[op__].saddr;
+          uint32_t faddr__ = sd_ibus_fns__[op__].faddr;
+          uint32_t tgt__ = saddr__ + 1u;
+          uint8_t ven__[10];
+          size_t vlen__ = 0;
+
+          memcpy(stub__, sd_stub_tmpl__, sizeof(stub__));
+          stub__[22] = (uint8_t)sd_ibus_fns__[op__].op;
+          cpu_physical_memory_write(saddr__, stub__, sizeof(stub__));
+          if (faddr__ & 2u) {
+            ven__[vlen__++] = 0x00;
+            ven__[vlen__++] = 0xBF;
+          }
+          ven__[vlen__++] = 0xDF;
+          ven__[vlen__++] = 0xF8;
+          ven__[vlen__++] = 0x00;
+          ven__[vlen__++] = 0xF0;
+          stl_le_p(ven__ + vlen__, tgt__);
+          vlen__ += 4;
+          cpu_physical_memory_write(faddr__, ven__, vlen__);
+        }
+        fprintf(stderr,
+                "[r8] SD_DIR: %s -> 10 FIO + 2 IBus stubs @ 0xE0046000\n",
                 getenv("R8_SD_DIR"));
-      } else if (getenv("R8_FIO_EMU")) {
+      }
+      if (getenv("R8_PF3_SIM")) {
+        /* Non-invasive tap on _prop_request_change (0xE085AFDE): logs & parses
+         * PROP_PC_FLAVOR1_PARAM (0x04010001) + PROP_WBS_BA/GM via op=10, then
+         * executes original 10-byte prologue and resumes at 0xE085AFE9. */
+        static const uint8_t pf3_tramp__[44] = {
+            0x1f, 0xb5, 0x40, 0xf2, 0x00, 0x04, 0xcd, 0xf2, 0x09, 0x04, 0x60,
+            0x60, 0xa1, 0x60, 0xe2, 0x60, 0x0a, 0x20, 0x20, 0x60, 0xbd, 0xe8,
+            0x1f, 0x40, 0x2d, 0xe9, 0xf8, 0x43, 0x80, 0x46, 0x02, 0xf1, 0x0c,
+            0x05, 0x00, 0xbf, 0xdf, 0xf8, 0x00, 0xf0, 0xe9, 0xaf, 0x85, 0xe0,
+        };
+        static const uint8_t pf3_ven__[10] = {
+            0x00, 0xbf, 0xdf, 0xf8, 0x00, 0xf0, 0x41, 0x61, 0x04, 0xe0,
+        };
+
+        cpu_physical_memory_write(0xE0046140u, pf3_tramp__, sizeof(pf3_tramp__));
+        cpu_physical_memory_write(0xE085AFDEu, pf3_ven__, sizeof(pf3_ven__));
+        fprintf(stderr,
+                "[PF3_SIM] installed non-invasive _prop_request_change tap @ "
+                "0xE085AFDE -> 0xE0046140\n");
+      }
+          if (getenv("R8_XPAN_NATIVE")) {
+        /* Patch GetMultishotCropInfo (0xE066CC86..0xE066CC8D) 16:9 multiplier
+         * from *27/32 (0.84375) to *18/32 (0.5625, XPan 2.67:1) in ROM copy:
+         *   0xE066CC86: add.w r0, r0, r0, lsl #3  (*9, unchanged)
+         *   0xE066CC8A: lsls  r0, r0, #1; nop     (*2 -> *18 total!) */
+        static const uint8_t xpan_mul__[4] = {0x40, 0x00, 0x00, 0xbf};
+
+        cpu_physical_memory_write(0xE066CC8Au, xpan_mul__, sizeof(xpan_mul__));
+        fprintf(stderr,
+                "[XPAN_NATIVE] patched 16:9 ratio @ 0xE066CC8A (27/32 -> 18/32) "
+                "+ native 2.71:1 sensor mask under XCM[0]\n");
+      }
+      if (!getenv("R8_SD_DIR") && getenv("R8_FIO_EMU")) {
         /* patch truc tiep 5 ham FIO cua firmware (co loc "FONT") */
         static const uint32_t fio_map__[5][3] = {
             {0xE08524F8u, 0x00u, 56u}, /* OpenFile  */
@@ -4363,6 +5186,29 @@ static void r8_gfx_refresh(void *opaque) {
           }
           if (simg__) {
             r8_sensor_frame(simg__, dw__, dh__, sframe__++);
+            r8_pf3_apply_to_simg(simg__, dw__, dh__);
+            if (getenv("R8_ASPECT_TRACE")) {
+              static int asp_dumped__;
+              if (!asp_dumped__ &&
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) > 5500) {
+                uint32_t asp_ram__[32] = {0};
+
+                asp_dumped__ = 1;
+                cpu_physical_memory_read(0x00008F20u, asp_ram__,
+                                         sizeof(asp_ram__));
+                fprintf(stderr,
+                        "[ASPECT_TRACE] RAM 0x00008F20 (+0x00..+0x3F): "
+                        "00=%08x 04=%08x 08=%08x 0c=%08x "
+                        "10=%08x 14=%08x 18=%08x 1c=%08x "
+                        "20=%08x 24=%08x 28=%08x 2c=%08x "
+                        "30=%08x 34=%08x 38=%08x 3c=%08x\n",
+                        asp_ram__[0], asp_ram__[1], asp_ram__[2], asp_ram__[3],
+                        asp_ram__[4], asp_ram__[5], asp_ram__[6], asp_ram__[7],
+                        asp_ram__[8], asp_ram__[9], asp_ram__[10],
+                        asp_ram__[11], asp_ram__[12], asp_ram__[13],
+                        asp_ram__[14], asp_ram__[15]);
+              }
+            }
             for (y__ = 0; y__ < dh__; y__++) {
               uint32_t *row__ =
                   (uint32_t *)(dst__ + (size_t)y__ * dst_stride__);
@@ -4504,6 +5350,8 @@ static void r8_gfx_refresh(void *opaque) {
               void *ldata__;
               uint32_t nz_ml__ = 0;
 
+              /* XCM[1] (MARV 0x27394200) is the image layer and is never
+               * blended here (it would cover Canon's HUD). */
               if (lm__ < 0x1000u || lm__ == marv || lm__ == 0x26b24100u ||
                   lm__ == 0x27394200u) {
                 continue;
@@ -7240,6 +8088,17 @@ static void r8_machine_init(MachineState *machine) {
   memory_region_init_io(&r8_memif_mr, NULL, &r8_memif_ops, NULL, "r8.memif",
                         0x30);
   memory_region_add_subregion_overlap(sysmem, 0xD2044080, &r8_memif_mr, 3);
+  if (getenv("R8_RAW_LV")) {
+    memory_region_init_io(&r8_rawlvedmac_mr, NULL, &r8_rawlvedmac_ops, NULL,
+                          "r8.rawlvedmac", 0x20000);
+    memory_region_add_subregion_overlap(sysmem, 0xD2430000, &r8_rawlvedmac_mr,
+                                        2);
+    fprintf(stderr, "[r8] RAW_LV: EDMAC ch8 model @0xD2430200 (xb=%u yb=%u)\n",
+            r8_rawlvedmac_xb, r8_rawlvedmac_yb);
+    r8_raw_lv_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, r8_raw_lv_tick, NULL);
+    timer_mod(r8_raw_lv_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20);
+  }
   if (getenv("R8_XIMR_PROBE")) {
     memory_region_init_io(&r8_ximr_mr, NULL, &r8_ximr_ops, NULL, "r8.ximr",
                           0x1000);
