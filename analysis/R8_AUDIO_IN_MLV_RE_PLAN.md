@@ -95,6 +95,62 @@ e02cd9cc: bl   0xE02E0202            ; start stream(1, r1, r2, r3, ...) -> DMA/c
 callback hoàn buffer, (c) đọc `0xE02C84D4` cho state machine. Đó là 3 hàm tiếp theo cần RE.
 
 ---
+
+---
+
+## 2.3 Vòng 6 — giải mã 2 hàm còn lại: **layout khe buffer + kích thước DMA**
+
+### `0xE02C9384` = `get_slot(slots_base, state)` — tìm khe theo trạng thái
+```asm
+e02c9384: mov r2, r0                 ; r2 = slots_base
+e02c9386: movs r0, #0                ; i = 0
+e02c9388: add.w r3, r0, r0, lsl #2   ; r3 = i*5
+e02c938c: add.w r3, r3, r0, lsl #3   ; r3 = i*5 + i*8 = i*13   (stride 13 words = 52 byte)
+e02c9390: add.w r3, r2, r3, lsl #2   ; slot = slots_base + i*52
+e02c9394: ldr  r3, [r3, #24]         ; slot->state (+0x18)
+e02c9396: cmp  r3, r1                ; == wanted state?
+e02c939a: adds r0, r0, #1
+e02c939c: cmp  r0, #2                ; lặp i = 0..1
+```
+⇒ **đúng 2 khe PCM**, stride **52 byte**, trường **state ở `slot+0x18`**.
+
+### Caller (`0xE02CD940`) dùng khe như thế nào
+```
+get_slot(ctx + 0x84, 0)                       -> r6 (khe)
+buf = *(ctx + r6*52 + 0x98)                   -> chính là slot+0x14 (0x84+0x14 = 0x98)
+start_stream(1, ?, param[0], buf) @0xE02E0202
+```
+⇒ mỗi khe: **`slot+0x14` = con trỏ buffer PCM**, **`slot+0x18` = state**.
+
+### `0xE02E0202` = `start_stream(mode, arg1, fmt, buf, ...)` — kích thước DMA
+```asm
+e02e0202: push {..., lr}                     ; 6 tham số (4 thanh ghi + 2 trên stack)
+e02e0220: ldr r4, [pc]      -> busy flag global
+e02e0244: bl  0xE03102E6                     ; kiểm tra engine rảnh?
+e02e0256: cmp r8, #1                         ; mode == 1 ?
+e02e025c: mov.w r7, #0x6000                  ; 24576 byte
+e02e0260: ldr r1, [pc, #844]                 ; nguồn (mẫu im lặng?)
+e02e0266: blx 0xE086BE38                     ; memset(buf, src, 0x6000)
+```
+⇒ **buffer DMA PCM = 24576 byte (0x6000)**. Ở 48 kHz/16-bit/mono: `24576 / 2 = 12288 mẫu`
+= **256 ms** mỗi buffer; với 2 khe ⇒ ~512 ms đệm.
+
+### Tổng hợp đủ để viết `mlv_audio.c` cho DIGIC X
+| Thông số | Giá trị | Trạng thái |
+|---|---|---|
+| Số khe buffer | 2 | ✅ verified |
+| Stride khe | 52 byte | ✅ verified |
+| `slot+0x14` | con trỏ PCM | ✅ verified |
+| `slot+0x18` | state | ✅ verified |
+| Kích thước buffer | 24576 byte | ✅ verified |
+| `AStrm_RecStart(param)` | `param` = `ctx+0x5C`, ≥ 0x90 byte | ✅ verified (layout còn 6 word + sub-struct 104 B chưa rõ nghĩa) |
+| Callback hoàn buffer | chưa xác định | ❌ cần RE engine `0xE0845720` |
+
+Bước còn lại duy nhất: xác định **ai gọi lại khi buffer đầy** (engine `0xE0845720` → task nào → CBR nào).
+Sau đó viết được vòng lặp: chờ buffer đầy → đóng gói PCM thành block `AUDF` → đẩy vào `mlv_block_queue`.
+
+---
+
 ## 3. Đường thay thế dùng được NGAY: **H.264 proxy (RAW + tiếng)**
 `mlv_lite` đã có sẵn tính năng **`H.264 proxy`** (`raw.h264.proxy`, menu advanced) và đã hook CBR
 `snd_rec_enabled` (`h264_proxy_snd_rec_cbr`, dòng 4883) — nghĩa là:
