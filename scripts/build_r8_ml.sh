@@ -34,7 +34,9 @@ STAT_CMD='stat -f "%N: %z bytes"'
 # Modules the regression suite loads (see sd_card/ML/MODULES).
 MODULES=(
     "bench:bench"
-    "crop_rec:crop_rec"
+    # crop_rec is intentionally NOT built for R8: it calls patch_hook_function(),
+    # which lives in src/patch_cache.c behind #ifdef CONFIG_DIGIC_45. DIGIC X has no
+    # cache lockdown, so the symbol does not exist and TCC refuses to load the module.
     "file_man:file_man"
     "silent:silent"
     "raw_video/mlv_lite:mlv_lite"
@@ -101,7 +103,6 @@ echo "=== [4/5] Installed artefacts ==="
 ls -l "$HERE/build_R8_150_menu/autoexec.bin" \
       "$HERE/sd_card/ML/MODULES/R8_150.sym" \
       "$HERE/sd_card/ML/MODULES/bench.mo" \
-      "$HERE/sd_card/ML/MODULES/crop_rec.mo" \
       "$HERE/sd_card/ML/MODULES/file_man.mo" \
       "$HERE/sd_card/ML/MODULES/mlv_lite.mo" \
       "$HERE/sd_card/ML/MODULES/silent.mo"
