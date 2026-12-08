@@ -221,6 +221,38 @@ ImagerDS ctx=<ptr>  iso_u16=0x<XXXX> (<n>)  flag@0x8868+8=0x<...>
 Đã test QEMU: `ASSERT=0` (trong QEMU `0x00107550` = NULL nên probe in "not a pointer" — trên máy thật
 sẽ là con trỏ hợp lệ).
 
+
+---
+
+## 9. Vòng 4 — hai giả thuyết còn lại, và vì sao cần dữ liệu máy thật
+
+### 9.1 `GetCmosGainData` đi vào **cùng một hàm** với `IMAGER_GetCmosGainAddr`
+```
+GetCmosGainData(mode, arg) @0xE0BF6388
+   log(140, 22, "GetCmosGainData", ...)
+   b.w 0xE0B718B2          <-- chính là impl của IMAGER_GetCmosGainAddr
+```
+⇒ API "gain address" chỉ chọn **theo sensor mode**, **không** nhận tham số ISO. Vậy giá trị gain theo ISO
+**không** đi qua API này.
+
+### 9.2 Firmware của cầu cảm biến (Relax, `0xE3E00000`+) **không** xử lý ISO/gain
+Quét toàn vùng `0xE3E00000`–`0xE3F40000` tìm `ISO|Iso|gain|Gain`: **chỉ có 1 chuỗi** `GyroGainMultiply`
+(không liên quan). ⇒ ISO→gain **không** nằm ở firmware Relax.
+
+### 9.3 Hai giả thuyết còn lại — chỉ phân biệt được bằng dữ liệu máy thật
+| Giả thuyết | Hệ quả cho Dual ISO |
+|---|---|
+| **(H1)** Các structure do `0x0010D0F8` trỏ tới **có chứa giá trị gain theo ISO**, được cập nhật mỗi khi ISO đổi | **Khả thi**: patch giá trị trong structure (RAM) theo dòng ⇒ dual ISO row-interleaved |
+| **(H2)** Giá trị gain được **tính trong lúc dựng write list** từ một nguồn khác (vd. thanh ghi cảm biến hoặc biến nội bộ chưa tìm ra) | **Khó**: phải patch code hoặc tìm đúng nguồn, rủi ro cao hơn nhiều |
+
+Ba vòng (2, 3, 4) đều dừng ở **cùng một điểm**: phân tích tĩnh **không thể** phân biệt (H1)/(H2), vì nội dung
+các structure là dữ liệu **runtime**. Cần **dump từ máy thật ở 2 mức ISO** (đã có sẵn công cụ: `ogprobe →
+Dual ISO probe`, hoặc tự chạy qua `ML/SETTINGS/DUALISO_PROBE.RUN`).
+
+### 9.4 Trạng thái goal: **BLOCKED** cho tới khi có dữ liệu probe
+Không phải "khó" mà là **thiếu dữ kiện vật lý**: mọi kết luận tiếp theo (entry nào là gain, patch RAM hay
+patch ROM) đều phụ thuộc vào việc entry nào **thay đổi khi đổi ISO** — chỉ quan sát được trên máy.
+
 ## 5. Rủi ro
 - Ghi sai entry ⇒ ảnh bị sọc ngang, thậm chí **sai gain toàn frame** (không hỏng máy nhưng ảnh vô dụng).
 - Nếu bảng được nạp bằng DMA từ ROM template (không qua RAM copy) thì patch RAM sẽ **không có tác dụng** —
