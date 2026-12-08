@@ -100,6 +100,10 @@ Key documents:
 * [`FINDINGS.md`](FINDINGS.md) — what the ROM does, and what was measured
 * [`analysis/ZICO_ARCHITECTURE.md`](analysis/ZICO_ARCHITECTURE.md) — Zico / `XCM` / `XimrExe` architecture
 * [`analysis/R8_150_AUDIT.md`](analysis/R8_150_AUDIT.md) — address audit + real-hardware bring-up findings
+* [`analysis/R8_RF_LENS_TO_AF_END_TO_END.md`](analysis/R8_RF_LENS_TO_AF_END_TO_END.md) —
+  RF lens → AF end-to-end chain on R8 `1.5.0`: mount detect, Vdd2/MIF power-up, handshake
+  (MIF/FSCU/UART), lens ID/EEPROM/adapter, DAF data, `Tvaf` AF state machine, `EFLensLib`
+  EMD motor commands, `AfStart NG` failure codes, the ML property API, and the `FA_*` factory surface
 * [`analysis/KEYMAP.md`](analysis/KEYMAP.md) — QEMU key mapping for the R8 body
 * [`analysis/REF_CANON_R5_MOD.md`](analysis/REF_CANON_R5_MOD.md) — reference card for
   [`WhiteAvocad0/canon-r5-mod`](https://github.com/WhiteAvocad0/canon-r5-mod) (EOS R5 `2.2.1`
