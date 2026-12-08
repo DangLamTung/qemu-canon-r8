@@ -51,7 +51,7 @@
 | Xác định **mount size** (FF vs APS-C crop) | `MountSize_FULL` @`0xE0295C2C`, `MountSize_APSC` @`0xE0295C3C`<br>→ quyết định crop mode, liên quan `FA_SetLensCancelAutoCropMode` @`0xE22EE058` |
 | Thông báo **lens thay đổi** / reset | `LensDeliverLib_NotifyLensChange %d` @`0xE02B6BA4`<br>`not Regist LensAttachStateCBR` @`0xE02B6BC8`<br>`LensChangeCBR NULL SelfRequestLensReset` @`0xE02B6BE8`<br>`LensDeliverLib_NotifyLensResetComp` @`0xE02B6C10` |
 
-**Ý nghĩa thực dụng:** sau khi gắn lens, camera *không* tin ngay — nó chạy chuỗi **Vdd2 → MIF on → handshake → reset comp → notify change**. Nếu lens/adapter không qua được handshake, mọi bước AF sau đều bị chặn (xem §7 "AfStart NG No Lens").
+**Ý nghĩa thực dụng:** sau khi gắn lens, camera *không* tin ngay — nó chạy chuỗi **Vdd2 → MIF on → handshake → reset comp → notify change**. Nếu lens/adapter không qua được handshake, mọi bước AF sau đều bị chặn (xem §8 "AfStart NG No Lens").
 
 ---
 
@@ -78,7 +78,7 @@ Log lỗi tương ứng (rất hữu ích khi debug trên máy thật):
 
 Task/service phía DIGIC: `LensDeliverTask` @`0xE02AF950` · `LensCPUComTask` @`0xE02AFC7C` · `EFComBufCyclic` @`0xE02B0D2C` · `EFComBufUser` @`0xE02B0D18`
 
-> **Điểm quan trọng:** `FA_SetLensCommProtcol` tồn tại nghĩa là Canon *phân biệt EF và RF ở tầng giao thức*, không chỉ ở tốc độ drive (§6).
+> **Điểm quan trọng:** `FA_SetLensCommProtcol` tồn tại nghĩa là Canon *phân biệt EF và RF ở tầng giao thức*, không chỉ ở tốc độ drive (§6) — và xem §7 cho đường ghi firmware.
 
 ---
 
@@ -94,7 +94,7 @@ Task/service phía DIGIC: `LensDeliverTask` @`0xE02AF950` · `LensCPUComTask` @`
 | Checksum dữ liệu unsharp-mask của lens | `FA_GetLensUnsharpMaskCommCheckSum` @`0xE22EE6F4` |
 | **Mã lỗi lens** gửi về | `LensProp_SendErrorCode %d` @`0xE02B0998` |
 
-**Kết luận tầng này:** ta **đọc được** lens ID (RF/EF), ID + version adapter, drive count, error code — tất cả đều là dữ liệu Canon tự log. Đây là cách an toàn nhất để "chạm" tầng RF từ ML (xem §9).
+**Kết luận tầng này:** ta **đọc được** lens ID (RF/EF), ID + version adapter, drive count, error code — tất cả đều là dữ liệu Canon tự log. Đây là cách an toàn nhất để "chạm" tầng RF từ ML (xem §9, §10).
 
 ---
 
@@ -155,7 +155,29 @@ Trong ảnh firmware **Relax/Mecha** (`0xE3E6xxxx`), thư viện **`EFLensLib.c`
 
 ---
 
-## 7. Vì sao AF **không chạy** — bảng "AfStart NG" (rất hữu ích khi debug)
+## 7. Stage 7 — Đường ghi firmware xuống lens (tầng sâu nhất mà DIGIC gọi)
+
+Canon cho phép cập nhật firmware **cho lens RF/EF ngay từ thân máy** (menu → firmware). Đây là đường ghi dữ liệu *vào* lens, tức chạm tới mức thấp hơn cả lệnh EMD:
+
+| Thành phần | Địa chỉ | Vai trò |
+|---|---|---|
+| `Main::LensFirmup.c` | `0xE0BF0DA8` | module quản lý cập nhật firmware lens |
+| `IsValidLensFirmware` | `0xE0BF0C50` | kiểm tra file: `Short Size %s`, `Can Not Open %s`, `Invalid FirmwareKind %d`, `Invalid Format %s` |
+| Loại firmware | `LENS FirmFile` @`0xE0BF0CE8` · `PZA FirmFile` @`0xE0BF0D14` · `EXTENDER FirmFile` @`0xE0BF0D24` | lens / PZA (adapter?) / extender |
+| `GetNumOfLensFirmware` | `0xE0BF0DE0` | đếm firmware khả dụng |
+| `UpdateLensFirmware` | `0xE0BF12BC` | **thực hiện ghi** |
+| `LensFirmupTask` | `0xE0BF1218` | task nền |
+| `LensFirmupReadyAck %d 0x%X 0x%X 0x%X %d` | `0xE0BF12D0` | bắt tay sẵn sàng với lens |
+| Log kết quả | `Lens Firmup ERR!! %s` @`0xE0BF1200` · `Lens Firmup Complete !! %s` @`0xE0BF1254` | |
+
+**Driver bus mức thấp:** `InterCom::Siodriver.c` @`0xE023BD40` — SIO (serial I/O) driver, cùng họ với MIF/FSCU ở §2.
+
+> **Cảnh báo:** ghi firmware sai vào lens có thể **làm chết lens** (không có đường rollback từ thân máy). Không thử trên lens thật.
+
+---
+
+
+## 8. Vì sao AF **không chạy** — bảng "AfStart NG" (rất hữu ích khi debug)
 
 Canon log lý do từ chối AF ngay tại `0xE0519xxx`:
 
@@ -175,7 +197,7 @@ Canon log lý do từ chối AF ngay tại `0xE0519xxx`:
 
 ---
 
-## 8. Lớp Magic Lantern (cái ta điều khiển được ngay)
+## 9. Lớp Magic Lantern (cái ta điều khiển được ngay)
 
 Trong `ml_build_r8_150/src/lens.c` + `property.h`:
 
@@ -192,7 +214,7 @@ Trong `ml_build_r8_150/src/lens.c` + `property.h`:
 
 ---
 
-## 9. "Cửa sau" tầng factory: họ API `FA_*` cho lens/AF
+## 10. "Cửa sau" tầng factory: họ API `FA_*` cho lens/AF
 
 Bảng tên API nằm liền mạch trong rodata `0xE22EDADC`–`0xE22EE960` (đây là **danh mục chức năng** Canon mở cho factory service):
 
@@ -206,7 +228,7 @@ Bảng tên API nằm liền mạch trong rodata `0xE22EDADC`–`0xE22EE960` (đ
 
 ---
 
-## 10. Tóm tắt: biết gì / chưa biết
+## 11. Tóm tắt: biết gì / chưa biết
 
 ### ✅ Đã xác minh (từ ROM 1.5.0)
 - Toàn bộ **chuỗi trạng thái** attach → power → handshake → ID → DAF → AF → EMD, kèm **chuỗi log và địa chỉ vùng code**.
@@ -224,7 +246,7 @@ Bảng tên API nằm liền mạch trong rodata `0xE22EDADC`–`0xE22EE960` (đ
 
 ---
 
-## 11. Cách quan sát/đo trên máy thật (an toàn, chỉ đọc)
+## 12. Cách quan sát/đo trên máy thật (an toàn, chỉ đọc)
 
 1. **Log handshake & ID:** mở `ogprobe`, dump các property lens (`PROP_LENS 0x80030010/0x80030011`, `PROP_LENS_NAME 0x80030021`, `PROP_LENS_STATIC_DATA 0x8003009a`, `PROP_LENS_DYNAMIC_DATA 0x80020037`) + ghi lại khi gắn/tháo lens → thấy chuỗi attach.
 2. **Xác nhận đường AF của Canon:** half-press, đọc `PROP_LV_AF_RESULT` / `PROP_LV_AFFRAME` theo thời gian → biết AF chạy ở mode nào.
@@ -233,7 +255,7 @@ Bảng tên API nằm liền mạch trong rodata `0xE22EDADC`–`0xE22EE960` (đ
 
 ---
 
-## 12. Việc nên làm tiếp
+## 13. Việc nên làm tiếp
 
 - [ ] **Verify `0x80050014`** bằng ogprobe (chỉ log, không drive) — rẻ, an toàn, xác nhận "đường nội bộ".
 - [ ] **Disassemble `Tvaf::DAFController` (`0xE05A66BC`)** để lấy entry-point `DAFCS_StartSw1Af` → có thể kích AF bằng code thay vì nửa cò.
