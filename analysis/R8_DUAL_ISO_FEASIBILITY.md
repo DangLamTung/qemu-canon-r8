@@ -134,6 +134,54 @@ Hai khả năng, phân biệt bằng **một lần dump trên máy thật**:
 ```
 Các giá trị `???` **phải** lấy từ việc xác định entry gain — không được đoán.
 
+
+---
+
+## 7. Vòng 2 — builder đọc **thẳng ROM** (không qua RAM copy) + công cụ probe đã sẵn sàng
+
+### 7.1 Địa chỉ entry được tính **số học từ bảng ROM**
+`0xE0B73410`–`0xE0B73446`:
+```asm
+add.w r0, r6, r6, lsl #4        ; r0 = mode*17
+add.w r1, r0, r0, lsl #2        ; r1 = mode*85
+ldr   r0, [pc]                  ; = 0xE10362D8   (write table B, ROM)
+adds  r0, #0x48                 ; + 0x48
+add.w r0, r0, r1, lsl #4        ; + mode*85*16 = mode*1360
+add.w r0, r0, r5, lsl #3        ; + index*8   (mỗi entry 8 byte)
+ldrd  r3, r1, [r0, #0x370]!     ; {addr, value}
+ubfx  r1, r1, #0, #20
+orr   r1, r2                    ; gắn tag (tham số)
+strd  r3, r1, [r4]              ; ghi vào write list
+```
+Ở nhánh khác (`r8==1 && r9==1`) base đổi thành **`0xE103B820`** (`ldr r0,[pc]` @`0xE0B73446`).
+
+⇒ **Hai bảng ROM đều nằm trong cùng một trang 64 KB: `0xE1030000`.**
+⇒ Nếu entry gain nằm trong các bảng này thì Dual ISO chỉ cần **patch 1 trang ROM** bằng MMU runtime pages
+— và trang `0xE1030000` **đã được `ogate` remap thành công trên R8 thật** (ogate vá `0xE10349D0/0xE10349D4`
+trong chính trang này). Đây là hạ tầng đã kiểm chứng, không phải thử nghiệm mới.
+
+### 7.2 Công cụ probe đã viết xong (an toàn, chỉ đọc)
+
+Thêm vào `ogprobe` mục menu **`Debug → Dual ISO probe (read only)`**, dump:
+- `lens_info.{raw_iso, iso, raw_iso_auto, iso_auto, iso_analog_raw}` (để ghép 2 lần chạy)
+- bảng con trỏ gain theo sensor mode: `0x0010D0F8` ± `0x78 / 0x50 / 0x28 / 0x00 / 0x28`
+- **4 gain structure đầu tiên** (follow con trỏ)
+- write table A `0xE103B820` (64 word), write table B `0xE1036320` (64 word)
+- RAM đích `0x14D00000`, `0x14F00000` (32 word mỗi vùng)
+
+Cũng chạy được tự động khi có file `ML/SETTINGS/DUALISO_PROBE.RUN` (dùng cho CI/không cần bấm menu).
+Đã test trong QEMU: **`ASSERT=0`**, log ghi đủ mục `---- dual ISO probe ----`.
+
+### 7.3 Quy trình trên máy thật (2 phút, chỉ đọc)
+1. Chụp ảnh ở **ISO 100** (M, LV bật) → `Debug → Dual ISO probe` → log ghi vào `ML/LOGS/OGPROBE.LOG`.
+2. Đổi sang **ISO 1600**, chạy lại probe.
+3. Copy `OGPROBE.LOG` ra, tách 2 mục `dual ISO probe`, diff:
+   - Entry nào **đổi giá trị theo ISO** ⇒ đó là **entry gain** → điền `PHOTO_CMOS_ISO_START/SIZE/COUNT`
+     và `CMOS_ISO_BITS` cho `platform/R8.150/dual_iso.h`.
+   - Nếu **không entry nào đổi** ⇒ gain được nạp bằng đường khác (không phải 2 bảng này) → cần đổi hướng RE.
+
+Kết quả probe chính là dữ kiện duy nhất còn thiếu để viết `dual_iso` thật cho R8.
+
 ## 5. Rủi ro
 - Ghi sai entry ⇒ ảnh bị sọc ngang, thậm chí **sai gain toàn frame** (không hỏng máy nhưng ảnh vô dụng).
 - Nếu bảng được nạp bằng DMA từ ROM template (không qua RAM copy) thì patch RAM sẽ **không có tác dụng** —
