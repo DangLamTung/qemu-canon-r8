@@ -151,6 +151,46 @@ Sau đó viết được vòng lặp: chờ buffer đầy → đóng gói PCM th
 
 ---
 
+
+---
+
+## 2.4 Vòng 7 — `0xE0845720` là **AStream job dispatcher**, không phải nơi có callback
+
+```asm
+e0845720: push {r4..r9, sl, lr}
+e0845726: ldr r1,[pc]        -> con trỏ tới magic handle
+e0845736: cmp *r0, *r1       ; kiểm tra magic; sai -> trả 7
+e0845740: bl  0xE01FE40C      ; cấp phát job struct
+e084574a: str.w r9,[r4,#12]   ; job+0x0C = kích thước (0xC4 từ AStrm_RecStart)
+e084574e: str.w r8,[r4,#0]    ; job+0x00 = arg1
+e0845752: strd r7,r6,[r4,#4]  ; job+4 = r2 (5), job+8 = r3 (= ctx, tức ASIF ctx)
+e0845756: ldr r0,[r5,#16]     ; handle engine
+e0845758: bl  0xE083F5AE       ; đẩy job vào AStream manager
+```
+
+Kết luận: đây chỉ là **hàm đẩy job** vào AStream manager task. Việc "buffer đầy" do **chính Canon audio
+task** xử lý qua CBR nội bộ của nó — không có callback nào lộ ra ở tầng API này.
+
+### ⇒ Thiết kế khả thi cho ML (không cần hook)
+
+Canon đã cấp **2 khe PCM** (stride 52 B, `slot+0x14` = buffer, `slot+0x18` = state, mỗi buffer 24576 B
+≈ 256 ms @48 kHz/16-bit/mono). Vì vậy ML có thể **poll** thay vì hook:
+
+1. Định kỳ (20–50 ms, thừa vì buffer 256 ms) đọc `state` của 2 khe.
+2. Khi một khe chuyển sang trạng thái "đầy", copy 24576 B PCM (hoặc phần hợp lệ) ra buffer riêng.
+3. Đóng gói thành block `AUDF` (48 kHz/16-bit), đẩy vào `mlv_block_queue` của `mlv_lite`.
+4. Bật `audioClass`/`audioFrameCount` trong `mlv_fill_mlvi()` (hiện đang bị set 0).
+
+**Điều kiện tiên quyết:** Canon phải đang **chạy audio recording** (tức là đang REC H.264). Vì vậy đường này
+chỉ có nghĩa khi dùng kèm **H.264 proxy** — và khi đó tiếng đã có sẵn trong file `.MP4` (§3).
+⇒ **Giá trị tăng thêm của việc nhét PCM vào MLV là thấp** so với rủi ro đọc buffer DMA của Canon.
+
+### Rủi ro nếu vẫn làm
+- Đọc buffer DMA khi Canon đang ghi đè ⇒ PCM rác/lệch, dễ gây drop hoặc treo audio task.
+- Cần biết chính xác giá trị `state` (chưa có) và thời điểm buffer "đã xong" (do DMA, cần cache invalidate).
+- Sai một bước trong vùng ASIF có thể làm **mất tiếng vĩnh viễn** cho tới khi khởi động lại.
+
+---
 ## 3. Đường thay thế dùng được NGAY: **H.264 proxy (RAW + tiếng)**
 `mlv_lite` đã có sẵn tính năng **`H.264 proxy`** (`raw.h264.proxy`, menu advanced) và đã hook CBR
 `snd_rec_enabled` (`h264_proxy_snd_rec_cbr`, dòng 4883) — nghĩa là:
