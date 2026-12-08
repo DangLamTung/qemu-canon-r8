@@ -182,6 +182,45 @@ Cũng chạy được tự động khi có file `ML/SETTINGS/DUALISO_PROBE.RUN` 
 
 Kết quả probe chính là dữ kiện duy nhất còn thiếu để viết `dual_iso` thật cho R8.
 
+
+---
+
+## 8. Vòng 3 — tìm ra **API đặt ISO của Canon** và **nơi lưu mã ISO**
+
+### 8.1 `IMAGER_SetIsoValue` — API gọi được, không cần property write
+| | |
+|---|---|
+| Hàm | **`0xE02FC234`** (`IMAGER_SetIsoValue(u32 iso)`) |
+| Thân hàm | `0xE035ED84(iso)` → `*(uint16_t*)(ctx + 0x10) = iso; *(0x00008868 + 8) = 1;` |
+| `ctx` | **`ctx = *(uint32_t*)0x00107550 + 0x1C`** ⇒ ISO nằm ở **`*(*(0x107550) + 0x2C)`** (u16) |
+| Log | `IMAGER_SetIsoValue` @`0xE02FC5C8` |
+
+**Hệ quả quan trọng:** ML có thể **đổi ISO bằng cách gọi thẳng `0xE02FC234`**, không cần
+`CONFIG_PROP_REQUEST_CHANGE` cũng không cần whitelist property. Đây là năng lực mới dùng được cho:
+- Dual ISO kiểu **alternate theo frame** (đặt ISO A cho frame chẵn, ISO B cho frame lẻ),
+- điều khiển ISO từ ML nói chung (mở khoá ETTR/AutoExpo sau này).
+
+### 8.2 Ai đọc mã ISO đó?
+Quét literal `0x00107550` và `0x00008868`: **chỉ 6 vị trí, tất cả nằm trong module ImagerDS
+(`0xE035EF30`–`0xE0360D90`)** — đều là literal pool của các hàm dispatcher.
+⇒ Chuỗi là: `IMAGER_SetIsoValue` → lưu ISO vào ctx → **ImagerDS queue command** →
+`0xE05B8C30` (notify) → module SensorMode (`0xE0B7xxxx`) mới là nơi **ISO → gain** thật sự.
+
+Vòng sau cần: bám từ `0xE05B8C30` (hoặc `0xE034E316` mà `IMAGER_SetIsoValue` gọi ở bước cuối)
+sang `0xE0B7xxxx` để thấy bảng ISO→gain được đọc ở đâu.
+
+### 8.3 Probe đã nâng cấp
+`ogprobe` giờ in thêm:
+```
+ImagerDS ctx=<ptr>  iso_u16=0x<XXXX> (<n>)  flag@0x8868+8=0x<...>
+-- ImagerDS ctx (iso at +0x10) @0x... --   (dump 16 word quanh ctx)
+```
+⇒ Khi chạy probe trên máy ở ISO 100 và ISO 1600, ta thấy **đúng mã ISO mà Canon dùng**
+(chính là index của bảng gain). Đây là mảnh ghép còn thiếu để map sang entry gain.
+
+Đã test QEMU: `ASSERT=0` (trong QEMU `0x00107550` = NULL nên probe in "not a pointer" — trên máy thật
+sẽ là con trỏ hợp lệ).
+
 ## 5. Rủi ro
 - Ghi sai entry ⇒ ảnh bị sọc ngang, thậm chí **sai gain toàn frame** (không hỏng máy nhưng ảnh vô dụng).
 - Nếu bảng được nạp bằng DMA từ ROM template (không qua RAM copy) thì patch RAM sẽ **không có tác dụng** —
