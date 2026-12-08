@@ -55,8 +55,47 @@ Chuỗi debug của tầng ASIF nằm ở `0xE02C9980..0xE02CA3FC`; các **hàm*
 
 ---
 
-## 3. Đường thay thế dùng được NGAY: **H.264 proxy (RAW + tiếng)**
 
+---
+
+## 2.2 Vòng 4 — đã tìm được **caller** của `AStrm_RecStart` (đường buffer)
+
+Quét lệnh `BL` 32-bit trong toàn ROM tới `0xE02C973C`: **đúng 1 call-site**, tại **`0xE02CD95E`**,
+nằm trong hàm `0xE02CD940`:
+
+```
+e02cd948: bl   0xE02C84D4            ; -> r7 = trạng thái/mode stream (6 hoặc 7 = ???)
+e02cd95a: add.w r0, r4, #0x5C        ; param = ctx + 0x5C
+e02cd95e: bl   0xE02C973C            ; AStrm_RecStart(param)
+e02cd964: cbz  r0, ...               ; nếu lỗi -> log + 0xE02CCA20(err handling)
+e02cd984: movs r1,#0
+e02cd986: add.w r0, r4, #0x84
+e02cd98a: bl   0xE02C9384            ; -> r6 = id (so khe buffer/stream, 0..n; ==2 là case đặc biệt)
+e02cd9b4: add.w r0, r6, r6, lsl #2   ; r0 = r6
+e02cd9b8: add.w r0, r0, r6, lsl #3   ; r0 = r6*13   (stride 13 words = 52 byte / khe)
+e02cd9c0: add.w r0, r4, r0, lsl #2   ; r0 = ctx + r6*52
+e02cd9c4: ldr  r2, [r4, #0x5C]       ; r2 = param[0]
+e02cd9c6: ldr.w r3, [r0, #0x98]      ; r3 = buffer ptr của khe r6 (ctx + r6*52 + 0x98)
+e02cd9cc: bl   0xE02E0202            ; start stream(1, r1, r2, r3, ...) -> DMA/channel
+```
+
+**Suy ra cấu trúc dữ liệu (độ tin cậy: cao cho layout, trung bình cho ngữ nghĩa):**
+
+| Thành phần | Ý nghĩa suy luận |
+|---|---|
+| `ctx` (r4) | context của audio record task; `ctx+0x5C` = **ASIF_START_PARAM 0x90 byte** |
+| `param+0x00` | được copy vào `ctx+0x5C`? và đọc lại làm `r2` khi start stream → **có thể là sample rate / format word** |
+| `ctx+0x84` | bảng/id các khe buffer, `0xE02C9384(ctx+0x84, 0)` trả về **index khe** |
+| `ctx + r6*52 + 0x98` | **con trỏ buffer PCM** của khe `r6` |
+| `0xE02E0202` | hàm start DMA/stream nhận `(1, r1, r2=param[0], r3=buffer, ...)` |
+| `0xE02C84D4` | đọc trạng thái stream (trả 6/7 trong nhánh đặc biệt) |
+
+⇒ Buffer PCM **xoay vòng qua các khe 52 byte**, mỗi khe có con trỏ buffer ở `+0x98`.
+Để port cần: (a) đọc hàm `0xE02C9384` để biết cách lấy khe trống, (b) đọc `0xE02E0202` để biết
+callback hoàn buffer, (c) đọc `0xE02C84D4` cho state machine. Đó là 3 hàm tiếp theo cần RE.
+
+---
+## 3. Đường thay thế dùng được NGAY: **H.264 proxy (RAW + tiếng)**
 `mlv_lite` đã có sẵn tính năng **`H.264 proxy`** (`raw.h264.proxy`, menu advanced) và đã hook CBR
 `snd_rec_enabled` (`h264_proxy_snd_rec_cbr`, dòng 4883) — nghĩa là:
 
