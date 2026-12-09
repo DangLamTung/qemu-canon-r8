@@ -89,3 +89,27 @@ Cắm thẻ lại để đọc `ML/LOGS/OGPROBE.LOG`. Log cho biết:
   (Canon metadata `85c0b687-…`, `be7acfcb-…` chứa CRAW, `eaf42b5e-…`) + `mdat`.
   Nếu sau này chọn container `.CRM` thì header cần sinh ra chính là MainHeader 0x80 B +
   SubHeader 0x600 B mà §15 của RE map đã decode.
+
+### 🔧 Công cụ PC-side đã viết (Bước 3, phần không cần máy ảnh)
+
+**`tools/crx_pack.py`** — đóng gói bitstream CRX từng frame thành file `.MLV` chuẩn, và dump
+ngược lại để kiểm tra.
+
+- Header/block viết đúng `mlv.h` của ML repo (`mlv_hdr_t` 16 B, `mlv_file_hdr_t` 60 B,
+  `mlv_vidf_hdr_t` 32 B — selftest assert cả 4 kích thước struct).
+- Mở rộng MLV được **ghi tài liệu trong chính file**: `videoClass = RAW(1) | FLAG_CRX(0x10)`.
+  Mỗi frame mang **một CRX unit tự chứa** = `MainHeader 0x80 B + SubHeader 0x600 B +
+  payload tile`, đúng thứ tự mà các builder trong ROM sinh ra (RE map mục 15/17).
+  Consumer không biết CRX vẫn đọc được file như RAW class (an toàn).
+- Lệnh:
+  ```bash
+  python3 tools/crx_pack.py selftest          # PASS (struct size + round-trip)
+  python3 tools/crx_pack.py pack out.MLV --width 3840 --height 2560 --fps 25 \
+                                    [--bit-depth 10] frame0.crx frame1.crx ...
+  python3 tools/crx_pack.py dump out.MLV      # JSON: header + từng frame
+  ```
+- Đã kiểm chứng: `selftest` PASS 11/11 (4 assert kích thước struct + 7 assert round-trip:
+  số frame, video class, cờ CRX, fps, kích thước payload, hai header, frameCount trong header).
+
+Việc còn lại của Bước 3 sau khi có dữ liệu vàng: thay payload giả bằng bitstream thật từ
+encoder CRaw (Bước 2) và thêm module `craw_rec.mo` để ghi trực tiếp trên máy.
