@@ -45,3 +45,47 @@ Quay **RAW video 10-bit / 12-bit / 14-bit nén phần cứng CRX (C-RAW)** trên
 ## 4. Các điểm mở cần theo dõi
 - **Open point Open Gate 50/60p:** giữ nguyên dữ liệu RAM thật `OGPROBE_2026-12-10_hfr50_hw.log`; cần thêm bộ đếm dòng `MvRawPro`/`ShadingItg` + timestamp `µs` nếu quay lại mở khoá `slot 6` sau này.
 - **Màu ám vàng Open Gate:** đã đặt mặc định `HIVSHD bypass = OFF` trong `ogate.c` (`7dbffcb`) để kiểm chứng trên máy thật.
+
+---
+
+## 5. TRẠNG THÁI THỰC HIỆN (cập nhật 2026-12-10)
+
+### ✅ Bước 1 — Static RE: HOÀN THÀNH
+Đã decode đầy đủ từ `gang100.bin` và ghi vào [R8_CRAW_RE_MAP.md](R8_CRAW_RE_MAP.md) mục 18–24:
+
+| Mục | Kết quả | Bằng chứng |
+|---|---|---|
+| Function map | `EncIni @0xE088F4BC`, `EncSet @0xE088F66C`, `EncSta @0xE088F922` | mỗi hàm xác định bằng địa chỉ literal của chuỗi log riêng |
+| `EncIni` cfg struct | `+0x08/+0x0C < 44`, `+0x10` bit depth (8..14), `+0x18 >= 4`, `+0x2C` DWT, `+0x34 == 19`, `+0x38 == 16`, `+0x50 == 1` | các lệnh `cmp`/`bcc`/`ASSERT` trong hàm |
+| `EncSet` params struct | `+0x0A` width, `+0x0C` height, `+0x0E..+0x16` 5×u16 stride, **`+0x18` u64 IBus addr**, `+0x1C` encoder id | `ldrd r0,r1,[r4,#24]` + các `ldrh` copy sang core |
+| Encoder core (record `+id*488`) | `+0x1BA` tiles, `+0x1BB` tile shift, `+0x1BC` tile w, `+0x1BF` mode (1/2), `+0x198` status, `+0x1C4` count, **`+0x18C` START CALLBACK** | §23 trong RE map |
+| Descriptor builder | `0xE088FD2E` (build list 64-bit IBus addr + align8 size) — **không phải EncStart** | disassembly đầy đủ |
+| Completion | `CRaw_WaitEvent(0x400)`, timeout **500 ms và ASSERT nếu timeout** (`0xE08908E0`) | §23.4 |
+| Hardware | base `0xD2721000`, clock gate `0xD2720008`, IRQ/acq `0xE089BE28` | §9/§11/§23.5 |
+
+### ✅ Probe đã sẵn sàng trên `ogprobe.mo`
+Hai mục mới trong `Debug`:
+1. **`CRX probe`** — dump `*(0x2BEC4)` global `+0x00..+0x40`, `CRawEvent *(0x2BED0)`,
+   toàn bộ MMIO `0xD2720000..0xD2721064`, và mọi `record(id)` có mode 1/2.
+2. **`CRX encode dry-run`** — resolve + validate toàn bộ đường encode một frame
+   (`EncIni`/`EncSet`/`rec+0x18C` start callback/`CRaw_WaitEvent 0x400`) nhưng
+   **không gọi gì** (an toàn tuyệt đối, không thể treo máy).
+
+### �� Bước 2 — Cần dữ liệu vàng từ máy (ĐANG CHỜ)
+Chạy trên R8: **LiveView ảnh tĩnh** → `Debug → CRX probe` → chụp **1 ảnh tĩnh** (Canon
+chạy CRX thật) → `Debug → CRX probe` lần nữa → `Debug → CRX encode dry-run`.
+Cắm thẻ lại để đọc `ML/LOGS/OGPROBE.LOG`. Log cho biết:
+- `rec+0x18C` có trỏ vào code hợp lệ không (nếu có → gọi encode từ ML được);
+- `*(0x2BED0)` (CRawEvent) có khác 0 không (nếu có → `CRaw_WaitEvent(0x400)` không thể
+  assert oan);
+- hình học tile (`+0x1BA/+0x1BB/+0x1BC/+0x19C/+0x1C4`) của một `id` mode 1;
+- MMIO `0xD2721000/08/1C` khi rảnh → biết có phải tự bật power/clock hay không.
+
+### ⏳ Bước 3 — Streaming + container: chưa bắt đầu (phụ thuộc Bước 2)
+### ⏳ Bước 4 — Ghép Open Gate: chưa bắt đầu (phụ thuộc Bước 3)
+
+### Ghi chú kỹ thuật đã kiểm chứng thêm
+- `IMG_2068.CR3` (mẫu ngoài repo) xác nhận container `.CR3` = ISO-BMFF: `moov` + `uuid`
+  (Canon metadata `85c0b687-…`, `be7acfcb-…` chứa CRAW, `eaf42b5e-…`) + `mdat`.
+  Nếu sau này chọn container `.CRM` thì header cần sinh ra chính là MainHeader 0x80 B +
+  SubHeader 0x600 B mà §15 của RE map đã decode.
