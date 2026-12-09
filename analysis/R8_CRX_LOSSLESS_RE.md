@@ -188,3 +188,66 @@ e08822a2: strd r1, r0, [parambuf, #24]  ; -> params+0x18
 1. Xác định **Id** đúng cho "raw video 10-bit": đọc `*(u8*)(global+26)` (số Id) và `record(id)+0x1BF` (mode 1/2) trên QEMU.
 2. Xác định **kích thước buffer đích** mà `AlgsEncStart` cần + cách đọc bitstream ra (thanh ghi IRQ trả `EncRes Irq0x%08x`).
 3. Test trong QEMU: dựng 1 frame giả, gọi chuỗi trên, xuất file → so với `crx2mlv.py`.
+
+---
+
+## 7. ✅ `CRawEnc::EncIni` — hàm init đầy đủ (0xE088F4BC) và **bảng tham số chuẩn**
+
+### 7.1 Code
+```asm
+e088f4bc: stmdb sp!, {r0-r8, lr}
+e088f4c0: r6 = r0                     ; ★ arg0 = Id
+e088f4c2: r0 = *(0xE088F534) = 0x0002BEC4 ; CRX global
+e088f4c4: r4 = r1                     ; ★ arg1 = params
+e088f4d2: r5 = table + 61*Id*8        ; record(Id)
+e088f4d8: str.w r1(=0), [r5,#0x198]   ; reset trạng thái
+e088f4e0: assert(Id < *(u8*)(global+26))          ; dòng 617
+e088f4f0: assert(params != NULL)                  ; dòng 618
+e088f4fe: assert(*(u32*)(params+0x18) >= 4)       ; dòng 619
+e088f554: assert(*(u8 *)(params+0x10) >= 8)       ; dòng 620  ★ BIT DEPTH >= 8
+e088f56a: assert(*(u32*)(params+0x08) >= 44)      ; dòng 621  ★ WIDTH  >= 44
+e088f580: assert(*(u32*)(params+0x0C) >= 44)      ; dòng 622  ★ HEIGHT >= 44
+e088f596: if (params[0x34]==19 && params[0x2C]==3 && params[0x10]==14
+              && params[0x38]==16 && params[0x50]==1)  ; dòng 626 - nhánh 14-bit
+e088f5c4: log "EncIni:Id%dF%d/%dT%d/%d"           ; F = params+0x14, T = params+0x18
+e088f5e6: log "Bit%dDwt%dCo%dCt%d"                ; Bit = *(u8*)(params+0x10)
+e088f5f6: bl 0xE088F100 / 0xE088F1E6              ; sub-init
+e088f604: bl 0xE088F3B0                           ; init thật
+e088f608: mode = *(u8*)(record+0x1BF)             ; 1 hoặc 2 -> nhánh size khác nhau
+```
+
+### 7.2 Bảng tham số `EncIni` (đã decode + assert của Canon)
+| Offset | Field | Ràng buộc Canon |
+|---|---|---|
+| `+0x08` | **width** | `>= 44` |
+| `+0x0C` | **height** | `>= 44` |
+| **`+0x10`** | **bit depth (u8)** | `>= 8`; nhánh đặc biệt cần **== 14** |
+| `+0x14` | F (u32) | |
+| `+0x18` | T (u32) | `>= 4` khi còn là EncIni param |
+| `+0x2C` | 3 (nhánh 14-bit) | |
+| `+0x34` | 19 (nhánh 14-bit) | |
+| `+0x38` | 16 (nhánh 14-bit) | |
+| `+0x50` | 1 (nhánh 14-bit) | |
+
+Và **`EncSet`** dùng struct riêng: `+0x18` = **ADDR 64-bit của frame**, `+0x00` = T, `+0x0A/+0x0C` = X/Y,
+`+0x20` = Dup.
+
+### 7.3 Chuỗi hoàn chỉnh để nén 1 frame (từ decode)
+```c
+CRawEnc_EncIni(Id, params);        // 0xE088F4BC  -> validate + init (bit depth ở +0x10)
+CRawEnc_EncSet(Id, set_params);    // 0xE088F66C  -> set_params+0x18 = địa chỉ frame
+AlgsEncStart();                    // 0xE08900A4  -> chạy
+AlgsEncGetIrqReg();                // 0xE08900B8  -> chờ, trả "EncRes Irq"
+// đọc bitstream ở buffer đích; EncAbort (0xE0890534) / AlgsEncTerminate (0xE0890548)
+```
+
+### 7.4 Probe đã có (đọc-only, an toàn)
+`Debug → CRX probe` (và tự chạy khi có `ML/SETTINGS/CRX.RUN` lúc LV bật):
+- đọc `CRX global *(0x2BEC4)` → `table = *(global+0x28)`, `max_id = *(u8*)(global+26)`
+- quét `id = 0..max_id-1`, in `mode = record+0x1BF` (1/2 = dùng được), `+0x04`, `+0x148`, `+0x160`,
+  và block `+0x130..0x14C`
+
+### 7.5 Giới hạn của việc test trong QEMU
+QEMU R8 boot sạch (**ASSERT=0, CRASH=0**) nhưng **không thực thi module ML từ thẻ** (log QEMU
+không có dòng nào của `ogprobe`, và không có `ML/LOGS/OGPROBE.LOG`), nên probe chỉ chạy được trên
+**máy thật**. Vì vậy bước C (encode 1 frame thật) cần thẻ + máy.
