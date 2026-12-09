@@ -44,6 +44,30 @@ def parse_len_table(text):
 def parse_write_test(text):
     out = []
     for body in sections(text, "prop write test"):
+        # Multi-property format: "-- 0xXXXXXXXX Name (canon_len=N) --"
+        subs = list(re.finditer(r"--\s*0x([0-9A-Fa-f]{8})\s+([^(]+?)\s*\(canon_len=(\d+)\)\s*--", body))
+        if subs:
+            for idx, m in enumerate(subs):
+                chunk = body[m.end():subs[idx + 1].start() if idx + 1 < len(subs) else len(body)]
+                rec = {
+                    "prop": int(m.group(1), 16),
+                    "name": m.group(2).strip(),
+                    "canon_len": int(m.group(3)),
+                }
+                mr = re.search(r"read before: orig=(-?\d+)\s+len=(\d+)", chunk)
+                if mr:
+                    rec["orig"] = int(mr.group(1))
+                    rec["read_len"] = int(mr.group(2))
+                mw = re.search(r"wrote (-?\d+) -> read back (-?\d+)\s+\((ACCEPTED|IGNORED)\)", chunk)
+                if mw:
+                    rec["wrote"] = int(mw.group(1))
+                    rec["read_back"] = int(mw.group(2))
+                    rec["verdict"] = mw.group(3)
+                elif "refused by ML whitelist" in chunk:
+                    rec["refused_canon_len"] = rec["canon_len"]
+                out.append(rec)
+            continue
+        # Legacy single-property format
         rec = {}
         m = re.search(r"prop=0x([0-9A-Fa-f]{8})\s+write_enabled=(\d+)\s+canon_len=(\d+)", body)
         if m:
