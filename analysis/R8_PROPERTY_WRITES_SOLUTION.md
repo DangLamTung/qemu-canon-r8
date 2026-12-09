@@ -327,3 +327,36 @@ boot với mode 1 → nếu ổn, đổi sang mode 2 mà không cần thay `auto
 
 `ogprobe` nay log `prop_mode` ở cả bảng độ dài và write test, nên khi gửi log lên là biết ngay máy
 đang ở chế độ nào.
+
+---
+
+## 12. Vòng 15 — thử trace mọi property change trong QEMU: **không dùng được**, đã revert
+
+### 12.1 Ý định
+Muốn chứng minh đầu-cuối rằng request của ML **tới được** `_prop_request_change()` với đúng id/len.
+QEMU đã có sẵn trampoline "non-invasive tap" cho `_prop_request_change` (`R8_PF3_SIM`), nên chỉ cần
+mở rộng nó để in mọi thay đổi property.
+
+### 12.2 Đã làm và kết quả
+Thêm `R8_PROP_TRACE=1`: in `[PROP_TRACE] id=... len=... val=... phys=...` cho mọi lần gọi.
+Chạy cùng `PROPPROBE.RUN` + `prop.mode = 2`:
+```
+[r8] ML loaded: … (275776 bytes) @ 0x00800000
+[PF3_SIM] installed non-invasive _prop_request_change tap @ 0xE085AFDE -> 0xE0046140
+[PROP_TRACE] id=0x80000021 len=4 val=0x017CC2E8 phys=0x002B6584
+[PROP_TRACE] id=0x8002000C len=4 val=0x00000000 phys=0x002B658C
+… (13 dòng, toàn id của Canon lúc boot)
+[r8] MLCOUNT: 8623 TB trong image ML / 5s
+[r8] MLCOUNT: 0 TB trong image ML / 5s        <-- ML dừng
+```
+- `OGPROBE.LOG` **không được tạo** ⇒ module `.mo` không load.
+- Chạy đối chứng **không bật** trace: log 467 bytes, test chạy bình thường (ASSERT=0).
+
+⇒ Tap toàn bộ property **làm hỏng luồng boot/module của QEMU** (nhiều khả năng do MMIO stub bị gọi
+dày đặc trong lúc Canon khởi tạo). **Đã revert hoàn toàn** (`git status` sạch cho `r8.c`), rebuild QEMU,
+chạy lại đối chứng: `ASSERT=0`, log 467 bytes, kết quả `IGNORED` như trước.
+
+### 12.3 Giá trị thu được (dù thí nghiệm thất bại)
+13 dòng trace chứng minh `_prop_request_change` **thật sự nhận** các thay đổi property (của Canon) với
+id/len/payload đúng — tức API hoạt động; chỉ là QEMU không áp dụng cho property imaging.
+Kết luận không đổi: `ACCEPTED` phải đo trên máy thật.
