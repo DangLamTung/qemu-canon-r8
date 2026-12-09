@@ -514,7 +514,7 @@ if ((hdrSign != 0xFF03 || hdrSize != 8) &&
 
 ---
 
-## 18. Verified function map (disassembly 2026-12-10, corrects §1)
+## 28. Verified function map (disassembly 2026-12-10, corrects §1)
 
 The names in §1 were guesses. Direct disassembly of `0xE0882000..0xE0891000` plus the
 log-string cross references gives this authoritative map (each entry proven by the
@@ -536,53 +536,56 @@ Callers (proven by BL decoding):
 
 **`*(u8*)(obj + 0x1C)` is the encoder id** used by all three.
 
-## 19. `EncIni` config struct — validated fields (verified)
+## 29. Struct offset map — VERIFIED by scanning every `[r4, #n]` access
 
-`EncIni` reads the cfg passed in `r1` and hard-asserts on these (`ASSERT` on failure):
+Done by disassembling each function separately and collecting every base-register
+offset (2026-12-10). Offsets that appear only inside interleaved `.word` data were
+discarded; each entry below is a real load/store instruction inside the function body.
 
-| Offset | Test in code | Meaning |
+
+> **Naming conflict with section 26.2 (unresolved).** Section 26.2 named
+> `0xE088F922` **`CRawEncStart`** because its log string is `EncSta Id%d`. The body
+> read here does **not** start hardware: it copies `ctx+0x1C4` into `out[0]`,
+> copies up to `ctx+0x1C4` 64-bit IBus entries into `out[1]`-relative slots, and
+> returns `out[2] = ctx+0x28`. That is a **descriptor/gather-list builder or status
+> snapshot**. The real hardware kick is the callback at `record(id)+0x18C`
+> (section 32.2). Keep both readings in mind until a hardware dump settles which
+> caller triggers a frame.
+
+### 29.1 `EncIni @0xE088F4BC` — config struct (`r1` -> `r4`)
+
+| Offset | Access | Function |
 |---|---|---|
-| `+0x08` | `cmp #0x2C` / `bcs` | must be `< 44` |
-| `+0x0C` | `cmp #0x2C` / `bcs` | must be `< 44` |
-| `+0x10` | `cmp #8` / `bcs`, then `cmp #0xE` | **bit depth** (8..14) |
-| `+0x18` | `cmp #4` / `bcc` | **`>= 4`** (tile / line count) |
-| `+0x2C` | `cmp #3` when `+0x34==0x13` | DWT / transform mode |
-| `+0x34` | `cmp #0x13` | codec profile (`19`) |
-| `+0x38` | `cmp #0x10` | must be `16` |
-| `+0x50` | `cmp #1` | must be `1` |
+| `+0x08` | `ldr` | `cmp #0x2C`; must be `< 44` |
+| `+0x0C` | `ldr` | `cmp #0x2C`; must be `< 44` |
+| `+0x10` | `ldrb` | `cmp #8` then `cmp #0xE` → **bit depth 8..14** |
+| `+0x14` | `ldrd` (u64) | passed to the `EncIni` log varargs |
+| `+0x18` | `ldr` | `cmp #4`; must be **`>= 4`** |
+| `+0x2C` | `ldr` | `cmp #3` when `+0x34 == 0x13` → DWT / transform mode |
+| `+0x34` | `ldr` | `cmp #0x13` → codec profile `19` |
+| `+0x38` | `ldr` | `cmp #0x10` → must be `16` |
+| `+0x50` | `ldr` | `cmp #1` → must be `1` |
 
-The `Bit%dDwt%dCo%dCt%d` log reads `+0x10` (bits), `+0x2C` (DWT), `+0x18` (Co), `+0x34` (Ct)
-— confirms the mapping above.
+⇒ **minimum size 0x54 (84 B)**; the only caller allocates **104 B** (`sub sp,#128` then
+`add r3, sp, #24`), which is consistent.
 
-## 20. `EncSet` params struct — verified byte layout
+### 29.2 `EncSet @0xE088F66C` — params struct (`r1` -> `r4`)
 
-`EncSet` copies u16 fields straight into the per-id core object (`r6`), and takes a
-**64-bit IBus address** with `ldrd`:
+| Offset | Access | Meaning |
+|---|---|---|
+| `+0x00` | `ldrb` | log field `T` |
+| `+0x02` | `ldrh` | log field `Dup` |
+| `+0x04, +0x06, +0x08` | `ldrh` | presence flags (each `!= 0` → 1 written to `sp+0x78..0x7B`) |
+| `+0x0A` | `ldrh` | **width** (`-> sp+0x3C`) |
+| `+0x0C` | `ldrh` | **height** (`-> sp+0x3E`) |
+| `+0x0E, +0x10, +0x12, +0x14, +0x16` | `ldrh` | 5 × stride/offset (`-> core+0x06..0x0E`) |
+| `+0x18` | `ldrd` (u64) | **IBus source/dest address** (`-> sp+0x30`) |
+| `+0x20` | `ldr` | log field `Dup` |
 
-| Offset | Size | Written to | Meaning (inferred) |
-|---|---|---|---|
-| `+0x00` | u8 | log `T` | tile/type selector |
-| `+0x02` | u16 | log `Dup` word | duplicate flag |
-| `+0x04..+0x08` | 3×u16 | — | presence flags (each `!= 0` → flag 1) |
-| `+0x0A` | u16 | `sp+0x3C` | **width** |
-| `+0x0C` | u16 | `sp+0x3E` | **height** |
-| `+0x0E` | u16 | `core+0x06` | stride/offset 0 |
-| `+0x10` | u16 | `core+0x08` | stride/offset 1 |
-| `+0x12` | u16 | `core+0x0A` | stride/offset 2 |
-| `+0x14` | u16 | `core+0x0C` | stride/offset 3 |
-| `+0x16` | u16 | `core+0x0E` | stride/offset 4 |
-| **`+0x18`** | **u64** | `ldrd r0,r1,[r4,#24]` → `sp+0x30` | **IBus source/dest address** |
-| `+0x1C` | u8 | read by callers | **encoder id** (0..max) |
-| `+0x20` | u32 | log `Dup` | `0` or `1` |
-| `+0x30` | u32 | — | source stride/size |
-| `+0x34` | u32 | `cmp #19` branch | must be `19` in some modes |
-| `+0x38` | u16 | `cmp #16` | must be `16` |
-| `+0x50` | u32 | `cmp #1`, `beq` | must be `1` |
+⇒ **size 0x24 (36 B)** minimum; the caller allocates **40 B**, consistent. `EncSet` does
+**not** touch `+0x30/+0x34/+0x38/+0x50` — those belong to `EncIni`'s config (section 19.1).
 
-`if (core+0x60 == 1) { assert(p->w == 0); assert(p->h == 0); }` — when the "dimensions
-from config" flag is set, `EncSet` refuses explicit width/height.
-
-## 21. Encoder object core layout (per id, `record(id)` at `table + id*488`)
+## 30. Encoder object core layout (per id, `record(id)` at `table + id*488`)
 
 `EncSet` receives the core object in `r6 = table + id*488` and writes:
 
@@ -601,7 +604,7 @@ from config" flag is set, `EncSet` refuses explicit width/height.
 | `+0x1C4` | buffer end / size (`EncSta` uses it) |
 | `+0x19C` | u16 computed output-size/stride word |
 
-## 22. Probe added (2026-12-10)
+## 31. Probe added (2026-12-10)
 
 `ogprobe.mo` → `CRX RAM probe` now additionally dumps, read-only and safe in LiveView:
 
@@ -617,12 +620,12 @@ show the idle vs. active global struct, event handle and MMIO state.
 
 ---
 
-## 23. Phase 2 — the encode trigger and the completion event (disassembly 2026-12-10)
+## 32. Phase 2 — the encode trigger and the completion event (disassembly 2026-12-10)
 
 The functions from §1/§18 were mis-assigned to `AlgsEnc*`. The real control flow is below;
 every address is a literal used by the code.
 
-### 23.1 `0xE088FD2E` is **NOT** `AlgsEncStart` — it is the descriptor builder
+### 32.1 `0xE088FD2E` is **NOT** `AlgsEncStart` — it is the descriptor builder
 
 ```asm
 0xE088FD2E  push {r4,r5,r6,r7,r8,lr}
@@ -645,7 +648,7 @@ Signature: `void enc_build_descr(void *core, int index, uint32_t out[3])`.
 It fills a **gather/scatter descriptor list** of 64-bit IBus addresses plus their 8-byte
 aligned sizes — i.e. exactly the layout the CRaw hardware needs for one frame.
 
-### 23.2 The real hardware start is a **callback pointer**, `core + 0x18C`
+### 32.2 The real hardware start is a **callback pointer**, `core + 0x18C`
 
 At `0xE088FFDE..0xE0890022`:
 
@@ -665,7 +668,7 @@ So **`*(u32 *)(record(id) + 0x18C)` is the per-id "start" entry point** provided
 AlgsMgr layer at runtime. It is the only correct way to start the encoder; there is no
 static `AlgsEncStart` to call.
 
-### 23.3 `0xE089BD48` — per-tile configuration into the codec firmware
+### 32.3 `0xE089BD48` — per-tile configuration into the codec firmware
 
 ```asm
 0xE088FEB0  ldrb r3, [r4, #0x148]
@@ -680,7 +683,7 @@ static `AlgsEncStart` to call.
 `[sp]` = `+0x15C`. Return value `1`/`2`/`0` selects the per-tile slot value written back
 at `0xE088FF28`, i.e. **1 = usable, 2 = usable (variant), 0 = unusable**.
 
-### 23.4 Completion: OS event id `0x400`, timeout 500 ms, **asserts on timeout**
+### 32.4 Completion: OS event id `0x400`, timeout 500 ms, **asserts on timeout**
 
 At `0xE0890186..0xE089019A`:
 
@@ -710,7 +713,7 @@ void CRaw_WaitEvent(uint32_t id)          // 0xE08908E0
 by a validated dry run, and must never be started while the camera is in a state where
 the block cannot finish in 500 ms.
 
-### 23.5 Status / IRQ / error registers (`0xE089BE28`, `0xE089BE84`, `0xE089BECC`)
+### 32.5 Status / IRQ / error registers (`0xE089BE28`, `0xE089BE84`, `0xE089BECC`)
 
 `0xE088FE12` calls `0xE089BE28(ctx->[0x18] + 24)` and then treats the result as:
 
@@ -722,7 +725,7 @@ the block cannot finish in 500 ms.
 
 Confirms §9/§11: the CRaw hardware base is **`0xD2721000`**, clock gate **`0xD2720008`**.
 
-## 24. Data needed from hardware before the first real encode
+## 33. Data needed from hardware before the first real encode
 
 The dry-run probe logs all of it. Concretely we need, from a **still-photo** LiveView
 session (Canon's own CRX path active):

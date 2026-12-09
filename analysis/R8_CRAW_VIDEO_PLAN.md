@@ -51,14 +51,14 @@ Quay **RAW video 10-bit / 12-bit / 14-bit nén phần cứng CRX (C-RAW)** trên
 ## 5. TRẠNG THÁI THỰC HIỆN (cập nhật 2026-12-10)
 
 ### ✅ Bước 1 — Static RE: HOÀN THÀNH
-Đã decode đầy đủ từ `gang100.bin` và ghi vào [R8_CRAW_RE_MAP.md](R8_CRAW_RE_MAP.md) mục 18–24:
+Đã decode đầy đủ từ `gang100.bin` và ghi vào [R8_CRAW_RE_MAP.md](R8_CRAW_RE_MAP.md) mục 28–33:
 
 | Mục | Kết quả | Bằng chứng |
 |---|---|---|
 | Function map | `EncIni @0xE088F4BC`, `EncSet @0xE088F66C`, `EncSta @0xE088F922` | mỗi hàm xác định bằng địa chỉ literal của chuỗi log riêng |
 | `EncIni` cfg struct | `+0x08/+0x0C < 44`, `+0x10` bit depth (8..14), `+0x18 >= 4`, `+0x2C` DWT, `+0x34 == 19`, `+0x38 == 16`, `+0x50 == 1` | các lệnh `cmp`/`bcc`/`ASSERT` trong hàm |
 | `EncSet` params struct | `+0x0A` width, `+0x0C` height, `+0x0E..+0x16` 5×u16 stride, **`+0x18` u64 IBus addr**, `+0x1C` encoder id | `ldrd r0,r1,[r4,#24]` + các `ldrh` copy sang core |
-| Encoder core (record `+id*488`) | `+0x1BA` tiles, `+0x1BB` tile shift, `+0x1BC` tile w, `+0x1BF` mode (1/2), `+0x198` status, `+0x1C4` count, **`+0x18C` START CALLBACK** | §23 trong RE map |
+| Encoder core (record `+id*488`) | `+0x1BA` tiles, `+0x1BB` tile shift, `+0x1BC` tile w, `+0x1BF` mode (1/2), `+0x198` status, `+0x1C4` count, **`+0x18C` START CALLBACK** | §32 trong RE map |
 | Descriptor builder | `0xE088FD2E` (build list 64-bit IBus addr + align8 size) — **không phải EncStart** | disassembly đầy đủ |
 | Completion | `CRaw_WaitEvent(0x400)`, timeout **500 ms và ASSERT nếu timeout** (`0xE08908E0`) | §23.4 |
 | Hardware | base `0xD2721000`, clock gate `0xD2720008`, IRQ/acq `0xE089BE28` | §9/§11/§23.5 |
