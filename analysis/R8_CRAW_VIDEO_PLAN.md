@@ -200,3 +200,8 @@ Open Gate 3:2 24p (biên cuối)**. Không nên bắt đầu bằng Open Gate.
   (ii) ctx chỉ có ở still LV → phải tạo lại trong movie (cần Dengen/task);
   (iii) Canon chưa từng tạo ctx → chụp ảnh chưa đúng bước.
   `--selftest` PASS 3/3; regression test QEMU cũng gọi cả selftest lẫn log thật.
+- **`scripts/rehearse_craw_session.sh`** — diễn tập **toàn bộ** phiên đo trong QEMU:
+  `prepare_craw_card.sh` → boot → hook `CRAWCTX.RUN` → `analyze_crx_ctx.py` → verdict.
+  Đã chạy PASS end-to-end; chỉ khác máy thật ở chỗ QEMU không có đường chụp ảnh tĩnh
+  nên verdict là "never built the ctx" (đúng kỳ vọng). Mục đích: **không đốt một
+  chuyến ra máy thật vì lỗi dây chuyền**.
