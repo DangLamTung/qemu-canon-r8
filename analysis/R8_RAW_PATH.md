@@ -1,0 +1,143 @@
+# R8 1.5.0 — ĐƯỜNG ĐI CỦA DỮ LIỆU RAW (decode từ firmware)
+
+> Mục tiêu: biết **RAW sinh ra ở đâu, chạy qua đâu, bị Canon xử lý gì, rồi thành file bằng gì**.
+> Mọi địa chỉ dưới đây đọc trực tiếp từ `qemu_model/flash/gang100.bin` (R8 1.5.0, 64 MB).
+
+---
+
+## 1. Sơ đồ tổng quát
+
+```
+ ┌─────────────┐
+ │  CMOS sensor│  (24.2 MP, 6000×4000; readout theo "row/slot/pch")
+ └──────┬──────┘
+        │  IMAGER_ModeChangeTo<Stl|Mov>...   ← chọn chế độ đọc cảm biến
+        │  IMAGER_SetCmosSkipPoint (0xE02FC5DC) — bỏ dòng/cột
+        ▼
+ ┌──────────────────────────────┐
+ │  MEM1  (raw Bayer buffer)    │  địa chỉ 64-bit do phần mềm đặt:
+ │  14 bpp (LV) / raw still     │  IMAGER_SaveRawWithMem1Addr() → ctx+0x30
+ └──────┬───────────────────────┘
+        │  DMA "Mem1WritePath"  → xong thì gọi
+        │  imagerMem1PathWrDmacCompleteCBR  @0xE034DF8E
+        ▼
+ ┌─────────────────────────────────────────────────────────┐
+ │  ISP (image signal processor)                            │
+ │   Isp StartPath MEM1=…     @0xE0BF8F24                   │
+ │   Isp RawProCBR  MEM1=…    @0xE0BF8064   (raw process)   │
+ │   Isp DprawACBR  MEM1=…    @0xE0BF81A0   (Dual-Pixel A)  │
+ │   Isp OhyearCBR            @0xE0BF8044   (demosaic …)    │
+ │   YuvConv start/end        @0xE07BD050   (RAW → YUV)     │
+ └──────┬───────────────────────────────────┬───────────────┘
+        │ YUV 422 8/10-bit                  │ still: RAW vào "develop"
+        ▼                                    ▼
+ ┌──────────────────────┐        ┌─────────────────────────────┐
+ │ OrcaDS (encoder ctrl)│        │ dev_mem1develop @0xE0131884  │
+ │  Init: InputMode     │        │   → CRX codec (CR3 writer)  │
+ │   InputBitDepth(8/10)│        │   → cRAW nếu chọn CRAW      │
+ │   InputColorFormat   │        │  → SSS/SDS → FIO → thẻ SD   │
+ │   DmacPort, VdKickSel│        └─────────────────────────────┘
+ │  → H.264 / H.265     │
+ └──────────┬───────────┘
+            ▼  SSS/SDS state machine → FIO → thẻ SD
+```
+
+---
+
+## 2. Các GLOBAL quan trọng (đã xác minh)
+
+| Địa chỉ | Nội dung | Bằng chứng |
+|---|---|---|
+| `0x00008818` | **IMAGER context** (base) | literal `@0xE035E988` được `IMAGER_SaveRawWithMem1Addr` nạp |
+| `0x00008818 + 0x30` | **địa chỉ 64-bit của MEM1** (2 word) — nơi RAW sẽ được DMA tới | `strd r4,r5,[r2,#48]` @`0xE035E72C` |
+| `0x00008818 + 0x38` | địa chỉ 64-bit thứ 2 (MultipleSaveRaw) | `strd r4,r5,[r2,#56]` @`0xE035E7B0` |
+| `0x00008818 + 0x08` | cờ "SaveRaw đang bật" | `str r0,[r1,#8]` @`0xE035E740` |
+| `0x000088BC` | con trỏ `Prima::MemoryNavigator` | dump phần cứng 2026-12-09 |
+| `0x00107550` | IMAGER object (mode-equipped) — `+0x2C` = ISO code | `IMAGER_SetIsoValue` @`0xE02FC234` |
+| `0x00117C00` | **LVAE** (LiveView AE control) | 3 hàm `lvae_set*` nạp cùng literal |
+| `0x000239F8` | **OrcaDS context** (encoder) | literal `@0xE018206C` |
+
+---
+
+## 3. API đường RAW (địa chỉ gọi được từ ML)
+
+| Hàm | Địa chỉ | Việc |
+|---|---|---|
+| `IMAGER_Initialize` | `0xE02F8DE4`* | khởi tạo IMAGER |
+| `IMAGER_Activate` | `0xE02F8E08`* | bật |
+| `IMAGER_Open` | `0xE02F8E18`* | mở |
+| **`IMAGER_SaveRaw`** | wrapper `0xE02F8CF6` → log tại `0xE02F8D12` | bật lưu RAW vào MEM1 mặc định |
+| **`IMAGER_SaveRawWithMem1Addr(addr64, arg1)`** | **wrapper `0xE02F8D3E`** → core **`0xE035E710`** | **đặt địa chỉ MEM1 = buffer của ML** ← đây là móc chính cho MLV |
+| `(tắt SaveRaw)` | `0xE035E732` | xoá `ctx+0x30 = 0,0` |
+| **`imagerMem1PathWrDmacCompleteCBR`** | **`0xE034DF8E`** | callback khi DMA ghi xong MEM1 → state machine 6 bước (`tbb` @`0xE034DFBA`) |
+| `IMAGER_MultipleSaveRaw` | `0xE035E790` | biến thể 2 buffer (`ctx+0x38`) |
+| `IMAGER_SetCmosSkipPoint` | `0xE02FC5DC` | bỏ dòng/cột (dùng cho crop/OG) |
+| `IMAGER_GetCmosGainAddr` | `0xE02FC700` | bảng gain CMOS (Dual ISO) |
+| `IMAGER_SetIsoValue` | `0xE02FC234` | ghi ISO vào IMAGER object |
+| `IMAGER_ModeChangeToMov*` / `Stl*` | 41 hàm, tên tại `0xE02F98D4…0xE02FA920` | chọn mode đọc cảm biến (MovFULL_BASE_FPS, MovEFS_REC_STANDBY, MovHQ_4KFIT_BASE_FPS, …) |
+
+\* Các `0xE02F8xxx` là vị trí **log tên hàm** (mỗi API Canon tự log tên mình); hàm thật nằm ngay trước chuỗi log của nó.
+
+---
+
+## 4. Canon xử lý RAW như thế nào (3 đường khác nhau)
+
+### 4.1 Đường **ảnh tĩnh** (RAW → CR3, có cRAW)
+```
+MEM1 (raw Bayer) → dev_mem1develop @0xE0131884
+                 → "develop" (demosaic + JPEG/HEIF/CR3)
+                 → CRX codec (crxWrite*, crxRead*; ~131 hàm tên tại 0xE0596xxx…0xE05E5xxx)
+                 → CR3 (TIFF/ISO-BMFF: BoxTop, THMBox, TimedMeta)
+                 → FIO → thẻ
+```
+- `dev_mem1develop` là **hàm develop chính của MEM1**; có `dev_yuvdevelop` (`0xE013193C`) cho đường YUV.
+- **cRAW** là một `PictType` của CRX (`[MEM1DEV] PictType (%#016llx)`, `UnitDevPictType`) — tức Canon nén ngay trong bộ develop, **không phải bước riêng**.
+- Hệ quả: muốn "thêm cRAW cho video" thì phải gọi được **CRX encoder theo từng frame** — CRX là codec container ảnh tĩnh, không có API video.
+
+### 4.2 Đường **movie** (RAW → YUV → H.264/265)
+```
+MEM1 → ISP: RawProCBR / DprawACBR / OhyearCBR → YuvConv (0xE07BD050)
+     → YUV422 8-bit hoặc 10-bit ("SrcFormat: YUV422 10Bit Pack/Unpack 2S/OB")
+     → OrcaDS init: InputMode, InputBitDepth(8/10), InputColorFormat, DmacPort, VdKickSel
+     → H.264 (8-bit) / H.265 HEVC (10-bit: C-Log3 hoặc HDR PQ)
+```
+- **Movie không bao giờ ghi RAW ra file** — RAW chỉ tồn tại trong MEM1 rồi bị ISP chuyển thành YUV.
+- `InputBitDepth` chính là công tắc 8 ↔ 10-bit của encoder; `SrcBitDepth`/`MovieElementMain.BitDepth` là bản sao trong struct mô tả.
+
+### 4.3 Đường **LiveView / MLV** (đường ML đang dùng)
+```
+CMOS → MEM1 (14 bpp) → ISP → YUV → VRAM/XCM (preview)
+                    ↘ (ML đọc trực tiếp MEM1 / LV raw buffer)
+```
+- ML hiện tại (`CONFIG_RAW_LIVEVIEW`) đọc **buffer RAW của LV** (`raw_info.buffer`), không đặt MEM1 addr.
+- Vì vậy MLV hiện chỉ quay được độ phân giải/khung mà LV đang dùng (FHD readout / 4K / Standby Low-res).
+
+---
+
+## 5. Ý nghĩa cho từng việc đang port
+
+| Việc | Cần chạm vào đâu | Ghi chú |
+|---|---|---|
+| **MLV RAW** (chất lượng/độ phân giải đầy đủ) | `IMAGER_SaveRawWithMem1Addr` (`0xE02F8D3E`) + `ctx+0x30` | đặt MEM1 = buffer ML ⇒ nhận đúng RAW sensor, không phụ thuộc buffer LV |
+| **Open Gate (3:2 / full width)** | `IMAGER_ModeChangeToMov*` + `IMAGER_SetCmosSkipPoint` + kích thước MEM1 | hiện ML làm bằng MMU remap; đường "chuẩn" là chọn mode đọc + skip point |
+| **10-bit (HDR PQ / C-Log3)** | `OrcaDS InputBitDepth` = 10 + `SrcBitDepth` | pipeline 10-bit **đã có** (YuvConv 10-bit); chỉ encoder cần bật |
+| **Dual ISO** | `IMAGER_GetCmosGainAddr` (`0xE02FC700`) + ISP `DprawACBR` (Dual-Pixel RAW A) | gain theo ISO; DprawA là nơi 2 gain gặp nhau |
+| **cRAW cho video** | CRX (`dev_mem1develop` + `crxWrite*`) | chỉ dùng được cho still; video cần tự nén trong ML |
+| **Giới hạn thẻ** | đường file: `SSS/SDS → FIO → SdSD*` | không liên quan pipeline RAW |
+
+---
+
+## 6. Cách kiểm chứng từng mắt (chưa làm / đã làm)
+
+| Mắt | Cách kiểm | Trạng thái |
+|---|---|---|
+| `ctx+0x30` = MEM1 addr | gọi `IMAGER_SaveRawWithMem1Addr(test_addr)` rồi đọc lại `0x8818+0x30`, khôi phục | ⏳ thêm vào ogprobe |
+| ISP có chạy `RawProCBR` | đọc/ hook địa chỉ `0xE0BF8064` | ⏳ |
+| `InputBitDepth` thật khi bật HDR PQ | dump `OrcaDS ctx 0x239F8` (đã thêm vào `OG 10-bit RAM probe`) | ⏳ chờ log |
+| 8 vs 10-bit khác nhau ở đâu | so 3 lần: 8-bit / HDR PQ / C-Log3 | ⏳ chờ log |
+| MEM1 thật nằm ở đâu khi record | hook `0xE034DF8E` hoặc dump `ctx+0x30` lúc đang record | ⏳ |
+
+---
+
+## 7. Tóm tắt 1 câu
+**RAW chỉ sống trong MEM1.** Canon đặt địa chỉ MEM1 bằng `IMAGER_SaveRawWithMem1Addr` (ghi `0x8818+0x30`), DMA ghi RAW vào đó rồi gọi `imagerMem1PathWrDmacCompleteCBR`; sau đó **ảnh tĩnh** đi qua `dev_mem1develop` + CRX (CR3/cRAW), còn **movie** đi qua ISP `RawProCBR/YuvConv` để thành **YUV 8/10-bit** rồi vào OrcaDS (H.264/H.265). ML hiện đọc buffer LV nên chỉ thấy RAW ở mức preview — muốn RAW "thật" thì phải đặt MEM1 address.
