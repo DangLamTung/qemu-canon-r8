@@ -92,8 +92,12 @@ Writer MLV+CRX đã chạy và được kiểm chứng **hai chiều** ngay tron
   làm test đỏ.
 - Bug thật đã bị bắt bởi chính cross-check: `blockSize` của `VIDF` phải là **kích thước
   tổng gồm cả 16-byte block header** (giống `MLVI` = 60 = 16 + 44), không phải trừ đi.
-- Còn lại của Bước 3 (sau khi có Bước 2): thay tile payload giả bằng bitstream CRaw thật
-  và stream liên tục ra thẻ.
+- Writer giờ là **streaming thật** (`og_mlv_begin` / `og_mlv_add_frame` / `og_mlv_end`):
+  ghi header 1 lần rồi **append từng VIDF một** khi có frame — đúng đường sẽ dùng khi quay.
+- `videoFrameCount` được **vá tại chỗ lúc đóng file** (`FIO_SeekSkipFile(f,0,SEEK_SET)` rồi
+  ghi lại header), y như `mlv_rec.c:3029`. Regression assert nghiêm ngặt
+  `video_frame_count == 5` sau khi host tool đọc lại.
+- Còn lại của Bước 3 (sau khi có Bước 2): thay tile payload giả bằng bitstream CRaw thật.
 ### ⏳ Bước 4 — Ghép Open Gate: chưa bắt đầu (phụ thuộc Bước 2)
 
 ### Ghi chú kỹ thuật đã kiểm chứng thêm
