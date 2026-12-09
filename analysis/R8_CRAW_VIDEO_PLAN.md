@@ -187,3 +187,16 @@ Open Gate 3:2 24p (biên cuối)**. Không nên bắt đầu bằng Open Gate.
 2. **Thời gian nén phần cứng mỗi frame** — phải `< 40 ms` cho 25p.
 3. `src`/`dst` phải là **địa chỉ IBus 64-bit** (params `+0x18`), nên input lấy từ `MEM1`
    (`0xE08488AC(1)`) và ring buffer đặt trên DRAM3 WorkMem là khớp tự nhiên.
+
+### 🔧 Công cụ đo trên máy (Bước 2) — sẵn sàng chạy
+- **`scripts/prepare_craw_card.sh`** — dọn thẻ, chỉ bật `ogprobe` + `craw_rec` với
+  `arm = 2` (an toàn, không gọi code Canon), xoá mọi `*.RUN`, kiểm tra cặp
+  `autoexec.bin` + `R8_150.sym` cùng build, verify `UIA.WAV`, in quy trình 3 điểm.
+- **`Debug → CRX ctx snapshot`** (ogprobe) — read-only, in `*(0x2BEC4)`, `*(0x2BED0)`,
+  `*(0x2BED8)`, `ctx[0x28]` (bảng channel), `ctx[24]` (active id), `ctx[26]`, và
+  `record(active_id)` + **start callback `+0x18C`**.
+- **`scripts/analyze_crx_ctx.py`** — đọc log, so 3 điểm, kết luận 1 trong 3:
+  (i) ctx SỐNG ở Movie LV → mode 2 dùng được;
+  (ii) ctx chỉ có ở still LV → phải tạo lại trong movie (cần Dengen/task);
+  (iii) Canon chưa từng tạo ctx → chụp ảnh chưa đúng bước.
+  `--selftest` PASS 3/3; regression test QEMU cũng gọi cả selftest lẫn log thật.
