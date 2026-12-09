@@ -318,3 +318,40 @@ ldrd r1,r0,[obj+8]                   → ★ MEM1 addr (64-bit) đưa vào log "
 `InputBitDepth` **= 8 hay 10** phụ thuộc nhánh setup; đã xác định nhánh nằm trong
 `0xE014AF60…0xE014D7A0` và trường được ghi tại `cfg+0x04`. Đọc lúc chạy bằng `RAW path probe` ở 3
 trạng thái (photo / movie 8-bit / movie HDR PQ 10-bit) là chốt được.
+
+---
+
+## 11. Vòng 23 — tìm ra **công tắc 8-bit ↔ 10-bit** (và cách đọc nó lúc chạy)
+
+### 11.1 Chuỗi code quyết định
+```asm
+; accessors trên encoder ctx = *(0xE074D6D4) = 0x0000AC44
+0xE074D326:  return *(ctx+0x44) || *(ctx+0x48)     ; nhóm flag A
+0xE074D4B4:  return *(ctx+0x74)                     ; flag B
+0xE074D4BA:  return *(ctx+0x78)                     ; flag C
+
+; consumer: OrcaDS setup @0xE0181D96..0xE0181DB0
+bl 0xE074D326 ; cbnz → value = 18 (0x12)
+bl 0xE074D4B4 ; cbnz → value = 18 (0x12)
+bl 0xE074D4BA ; cbz  → value = 13 (0x0D)   ; còn lại cũng 18
+str  r0, [cfg+0x18]        ; ★ YUV colour-format selector
+str  r0, [*(0xE018206C)+0xC]
+```
+**⇒ `13` = nhánh 8-bit, `18` = nhánh 10-bit** (YUV 4:2:2). Ba flag `ctx+0x44/+0x48/+0x74`
+cộng thêm `+0x78` là các bit "chất lượng cao" mà menu Canon bật (HDR PQ / C-Log3 / rec-quality 10-bit).
+
+### 11.2 Ý nghĩa
+- Đây là **chỗ duy nhất** cần tác động nếu muốn ép 10-bit: `ctx+0x44/0x48/0x74/0x78` (RAM, không phải code),
+  hoặc sửa `cfg+0x18` sau khi setup.
+- Không cần đụng `MovieElementMain.BitDepth`/`SrcBitDepth` (chỉ là bản sao mô tả).
+- `ctx = 0x0000AC44` là **encoder/movie context** — cùng họ với `0x000239F8` (OrcaDS ctx) và
+  `0x00016E18` (movie ctx khác).
+
+### 11.3 Probe đã thêm
+`Debug → RAW path probe` in:
+```
+enc ctx 0x0000AC44: +44=.. +48=.. +74=.. +78=.. +7C=..
+  resolved YUV format = 13|18  (13=8-bit, 18=10-bit path)
+```
+⇒ Chạy 3 lần (8-bit / HDR PQ / C-Log3) là biết **flag nào bật** ⇒ biết chính xác cần set bit gì để
+có 10-bit, và có thể kiểm chứng bằng cách ghi thử flag (sau này).
