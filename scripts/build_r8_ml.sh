@@ -112,6 +112,12 @@ ls -l "$HERE/build_R8_150_menu/autoexec.bin" \
       "$HERE/sd_card/ML/MODULES/mlv_lite.mo" \
       "$HERE/sd_card/ML/MODULES/silent.mo"
 
+echo "=== [4b/5] Property-id lint (whitelist must be R8-valid) ==="
+if ! python3 "$(dirname "$0")/lint_prop_ids.py"; then
+    echo "[FAIL] property_whitelist.h uses an id that is not valid on R8" >&2
+    exit 1
+fi
+
 echo "=== [5/5] ROM boot audit (must stay 24/24) ==="
 AUDIT_LOG="/tmp/r8_build_ml_audit.log"
 if ! python3 "$HERE/scripts/audit_r8_150_rom.py" >"$AUDIT_LOG" 2>&1; then
