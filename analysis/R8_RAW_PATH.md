@@ -355,3 +355,47 @@ enc ctx 0x0000AC44: +44=.. +48=.. +74=.. +78=.. +7C=..
 ```
 ⇒ Chạy 3 lần (8-bit / HDR PQ / C-Log3) là biết **flag nào bật** ⇒ biết chính xác cần set bit gì để
 có 10-bit, và có thể kiểm chứng bằng cách ghi thử flag (sau này).
+
+---
+
+## 12. Vòng 24 — tên thật của toàn bộ "đường phát triển ảnh": **DevPath**
+
+Canon gọi pipeline xử lý ảnh (từ RAW tới ảnh/video) là **DevPath** ("development path"), gồm nhiều stage nối nhau:
+
+| Thành phần | Module | Bằng chứng |
+|---|---|---|
+| điều phối | **`Prima::DevPathExec.c`** — `ShootDevelopPath EventDispatch Current=%d,EventID=%d,Param=%#x` | `0xE0144294`, `0xE0127708` |
+| tham số | **`Prima::DevPathParam.c`** (`ApiRead/ApiWrite` dispatcher, ctx `0x0000AC44`) — `Unsupported AspectRatio(%d)`, `Unsupported ShootingMode:%x` | `0xE074DAE0` |
+| tham số theo model | **`Prima::DevPathProductParam.c`** | `0xE0173134` |
+| **cấp phát RAM** | **`Prima::DevPathMemory.c`** — `DEVPATHMEM_AllocatePermanentUncachedMemory(%d)(%x)`, `DEVPATHMEM_AllocatePermanentMemory(%d)(%x)`, `DEVPATH_MEMSET_ENABLE/DISABLE` | `0xE017F880…0xE017F904` |
+| nhánh **LV + Movie** | **`Prima::LvDevMvSubDevPath.c`**, **`LvDevMvPostDevPath.c`**, **`LvDevMvLpPostDevPath.c`**, **`LvDevMvSubPostDevPath.c`** | `0xE017FAA0`, `0xE0180780`, `0xE0180AB0`, `0xE018232C` |
+| hoàn tất stage | `subPostDevPathCompleteCBR`, `SubPostDevPath CompCBR`, `SubPostDevPath_Initialize` | `0xE014E460`, `0xE0182310`, `0xE018238C` |
+| kiểm tra nhánh | `DEVPATHPARAM_IsUsedMvSubPostDevPath(%d)` | `0xE014E138` |
+| chế độ test | `devpath_setthrough`, `devpath_setColorApithrough`, `devpath_setunittestmode` | `0xE0172CE8…0xE0172D20` |
+
+### 12.1 Kiến trúc hoàn chỉnh (đúng như Canon đặt tên)
+```
+DevPathParam (0xAC44)  ── cấu hình: aspect, shooting mode, cờ chất lượng
+        │                 ApiWrite/ApiRead theo id
+        ▼
+DevPathExec  ──► SubDevPath ──► PostDevPath ──► SubPostDevPath
+   (LV+Movie: LvDevMv*)                 │
+        │                               ▼
+        │                       Cumulo YUV (In/Out YuvAddr)
+        ▼                               │
+  ImgDevelop (RAW→ảnh)                  ▼
+        │                        OrcaDS (ORCADS)  ── InputBitDepth / InputColorFormat
+        │                               │            13 = 8-bit, 18 = 10-bit
+        └──── (ảnh tĩnh) ──► MEM1DEV/CMD_DEV → CRX → CR3/cRAW
+                                        ▼
+                                 codec H.264/H.265 → FIO → thẻ SD
+```
+### 12.2 Điểm mấu chốt cho công việc port
+| Câu hỏi | Trả lời đã decode |
+|---|---|
+| RAW nằm ở đâu? | **MEM1**, địa chỉ 64-bit tại `IMAGER ctx 0x8818 + 0x30`, đặt bằng `IMAGER_SaveRawWithMem1Addr` (`0xE02F8D3E`), ISP đọc qua `*(ISP_obj+0x08)` |
+| RAW được xử lý gì? | `RawProCBR`/`DAFRawComp` → `ImgDevelop` → `PostDev` (EIS) → `SubPostDev` → `Cumulo` YUV |
+| 8-bit hay 10-bit do đâu? | `DevPathParam` 4 cờ `ctx 0xAC44+0x44/0x48/0x74/0x78` → `13`/`18` ghi vào `cfg+0x18` |
+| Crop/Open Gate do đâu? | descriptor Mem1 32 byte có `BaseW/W/H/X/Y`; cộng `IMAGER_SetCmosSkipPoint` |
+| RAM cho pipeline do đâu? | **`DevPathMemory`** (`DEVPATHMEM_AllocatePermanent*`) — đây là allocator đúng để xem khi cần thêm RAM cho 10-bit/Open Gate |
+| cRAW? | chỉ trong đường ảnh tĩnh: `MEM1DEV`/`CMD_DEV` → CRX; không có API video |
