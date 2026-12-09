@@ -141,3 +141,65 @@ CMOS → MEM1 (14 bpp) → ISP → YUV → VRAM/XCM (preview)
 
 ## 7. Tóm tắt 1 câu
 **RAW chỉ sống trong MEM1.** Canon đặt địa chỉ MEM1 bằng `IMAGER_SaveRawWithMem1Addr` (ghi `0x8818+0x30`), DMA ghi RAW vào đó rồi gọi `imagerMem1PathWrDmacCompleteCBR`; sau đó **ảnh tĩnh** đi qua `dev_mem1develop` + CRX (CR3/cRAW), còn **movie** đi qua ISP `RawProCBR/YuvConv` để thành **YUV 8/10-bit** rồi vào OrcaDS (H.264/H.265). ML hiện đọc buffer LV nên chỉ thấy RAW ở mức preview — muốn RAW "thật" thì phải đặt MEM1 address.
+
+---
+
+## 8. Vòng 19 — decode sâu thêm: MEM1 đi vào ISP thế nào, cấu hình encoder gồm gì
+
+### 8.1 MEM1 được ISP đọc từ đâu (đã decode)
+`Isp StartPath MEM1=%llx` — log tại `0xE0BF8C32`, ngay trước đó:
+```asm
+e0bf8c30: ldr  r0, [r4, #0]        ; r4 = ISP ctx → r0 = *ISP_obj
+e0bf8c32: adr  r2, "Isp StartPath MEM1=%llx"
+e0bf8c34: ldrd r1, r0, [r0, #8]    ; ★ MEM1 addr (64-bit) nằm tại *(ISP_obj + 0x08)
+e0bf8c38: strd r1, r0, [sp]
+```
+⇒ **Chuỗi hoàn chỉnh**: `IMAGER_SaveRawWithMem1Addr` ghi `0x8818+0x30` → Canon copy sang
+`*(ISP_obj + 0x08)` → ISP dùng địa chỉ đó để đọc RAW và chạy RawPro/Ohyear/YuvConv.
+
+Thêm một API lấy MEM1: `0xE08488AC(1)` được `Isp RawProCBR` (`0xE0BF7CA2`) gọi để lấy giá trị
+`MEM1=%08x` — tức **có hàm getter**, ML có thể gọi để biết MEM1 hiện tại.
+
+### 8.2 Cấu trúc cấu hình OrcaDS (encoder) — đã xác định offset
+Hàm dump `------OrcaDSInit-----` @`0xE017DB1C` đọc lần lượt:
+| Offset | Field | Format string |
+|---|---|---|
+| `+0x00` | **InputMode** | `InputMode[%d]` @`0xE017DF04` |
+| `+0x04` | **InputBitDepth** | `InputBitDepth[%d]` @`0xE017DF14` |
+| `+0x08` | **InputColorFormat** | `InputColorFormat[%d]` @`0xE017DF28` |
+| `+0x0C` | **DmacPort** | `DmacPort[%d]` @`0xE017DF40` |
+| `+0x1C` | ResizeMode | `ResizeMode[%d]` @`0xE017DF50` |
+| `+0x34` | ZoomType | `ZoomType[%lx]` @`0xE017DEF4` |
+| `+0x38` | PprchMode | `PprchMode[%d]` @`0xE017DEE4` |
+
+### 8.3 Nơi Canon dựng cấu hình encoder (vùng cần đọc khi muốn bật 10-bit)
+Vùng `0xE014AF60 … 0xE014D7A0` là hàm setup movie; các điểm đáng chú ý:
+```asm
+e014afee: str  r0, [r4, #40]        ; cfg+0x28
+e014aff2: str  r0, [r4, #0]         ; cfg+0x00 InputMode
+e014aff8: str  r0, [r4, #4]         ; cfg+0x04 (bit depth - giá trị 0 ở nhánh này)
+e014affc: movs r0, #140 ; str r0,[r4,#8]   ; cfg+0x08 InputColorFormat = 0x8C
+e014affe: movs r0, #8   ; str r0,[r4,#12]  ; cfg+0x0C DmacPort = 8
+...
+e014d77c: movs r0, #10              ; ★ tham số 10
+e014d77e: str  r6, [r4, #0]         ; cfg+0x00 InputMode
+e014d780: bl   0xE074DE46           ; hàm tra tham số
+e014d784: str  r0, [r4, #4]         ; ★ cfg+0x04 (InputBitDepth)
+e014d786: bl   0xE0172D86
+e014d78a: str  r0, [r4, #8]         ; cfg+0x08 InputColorFormat
+```
+⇒ **`InputBitDepth` không phải hằng số** mà là kết quả của `0xE074DE46(...)`; nhánh 8-bit và 10-bit
+khác nhau ở **tham số truyền vào** và ở **giá trị InputColorFormat**. Đây chính là chỗ cần chốt.
+
+### 8.4 Đường ảnh tĩnh là **command-driven**
+`dev_mem1develop`, `dev_yuvdevelop`, `dev_picttype`, `dev_aspecttype`… **không phải hàm** mà là
+**tên lệnh** đăng ký vào bảng lệnh của dev (`0xE083C9B2` @`0xE01316C0…`; xem `dev_cmd_operation
+cmd1(%d) cmd2(%d) cnt(%d)` @`0xE0130C48`). Nghĩa là Canon điều khiển develop bằng **chuỗi lệnh**,
+và CRX (CR3/cRAW) là một bước trong đó — nên không có "API video cRAW".
+
+### 8.5 Việc còn phải chốt (cần 1 trong 2)
+| Vấn đề | Cách chốt |
+|---|---|
+| `InputBitDepth` thực tế = 8 hay 10 khi bật HDR PQ / C-Log3 | **Đọc `OrcaDS ctx 0x239F8`** lúc chạy (probe `OG 10-bit RAM probe` đã dump) — so 3 trạng thái 8-bit / HDR PQ / C-Log3 |
+| Bảng tham số của `0xE074DE46` (id → giá trị) | RE thêm: tìm bảng switch trong hàm đó |
+| MEM1 thật khi đang record | probe `RAW path probe` (dump `0x8818+0x30`) |
