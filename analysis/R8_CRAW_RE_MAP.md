@@ -740,3 +740,44 @@ session (Canon's own CRX path active):
    outside a capture, which tells us whether we must run the power sequence ourselves.
 5. `*(0x2BED0)` (CRawEvent) non-zero — proves the event exists so `CRaw_WaitEvent(0x400)`
    cannot assert spuriously.
+
+---
+
+## 34. SubHeader mode-1 builder `0xE08D1EA0` — verified structure (partial)
+
+Reached from the dispatch at `0xE088D73A` when `record(id)+0x1BF == 1`. Registry argument:
+`r0 = id`, `r1 = buffer`, `r2 = arg2`, and stack arguments at `sp+0x28..0x30`.
+
+### 34.1 What it reads from the record (`r5 = table + id*488`)
+
+| Record offset | Use |
+|---|---|
+| `+0x04` (u8) | **outer loop bound** — compared with the outer counter at `0xE08D201E` |
+| `+0x10` (u64) | accumulator added into the sub-header length (`0xE08D1EF8`) |
+| `+0x148` (u8) | `sl = ((v * 3) + 1) & 0xFF` → **inner loop bound** per outer step (`0xE08D1EDA`) |
+| `+0x1BA` (u8) | total tile count, checked after the loops (`0xE08D2034`) |
+| `+0x1BC` (u8) | **inner loop bound** for the per-tile pass (`0xE08D1FB8`) |
+
+### 34.2 Header block it writes last (`0xE08D1FC0..0xE08D2012`)
+
+With `r6` = accumulated data length and `r3 = base + r8`:
+
+| Byte | Value |
+|---|---|
+| `+0` | `0xFF` |
+| `+1` | `0x01`  → `0xFF01` = **tile marker** (LibRaw `crx.cpp`: tile `FF01`, 8-byte or 16-byte variant) |
+| `+2..+3` | big-endian `(size + 8)` where `size = 0xE08D253A(...)` (`0xE08D1FFC`) |
+| `+4..+7` | big-endian `r6` (accumulated payload length) |
+| `+8..+9` | big-endian `r3` (length so far) |
+| `+10` | `(old & 0x80)` after `bic #0x7F` — preserves the top bit only |
+| `+11` | `0` |
+
+⇒ Confirms section 27: mode 1 emits `FF01` tile headers, and the subband entries inside are
+produced by `0xE08D1DF2` (analysed in section 22).
+
+### 34.3 Kết luận phạm vi
+
+SubHeader **không cần** dựng lại bằng tay: đúng đường của Canon là gọi builder
+`0xE088D73A` (mode 1 → `0xE08D1EA0`, mode 2 → `0xE08D2BCE`) như `CRawDirectCreateSubHeader`
+(`0xE08843FA`) vẫn làm, nó tự malloc `0x600` byte và tự điền. Việc decode ở trên chỉ để
+**đọc/kiểm tra** sub-header khi debug bitstream, không phải để tự sinh.
