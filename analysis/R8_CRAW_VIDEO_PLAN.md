@@ -129,3 +129,46 @@ ngược lại để kiểm tra.
 
 Việc còn lại của Bước 3 sau khi có dữ liệu vàng: thay payload giả bằng bitstream thật từ
 encoder CRaw (Bước 2) và thêm module `craw_rec.mo` để ghi trực tiếp trên máy.
+
+---
+
+## 6. Bước 4 — Ngân sách RAM & băng thông cho C-RAW video (phân tích số thật)
+
+### 6.1 RAM đệm: dư rất nhiều
+Từ `platform/R8.150/consts.h` (đo trên R8, movie mode, RAW LV on):
+
+| Nguồn | Dung lượng | Ghi chú |
+|---|---|---|
+| `RscMgr` generic pool (type 0) | **47 MB** | `shoot_malloc` / `fio_malloc` |
+| pool `0x0b` | **47 MB** | |
+| pool `big` (`0x5/0x52/0x56...`) | **170 MB** | bị chặn khi RAW LV giữ area `0x40` |
+| pool `0x58` | **24 MB** | |
+| **DRAM3 WorkMem** (`exmem_dram3_alloc`, IBus-only) | **1549 MB / 19 range, range lớn nhất 4 × 220 MB** | nguồn tốt nhất cho **ring buffer IBus** |
+
+⇒ **Ring buffer cho C-RAW không phải nút thắt.** Có thể đặt vòng 100–200 MB trên DRAM3
+(IBus) cho bitstream CRX, đúng kiểu encoder cần địa chỉ IBus 64-bit.
+
+### 6.2 Nút thắt thật: tốc độ ghi thẻ
+Số liệu tính từ kích thước Bayer thật:
+
+| Định dạng | pixel | raw 14-bit | C-RAW ~4:1 | 25p cần | 24p cần |
+|---|---|---|---|---|---|
+| 4K 16:9 `3840×2160` | 8.29 MP | 14.5 MB/frame | **3.6 MB/frame** | **90 MB/s** | 87 MB/s |
+| Open Gate `3840×2560` | 9.83 MP | 17.2 MB/frame | **4.3 MB/frame** | **107 MB/s** | **103 MB/s** |
+| 4K crop `1920×1080` | 2.07 MP | 3.6 MB/frame | **0.9 MB/frame** | 23 MB/s | 22 MB/s |
+
+Kết luận thực tế:
+- **`3840×2160` C-RAW 25p (~90 MB/s)** → cần thẻ **UHS-II V60/V90**; thẻ UHS-I 45 MB/s **không đủ**.
+- **Open Gate `3840×2560` C-RAW 24p (~103 MB/s)** → **sát trần V90**, chỉ khả thi nếu tỉ lệ nén
+  thực tế ≥ `4.5:1` (C-RAW có smoothing giúp việc này) **hoặc** hạ xuống 24p và crop nhẹ.
+- **`1920×1080` C-RAW (~23 MB/s)** → chạy thoải mái cả thẻ 45 MB/s.
+
+⇒ Bước 4 nên làm theo thứ tự: **1080p C-RAW (chắc chắn chạy) → 4K 16:9 25p (cần V90) →
+Open Gate 3:2 24p (biên cuối)**. Không nên bắt đầu bằng Open Gate.
+
+### 6.3 Điều cần đo trong Bước 2 để chốt các con số trên
+1. **Tỉ lệ nén thật** của `EncIni`/`EncSet` với `cfg.bit_depth = 10/12/14` và `cfg.DWT` khác nhau
+   (Lossless vs C-RAW) — đây là số quyết định mọi thứ.
+2. **Thời gian nén phần cứng mỗi frame** — phải `< 40 ms` cho 25p.
+3. `src`/`dst` phải là **địa chỉ IBus 64-bit** (params `+0x18`), nên input lấy từ `MEM1`
+   (`0xE08488AC(1)`) và ring buffer đặt trên DRAM3 WorkMem là khớp tự nhiên.
