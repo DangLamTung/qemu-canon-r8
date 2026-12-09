@@ -614,3 +614,126 @@ from config" flag is set, `EncSet` refuses explicit width/height.
 Workflow to collect golden data: enter **still photo LiveView**, press the probe, then take
 one **still photo** (which runs the real CRX encode) and press the probe again — the two logs
 show the idle vs. active global struct, event handle and MMIO state.
+
+---
+
+## 23. Phase 2 — the encode trigger and the completion event (disassembly 2026-12-10)
+
+The functions from §1/§18 were mis-assigned to `AlgsEnc*`. The real control flow is below;
+every address is a literal used by the code.
+
+### 23.1 `0xE088FD2E` is **NOT** `AlgsEncStart` — it is the descriptor builder
+
+```asm
+0xE088FD2E  push {r4,r5,r6,r7,r8,lr}
+            rsb  r1, r1, r1, lsl #3        ; r1 = 7*r1
+            ldr  r3, [r0, #0x18]           ; base pointer array
+            ldr  r6, [r0, #0x1C4]          ; count
+            add  r4, r3, r1, lsl #3
+            ldr  r5, [r4, #4]
+            str  r6, [r2, #0]              ; out[0] = count / size
+            ldr  r1, [r3, r1, lsl #3]
+            str  r1, [r2, #4]              ; out[1] = base for this index
+            ldr  r3, [r0, #0x28]
+            str  r3, [r2, #8]              ; out[2] = word
+            ...
+            ; loop count times: copy 64-bit IBus addr from [src + i*16],
+            ; then out[i] = align8(size)
+```
+
+Signature: `void enc_build_descr(void *core, int index, uint32_t out[3])`.
+It fills a **gather/scatter descriptor list** of 64-bit IBus addresses plus their 8-byte
+aligned sizes — i.e. exactly the layout the CRaw hardware needs for one frame.
+
+### 23.2 The real hardware start is a **callback pointer**, `core + 0x18C`
+
+At `0xE088FFDE..0xE0890022`:
+
+```asm
+0xE088FFDE  bl   0xE088FD2E                   ; build descriptors
+0xE089000C  ldrb r0, [r4, #0x1BB]
+0xE0890012  ldr  r5, [r4, #0x18C]             ; ★ callback
+0xE0890016  ldrb r2, [r4, #0x1BA]             ; tile count
+0xE089001A  adds r0, r0, #1
+0xE089001C  uxtb r1, r0
+0xE089001E  ldr  r0, [r6, #0]                 ; global
+0xE0890020  ldrb r0, [r0, #24]                ; ★ id
+0xE0890022  blx  r5                           ; ★ START(id, n, tiles, desc)
+```
+
+So **`*(u32 *)(record(id) + 0x18C)` is the per-id "start" entry point** provided by the
+AlgsMgr layer at runtime. It is the only correct way to start the encoder; there is no
+static `AlgsEncStart` to call.
+
+### 23.3 `0xE089BD48` — per-tile configuration into the codec firmware
+
+```asm
+0xE088FEB0  ldrb r3, [r4, #0x148]
+0xE088FEB2  ldrb r2, [r4, #0x15C]
+0xE088FEB6  ldrb r1, [r4, #0x1BC]
+0xE088FEDA  ldr  r0, [r4, #0x18]
+0xE088FEDC  ldrb r2, [r4, #0x1BF]             ; codec mode 1/2
+0xE088FEE2  bl   0xE089BD48
+```
+`r0 = tile data ptr`, `r1 = tile width`, `r2 = 0x74 + (tile_shift << 7)` entry,
+`r3`/`[sp]` = `+0x148`, `[sp+4] = +0x1BC`, `[sp+8] = +0x148` again, `[sp+12] = ctx`,
+`[sp]` = `+0x15C`. Return value `1`/`2`/`0` selects the per-tile slot value written back
+at `0xE088FF28`, i.e. **1 = usable, 2 = usable (variant), 0 = unusable**.
+
+### 23.4 Completion: OS event id `0x400`, timeout 500 ms, **asserts on timeout**
+
+At `0xE0890186..0xE089019A`:
+
+```asm
+0xE0890186  mov.w r0, #0x20000000
+0xE089018A  bl    0xE05E1334
+0xE089018E  mov.w r0, #0x400            ; ★ event id
+0xE0890192  bl    0xE08908E0            ; ★ CRaw_WaitEvent(id)
+0xE0890196  ldmia.w sp!, {r4,lr}
+0xE089019A  b.w   0xE089B5E4
+```
+
+`0xE08908E0` (`CRaw_WaitEvent`) is:
+
+```c
+void CRaw_WaitEvent(uint32_t id)          // 0xE08908E0
+{
+    void *ev = *(uint32_t *)0x0002BED0;   // CRawEvent handle
+    if (WaitEvent(ev, id, 500) & 1)       // r1 = id, r2 = 500 ms
+        ASSERT("CRaw WaitEvent Timeout");  // 0xE086C690
+    ClearEvent(ev, id);                    // 0xE086BDB4
+}
+```
+
+**Consequence for our probe:** the completion wait is `CRaw_WaitEvent(0x400)` and it
+**hard-asserts after 500 ms**. Any real one-frame encode test must therefore be preceded
+by a validated dry run, and must never be started while the camera is in a state where
+the block cannot finish in 500 ms.
+
+### 23.5 Status / IRQ / error registers (`0xE089BE28`, `0xE089BE84`, `0xE089BECC`)
+
+`0xE088FE12` calls `0xE089BE28(ctx->[0x18] + 24)` and then treats the result as:
+
+| Bits tested | Address | Meaning |
+|---|---|---|
+| `bit 2` (`lsls #29`) | `0xE088FE2E` | if set **and** `*global == 0`, `blx *global` → IRQ ack hook |
+| `bit 1` (`bic #4` then `lsls #30`) | `0xE088FE44` | if set, `blx record+0x184` → per-id error handler |
+| low bits | `0xE088FE3A` | OR'd into `record+0x1BD` "live flags" byte |
+
+Confirms §9/§11: the CRaw hardware base is **`0xD2721000`**, clock gate **`0xD2720008`**.
+
+## 24. Data needed from hardware before the first real encode
+
+The dry-run probe logs all of it. Concretely we need, from a **still-photo** LiveView
+session (Canon's own CRX path active):
+
+1. `*(0x2BEC4)` global struct words `+0x00..+0x40` — this is where the AlgsMgr function
+   table lives (§7: not statically readable).
+2. `record(id) + 0x18C` for an id with mode 1 — the **start callback address**; if it
+   resolves to executable RAM/ROM, a real encode is possible from ML.
+3. `record(id) + 0x1C4` (count), `+0x1BA` (tiles), `+0x1BC` (tile width), `+0x1BB`
+   (tile shift), `+0x19C` (stride word) — the geometry the descriptor builder uses.
+4. CRaw MMIO snapshot `0xD2721000/08/1C` — proves the block is powered and error-free
+   outside a capture, which tells us whether we must run the power sequence ourselves.
+5. `*(0x2BED0)` (CRawEvent) non-zero — proves the event exists so `CRaw_WaitEvent(0x400)`
+   cannot assert spuriously.
