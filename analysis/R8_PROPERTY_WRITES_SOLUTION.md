@@ -251,3 +251,45 @@ Khi máy nhiều tải (Chrome + DSH ~1.6 GB), các case chụp frame (`ml-menu`
 `lvlut`) có thể **flaky**; chạy riêng từng case đều PASS:
 `ml-menu PASS`, `ml-lifecycle PASS (4/4)`, `ml-xcm PASS`, `lvlut ok`.
 Không phải regression — cùng build, cùng lệnh, chạy lại thì PASS.
+
+---
+
+## 10. Vòng 12 — thử QEMU ở **movie mode** (vẫn không kết luận được) + lint chống sai id
+
+### 10.1 QEMU có knob `R8_MOVIE_MODE` — đã thử
+`qemu-eos-master/hw/arm/r8.c:5670` có inject sẵn:
+```c
+uint32_t mv_val__ = 2u;              /* LVMS_ENABLE_MOVIE */
+uint32_t mv_id__  = 0x8004001Cu;     /* PROP_LV_MOVIE_SELECT */
+cpu_physical_memory_write(0xDFFC4E1Cu, &mv_val__, 4);
+... "MOVIE: queued PROP_LV_MOVIE_SELECT(0x8004001C)=2"
+```
+Chạy `R8_MOVIE_MODE=1` rồi probe lại: **vẫn `len=0` cho toàn bộ property imaging**
+(ISO/SHUTTER/APERTURE/AE/WB/standby), chỉ `0x02050015` trả `len=4`.
+⇒ Trong QEMU, các subsystem imaging không đăng ký property của chúng, nên **không thể** chứng minh
+`ACCEPTED`/độ dài thật. Kết luận: cần máy thật (QEMU chỉ xác nhận được đường đi không assert).
+
+### 10.2 Lint mới: `scripts/lint_prop_ids.py` (đã có negative control)
+Sinh ra để chặn đúng loại lỗi đã gặp: macro có **id khác nhau theo đời máy**.
+`src/property.h`:
+```c
+#ifdef CONFIG_5D2
+#define PROP_MOVIE_SOUND_RECORD 0x2050015      /* 5D2 */
+#else
+#define PROP_MOVIE_SOUND_RECORD 0x205000E      /* DIGIC X - đúng cho R8 */
+#endif
+```
+Lint kiểm tra `platform/R8.150/property_whitelist.h`:
+1. mỗi macro phải tồn tại trong `src/property.h`;
+2. phải có **định nghĩa hợp lệ cho R8** (không nằm trong nhánh `#ifdef` của máy khác);
+3. cảnh báo id số thô (khuyến khích dùng macro).
+
+Negative control (đã chạy):
+```
+[FAIL] ...:78: PROP_LV_FOCAL_DISTANCE has no definition valid for R8 ... (candidates: 0x80050045)
+build rc=2 (refuse)
+```
+Positive (hiện tại): `[PASS] lint_prop_ids.py: whitelist ids resolve and are R8-valid (255 PROP_* macros scanned)`
+
+Lint đã được **wire vào `scripts/build_r8_ml.sh`** (bước `[4b/5]`): nếu whitelist chứa id sai đời máy thì
+build **dừng ngay**, không tạo ra bản `autoexec.bin` âm thầm không hoạt động.
