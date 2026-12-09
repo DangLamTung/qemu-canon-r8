@@ -59,11 +59,10 @@ if [ "$EXTRA_WRITES" = 1 ]; then
 fi
 
 if [ "$PROBES" = 1 ]; then
-    : > "$CARD/ML/SETTINGS/PROPLEN.RUN"
-    : > "$CARD/ML/SETTINGS/PROPPROBE.RUN"
+    rm -f "$CARD/ML/SETTINGS/PROPLEN.RUN" "$CARD/ML/SETTINGS/PROPPROBE.RUN" "$CARD/ML/SETTINGS/PROPDRY.RUN"
     : > "$CARD/ML/SETTINGS/ogprobe.en"
     rm -f "$CARD/ML/LOGS/OGPROBE.LOG"
-    echo "  probes armed: PROPLEN.RUN + PROPPROBE.RUN (ogprobe enabled, old log removed)"
+    echo "  ogprobe enabled, old log removed (run probes from ML menu: Debug -> Prop length table / Prop write test)"
 fi
 
 echo "=== [3/4] verify SHA-256 ==="
