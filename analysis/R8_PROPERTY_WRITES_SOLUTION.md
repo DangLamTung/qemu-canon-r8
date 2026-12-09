@@ -1,0 +1,79 @@
+# R8 1.5.0 — Giải quyết `CONFIG_PROP_REQUEST_CHANGE` (vì sao treo boot và cách sửa)
+
+> Kết luận: **property write KHÔNG phải nguyên nhân treo boot**. Thủ phạm là việc **đăng ký
+> `PROP_HANDLER` cho một property id nằm ngoài bộ property chuẩn của R8** (`PROP_AFMA = 0x80040027`
+> trong `property_list[]`). Sau khi chuyển AFMA sang gọi hàm Canon trực tiếp, bật lại
+> `CONFIG_PROP_REQUEST_CHANGE` **không còn treo**.
+
+---
+
+## 1. Bằng chứng: `_prop_request_change` chỉ là API "post message"
+`stubs.S`: `THUMB_FN(0xe085afde, _prop_request_change)`. Disassembly:
+
+```asm
+e085afde: stmdb sp!, {r3,r4,r5,r6,r7,r8,r9,lr}
+e085afe4: add.w r5, r2, #12          ; r5 = len + 12
+e085afec: bl    0xE08699D4           ; alloc(len + 12)
+e085b020: add.w r0, r4, #12
+e085b024: blx   0xE086BE38           ; memcpy(buf+12, data, len)
+e085b028: movs  r0, #1
+e085b02a: str   r6, [r4, #8]         ; buf+8  = len
+e085b02c: strd  r0, r8, [r4]         ; buf+0 = 1, buf+4 = property
+e085b030: movs  r2, #6               ; message opcode 6
+e085b034: mov   r3, r4               ; payload
+e085b03a: bl    0xE085AD7C           ; post to Canon property service queue
+```
+
+⇒ Hàm này **không kiểm tra/không chặn id**, chỉ cấp phát + copy + **gửi message** tới service của
+Canon. Việc chấp nhận/từ chối nằm ở service nhận. Do đó gọi nó **không thể treo** — id lạ chỉ bị
+service bỏ qua.
+
+## 2. Vậy cái gì treo boot?
+Chuỗi thí nghiệm trên máy thật (mỗi bước build + cắm thẻ):
+
+| Build | Nội dung | Kết quả boot |
+|---|---|---|
+| `268,576 B` | overlays ON + `afma.o` + `CONFIG_PROP_REQUEST_CHANGE` (gate ở *cuối* hàm) | **treo** (không ghi `R8DIAG.LOG`) |
+| `254,048 B` | overlays OFF, gate `is_prop_allowed()` **đã lên đầu hàm**, vẫn `afma.o` + `PROP_REQUEST_CHANGE` | **vẫn treo** |
+| `252,992 B` | gỡ `afma.o` + `PROP_REQUEST_CHANGE` | **boot sạch** |
+
+⇒ Biến duy nhất còn lại giữa lần treo và lần boot được là **AFMA trong property system**
+(`PROP_HANDLER(PROP_AFMA)` + id `0x80040027` trong `property_list[]` được đưa vào
+`prop_register_slave`). Kích thước file **không liên quan** (bootloader cho tới `0x0F800000` = 248 MiB,
+xem `0xE0005EB4`).
+
+## 3. Cách sửa (đang áp dụng)
+1. **AFMA bỏ hẳn khỏi property system** — `src/afma.c` trên R8 gọi trực tiếp:
+   - `GUI_SetAFMicroAdjustment(buf17)` @`0xE0826776` (memcpy vào ctx+0x98, set cờ 0xA8=2, push)
+   - `GUI_GetAfMicroAdjustment(buf17)`  @`0xE08267AE`
+   ⇒ Không `PROP_HANDLER`, không `prop_request_change`, `property_list[]` y như stock.
+2. **Bật lại `CONFIG_PROP_REQUEST_CHANGE`** với 3 hàng rào:
+   - `is_prop_allowed()` kiểm tra **đầu tiên** (trước `prop_get_prop_len()`/assert) → no-op tuyệt đối.
+   - `prop_request_change_wait()` return ngay với property ngoài whitelist → không timeout lúc boot.
+   - `prop_write_allow[]` **chỉ 1 property**: `PROP_MOVIE_POWER_SAVE_STANDBY_SETTING`.
+3. **`prop_handler_deny[]` nay được thực thi cho cả `CONFIG_DIGIC_X`** (trước chỉ DIGIC 678X) — chặn
+   các handler id đã biết gây crash trên PropMgr mới.
+4. **Đường ghi exposure không dùng property**: `FEATURE_EXPO_OVERRIDE` → `bv_apply_iso/tv/av` chỉ là
+   `CONTROL_BV_ISO/TV/AV = ...` (RAM write vào LVAE), cộng `FEATURE_EXPO_LOCK`, `FEATURE_LV_DISPLAY_GAIN`
+   (`LVAE_DISP_GAIN = LVAE+0x74`). Nhờ đó ETTR chạy được **kể cả khi property write bị tắt**.
+
+## 4. Verify trên máy thật (1 lần chạy)
+`ogprobe` → **`Debug → Prop write test (standby)`** (hoặc `ML/SETTINGS/PROPPROBE.RUN`):
+```
+---- prop write test ----
+prop=0x800000D8 write_enabled=1
+read before: orig=<x> len=4
+wrote <1-x> -> read back <...> (ACCEPTED|IGNORED)
+restored <x> -> read back <x>
+```
+- `write_enabled=1` ⇒ `CONFIG_PROP_REQUEST_CHANGE` có hiệu lực.
+- `ACCEPTED` ⇒ đường ghi property hoạt động; có thể mở rộng whitelist từng property một.
+- `IGNORED` ⇒ service từ chối; khi đó dùng đường direct-call (như AFMA) thay vì property.
+
+Đọc giá trị dùng Canon getter thật `0xE085B5FA` (đã kiểm trong `fsgui`).
+
+## 5. Trạng thái
+- `autoexec.bin` = **275,264 B**; core + 18 module; `audit 24/24`; `lint 16/16`.
+- QEMU: bật property writes → **ASSERT=0**, ML Menu mở full-screen, suite PASS=7/FAIL=2 (2 lỗi có sẵn).
+- **Chưa** chốt được `ACCEPTED/IGNORED` vì QEMU không có property `0x800000D8` (`orig=-1 len=0`) —
+  cần 1 lần chạy trên R8 thật.
