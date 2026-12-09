@@ -27,9 +27,16 @@ done
 
 rm -rf "$SD"; cp -R "$SRC_SD" "$SD"
 mkdir -p "$SD/ML/SETTINGS" "$SD/ML/LOGS"
+# The harness boots its own $ML_BIN, so the module symbol table must match THAT
+# build, not the one staged on the card for hardware sessions. A mismatch makes
+# every module silently fail to load.
+[ -f "$HERE/build_R8_150_menu/R8_150.sym" ] && \
+    cp -f "$HERE/build_R8_150_menu/R8_150.sym" "$SD/ML/MODULES/R8_150.sym"
 : > "$SD/ML/SETTINGS/ogprobe.en"
 : > "$SD/ML/SETTINGS/ogate.en"
 : > "$SD/ML/SETTINGS/OGPROBE.RUN"
+: > "$SD/ML/SETTINGS/OGPROBE_CRX.RUN"
+: > "$SD/ML/SETTINGS/OGPROBE_CRXDRY.RUN"
 : > "$SD/ML/SETTINGS/OGATE.RUN"
 # pin the open-gate height so the assertion below cannot depend on a compiled
 # default or on any config ML may have persisted
@@ -111,6 +118,22 @@ for pat in "mode/fps global 0x107550" "M2 MemoryNavigator object" \
     grep -q "$pat" "$OGP" || fail "ogprobe: missing section: $pat"
 done
 ok "ogprobe dumps the ogate runtime globals (M1/M2/M4/M6)"
+
+# CRAW / CRX probes (analysis/R8_CRAW_RE_MAP.md): the CRaw MMIO snapshot must always
+# be emitted (proves 0xD272xxxx reads are safe), and both CRX probes must terminate.
+grep -q -- "-- CRaw HW MMIO (base 0xD2721000" "$OGP" \
+    || fail "ogprobe: CRaw MMIO section marker missing"
+grep -qF "CRawEvent *(0x2BED0)" "$OGP" \
+    || fail "ogprobe: CRawEvent dump missing"
+grep -q -- "---- crx probe ----" "$OGP" \
+    || fail "ogprobe: CRX probe did not run"
+grep -q -- "---- crx encode DRY-RUN ----" "$OGP" \
+    || fail "ogprobe: CRX dry-run did not run"
+grep -q -- "EncIni @0xE088F4BC" "$OGP" \
+    || fail "ogprobe: CRX dry-run missing EncIni address line"
+grep -q -- "NOT CALLED (dry run only)" "$OGP" \
+    || fail "ogprobe: CRX dry-run missing safety marker"
+ok "ogprobe runs the CRX probe and the CRX encode dry-run (read only)"
 
 # the Open Gate card profile: must refuse non-ML dirs and enable exactly the probes
 FAKE="/tmp/r8_og_fakecard"
