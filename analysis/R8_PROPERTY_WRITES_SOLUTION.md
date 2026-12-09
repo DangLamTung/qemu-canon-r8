@@ -360,3 +360,41 @@ chạy lại đối chứng: `ASSERT=0`, log 467 bytes, kết quả `IGNORED` nh
 13 dòng trace chứng minh `_prop_request_change` **thật sự nhận** các thay đổi property (của Canon) với
 id/len/payload đúng — tức API hoạt động; chỉ là QEMU không áp dụng cho property imaging.
 Kết luận không đổi: `ACCEPTED` phải đo trên máy thật.
+
+---
+
+## 13. Vòng 16 — `prop.mode = 3`: chế độ **dry-run** (thử mà không ghi)
+
+### 13.1 Ý tưởng
+Câu hỏi an toàn quan trọng nhất là: *"ML có định ghi property nào trong lúc boot / khi dùng menu không?"*
+Trả lời được mà **không cần ghi gì**: `prop.mode = 3` từ chối mọi write nhưng **ghi nhớ** id + số lần.
+
+```c
+void prop_dry_note(uint32_t property);                     /* ring 12 id + counter */
+int  prop_dry_stats(uint32_t *ids, int *hits, int max, int *total);
+```
+
+### 13.2 Dùng thế nào
+1. `MAGIC.CFG`: `prop.mode = 3`
+2. Bật máy, dùng máy bình thường (mở menu ML, đổi vài mục, ghi video…)
+3. `Debug → Prop dry run (mode 3)` → `ML/LOGS/OGPROBE.LOG` in:
+```
+prop_mode=3 distinct=N total_attempts=M
+   0xXXXXXXXX xK
+   ...
+```
+⇒ Biết chính xác ML định ghi gì, **không rủi ro**.
+
+### 13.3 Kiểm chứng QEMU
+`prop.mode = 3` → **ASSERT=0**, log có section `prop dry run` với `prop_mode=3`.
+Ghi nhận trung thực: trong QEMU `distinct=0` vì probe chạy ngay trong `ogprobe` init (trước khi các
+đường ghi khác hoạt động). Trên máy thật, chạy mục menu **sau khi** đã dùng máy sẽ có số liệu.
+
+### 13.4 Đã sửa để không nói dối
+`prop_write_available()` trước trả 1 cho cả mode 3 → UI tưởng ghi được. Nay chỉ trả 1 cho mode 1 và 2;
+mode 3 = dry-run ⇒ UI báo "writes disabled".
+
+### 13.5 Thử nghiệm bị bỏ (ghi lại để không lặp lại)
+Định gắn `CBR_DISPLAY_FILTER` để tự động xuất dry-run sau 8 giây. Đã thử 2 cách (FIO trong CBR, và
+cờ `og_dry_armed` set từ init) — **CBR không hề chạy cho module này** trong QEMU, nên đã **gỡ bỏ hoàn toàn**
+(không để dead code trong probe tool). Cách dùng chính thức là mục menu như 13.2.
