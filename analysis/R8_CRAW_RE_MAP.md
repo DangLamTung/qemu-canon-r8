@@ -954,3 +954,55 @@ CRawResourceInit(0xE0890828)();             // tạo CRawEvent/Sem/Mutex tại 0
 
 Liệt kê trên là **toàn bộ** những gì còn thiếu để nén được frame đầu tiên — không còn mắt
 xích ẩn nào khác trong chuỗi này.
+
+---
+
+## 38. KẾT QUẢ ĐO THẬT: dựng object tổng hợp **assert ngay** — chiến lược phải đổi sang "tái dùng ctx của Canon"
+
+### 38.1 Thí nghiệm (QEMU, 2026-12-10)
+
+`craw_rec.mo` gọi đúng chuỗi §37.2 với object 1 KB zeroed, `ctxbuf` 32 KB, `maxid=3`:
+
+```
+CRAWREC.LOG:
+  craw_rec v3 init: begin
+  bringup hook: entered
+  bringup: obj=... ctxbuf=0x1d7d7c0 maxid=3 -> calling wrapper
+```
+rồi dừng. QEMU:
+```
+[r8] ASSERT3: line=256
+  msg ='0'
+  file='CRaw/AHD/CRaw.c'
+```
+
+⇒ Gọi `0xE088279E(obj, 0)` với **object tổng hợp** → **`CRaw.c:256 ASSERT(msg='0')`**.
+Kết luận: **không thể tự dựng object CRaw bằng buffer zeroed.** Object thật là một instance
+lớp AlgsMgr đã được cấu trúc hoá; thiếu field nào đó (chưa xác định) là assert.
+
+### 38.2 Chiến lược đúng: **để Canon dựng ctx, rồi tái dùng `*(0x2BEC4)`**
+
+`craw_rec.arm = 2` (mode an toàn, đã cài & test):
+- **Không** gọi `CRawCreate`.
+- Chỉ đọc `*(0x2BEC4)`; nếu khác 0 thì báo `ctx`, `ctx[0x28]` (bảng channel), `ctx[26]` (maxid),
+  `*(0x2BED0)` (event).
+- QEMU hiện trả `rc=-4 mode2: no ctx (Canon has not built it yet)` — đúng như dự đoán §36.5.
+
+⇒ Quy trình đề xuất trên máy thật: **chụp 1 ảnh tĩnh (Canon tự init CRaw) → chuyển sang
+Movie LiveView → `craw_rec.arm=2` đọc ctx**. Nếu ctx còn sống sau khi đổi mode thì toàn bộ
+§37.2 phần "tạo ctx" **không cần làm nữa**, chỉ cần `EncIni`/`EncSet`/start cb/`WaitEvent`.
+
+### 38.3 Hai bug ML phát hiện trong quá trình test (đã sửa)
+
+| Triệu chứng | Nguyên nhân | Sửa |
+|---|---|---|
+| `craw_rec.cfg` bị bỏ qua hoàn toàn (`craw_rec.arm=2` không có tác dụng, `frames=5` vẫn ghi 24) | `MODULE_CONFIGS_START()/END()` để **rỗng** → `module->config == NULL` → `module_config_load()` return -1 ngay | liệt kê mọi `CONFIG_INT` bằng `MODULE_CONFIG(...)` |
+| Log chỉ còn dòng cuối | `FIO_CreateFile` **truncate mỗi lần mở**; gọi lặp open/append thì sau lần đầu các write bị mất | gom vào buffer RAM, **mỗi lần flush ghi lại toàn bộ** (đúng kiểu `og_flush` của ogprobe) |
+
+### 38.4 Trạng thái Bước 2 sau thí nghiệm này
+
+| Câu hỏi | Trả lời |
+|---|---|
+| Tự dựng ctx được không? | **KHÔNG** (assert CRaw.c:256) — cần thêm hiểu biết object AlgsMgr |
+| Tái dùng ctx Canon được không? | **Chưa biết** — phải đo trên máy: `*(0x2BEC4)` có khác 0 ở Movie LV không (mode 2 trả lời bằng 1 dòng log) |
+| Còn phải làm gì | 1 lần chạy `CRX probe` + `CRAWBREC` mode 2 trên R8 để chốt hướng |
