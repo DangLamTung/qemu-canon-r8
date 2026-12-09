@@ -45,6 +45,7 @@ MODULES=(
     "bulb_nd:bulb_nd"
     "deflick:deflick"
     "lua:lua"
+    "adv_int:adv_int"
     "fsgui:fsgui"
     "audiose:audiose"
     "xpan_mmu:xpan_mmu"
