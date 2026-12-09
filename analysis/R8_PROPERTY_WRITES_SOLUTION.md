@@ -293,3 +293,37 @@ Positive (hiện tại): `[PASS] lint_prop_ids.py: whitelist ids resolve and are
 
 Lint đã được **wire vào `scripts/build_r8_ml.sh`** (bước `[4b/5]`): nếu whitelist chứa id sai đời máy thì
 build **dừng ngay**, không tạo ra bản `autoexec.bin` âm thầm không hoạt động.
+
+---
+
+## 11. Vòng 14 — công tắc an toàn runtime `prop.mode` (không cần build lại)
+
+### 11.1 Ba mức, sửa trong `MAGIC.CFG`
+| `prop.mode` | Ý nghĩa |
+|---|---|
+| **0** | **TẮT toàn bộ ghi property** (panic switch). Máy vẫn chạy bình thường, mọi write thành no-op |
+| **1** (mặc định) | Chỉ `prop_write_allow[]` (hiện tại: standby low-res + movie sound record) |
+| **2** | `prop_write_allow[]` + `prop_write_allow_extra[]` (ISO, SHUTTER, APERTURE, AE, WB×4, CustomWB, DRIVE…) |
+
+`prop.extra = 1` vẫn được giữ như cách viết tắt của `prop.mode = 2`.
+
+```c
+CONFIG_INT("prop.mode", prop_write_mode, 1);
+int prop_write_available(void) { return prop_write_mode > 0; }
+int prop_write_mode_get(void);
+```
+
+### 11.2 Vì sao cần
+Nếu lần chạy trên máy thật phát hiện một property gây treo/Err70, **không phải build lại** — chỉ cần
+sửa `MAGIC.CFG` thành `prop.mode = 0` (hoặc 1) bằng đầu đọc thẻ. Cũng cho phép bật dần dần:
+boot với mode 1 → nếu ổn, đổi sang mode 2 mà không cần thay `autoexec.bin`.
+
+### 11.3 Kiểm chứng (QEMU, 3 cấu hình)
+| `prop.mode` | ASSERT | Log |
+|---|---|---|
+| 0 | **0** | `write_enabled=0 prop_mode=0`, write test: `writes disabled … no-op` |
+| 1 | **0** | `write_enabled=1 prop_mode=1` |
+| 2 | **0** | `write_enabled=1 prop_mode=2`, write test chạy hết pipeline (`IGNORED` do QEMU stub) |
+
+`ogprobe` nay log `prop_mode` ở cả bảng độ dài và write test, nên khi gửi log lên là biết ngay máy
+đang ở chế độ nào.
