@@ -37,6 +37,7 @@ mkdir -p "$SD/ML/SETTINGS" "$SD/ML/LOGS"
 : > "$SD/ML/SETTINGS/OGPROBE.RUN"
 : > "$SD/ML/SETTINGS/OGPROBE_CRX.RUN"
 : > "$SD/ML/SETTINGS/OGPROBE_CRXDRY.RUN"
+: > "$SD/ML/SETTINGS/OGPROBE_MLV.RUN"
 : > "$SD/ML/SETTINGS/OGATE.RUN"
 # pin the open-gate height so the assertion below cannot depend on a compiled
 # default or on any config ML may have persisted
@@ -134,6 +135,39 @@ grep -q -- "EncIni @0xE088F4BC" "$OGP" \
 grep -q -- "NOT CALLED (dry run only)" "$OGP" \
     || fail "ogprobe: CRX dry-run missing safety marker"
 ok "ogprobe runs the CRX probe and the CRX encode dry-run (read only)"
+
+# CRX -> MLV writer (step 3 scaffolding): the module must produce a real MLV whose
+# header says videoClass = RAW|CRX(0x10) and whose size matches the formula
+# 60 + 3 * (32 + 0x80 + 0x600 + 1024) = 60 + 3*2720 = 8220 bytes.
+MLVF="$SD/ML/LOGS/CRX_MLV_T.MLV"
+[ -f "$MLVF" ] || fail "ogprobe: CRX MLV writer produced no file"
+mlvsz=$(wc -c < "$MLVF" | tr -d ' ')
+[ "$mlvsz" = "8220" ] || fail "ogprobe: CRX MLV size $mlvsz != 8220"
+[ "$(head -c4 "$MLVF")" = "MLVI" ] || fail "ogprobe: CRX MLV missing MLVI magic"
+grep -q "FIO wrote = 8220" "$OGP" || fail "ogprobe: CRX MLV writer did not report 8220 bytes"
+ok "ogprobe writes a structurally valid MLV with CRX-class frames (8220 B)"
+
+# Cross-check inside the regression: the host-side packer/dumper must be able to
+# parse the file the MODULE wrote on the camera, so the two implementations of the
+# MLV+CRX layout can never drift apart silently.
+cp -f "$MLVF" /tmp/r8_og_crx_mlv.MLV
+if command -v python3 >/dev/null 2>&1 && [ -f "$HERE/tools/crx_pack.py" ]; then
+    python3 "$HERE/tools/crx_pack.py" dump /tmp/r8_og_crx_mlv.MLV \
+        > /tmp/r8_og_crx_mlv.json 2>&1 \
+        || fail "tools/crx_pack.py could not parse the on-camera written MLV"
+    grep -q '"is_crx": true' /tmp/r8_og_crx_mlv.json \
+        || fail "host tool: on-camera MLV does not report the CRX flag"
+    grep -q '"video_frame_count": 3' /tmp/r8_og_crx_mlv.json \
+        || fail "host tool: on-camera MLV frame count mismatch"
+    grep -q '"video_class": 17' /tmp/r8_og_crx_mlv.json \
+        || fail "host tool: on-camera MLV videoClass != 17 (RAW|CRX)"
+    # the module must emit fully walkable blocks: exactly 3 VIDF frames, no leftovers
+    nfr=$(python3 -c 'import json;print(len(json.load(open("/tmp/r8_og_crx_mlv.json"))["frames"]))')
+    [ "$nfr" = "3" ] || fail "host tool: walked $nfr frames, expected 3"
+    grep -q '"trailing_bad_block"' /tmp/r8_og_crx_mlv.json \
+        && fail "host tool: on-camera MLV has an unparsable trailing block"
+    ok "host tools/crx_pack.py parses the on-camera written CRX MLV (cross-check)"
+fi
 
 # the Open Gate card profile: must refuse non-ML dirs and enable exactly the probes
 FAKE="/tmp/r8_og_fakecard"
