@@ -209,3 +209,45 @@ restored 0 -> read back 0
 `ogprobe` có thêm **`Debug → Prop length table (read only)`** + hook `ML/SETTINGS/PROPLEN.RUN`:
 in cho 12 property (standby, ISO, SHUTTER, APERTURE, AE, 3×WB LV/PH, CustomWB, DRIVE, movie sound)
 **`len` + `value` + đọc được hay không**. Một lần chạy trên R8 là có bảng độ dài thật để điền whitelist.
+
+---
+
+## 9. Vòng 11 — công cụ chốt kết quả + xác nhận QEMU không thể chứng minh ACCEPTED
+
+### 9.1 QEMU **không** áp dụng property change (đã kiểm bằng polling)
+Thêm polling 10 × 200 ms sau khi ghi:
+```
+prop=0x02050015 write_enabled=1 canon_len=4
+read before: orig=0 len=4
+poll0: 0
+poll: no change after 2s (last=0)
+wrote 1 -> read back 0  (IGNORED)
+```
+⇒ QEMU có **đọc** property (getter `0xE085B5FA` trả `len=4`, giá trị 0) nhưng **không lưu thay đổi**
+(PropMgr của model là stub). Vậy `ACCEPTED` chỉ có thể xác nhận trên máy thật.
+
+### 9.2 Hai script mới (đã test)
+| Script | Việc |
+|---|---|
+| `scripts/deploy_sd.sh` | Deploy có xác thực: copy `autoexec.bin` + mọi `.mo`, tuỳ chọn `--enable-all` / `--extra-writes` (ghi `prop.extra = 1`), **verify SHA-256 từng file**, kiểm `UIA.WAV` không đổi, rồi eject. Có `--no-eject` và biến `CARD=` |
+| `scripts/parse_prop_probe.py` | Đọc `ML/LOGS/OGPROBE.LOG`: in bảng `len/value` + kết quả write test + **kết luận tự động** (`WRITES WORK` / `DROPPED` / `NOT PUBLISHED` / `NEEDS HARDWARE RUN`) |
+
+Ví dụ chạy trên log QEMU (đã test):
+```
+$ python3 scripts/parse_prop_probe.py /tmp/card_app/ML/LOGS/OGPROBE.LOG
+  0x02050015  len=4   value=0          Movie sound record
+  0x02050015 canon_len=4 orig=0 wrote=1 read_back=0 -> IGNORED
+=== verdict ===
+  WRITES REACH CANON BUT ARE DROPPED (IGNORED).
+```
+
+### 9.3 Bug nhỏ đã sửa trong ogprobe
+- Các hook `PROPLEN.RUN` / `PROPPROBE.RUN` trước đây **xoá buffer** (`ogbuf[0]='\0'`) nên mỗi lần chạy
+  ghi đè mất phần trước → log chỉ còn section cuối. Nay **append**; log chứa đủ cả 2 section.
+- Bảng length table nay đóng bằng `---- end ----` để parser tách đúng.
+
+### 9.4 Lưu ý môi trường test
+Khi máy nhiều tải (Chrome + DSH ~1.6 GB), các case chụp frame (`ml-menu`, `ml-lifecycle`, `ml-xcm`,
+`lvlut`) có thể **flaky**; chạy riêng từng case đều PASS:
+`ml-menu PASS`, `ml-lifecycle PASS (4/4)`, `ml-xcm PASS`, `lvlut ok`.
+Không phải regression — cùng build, cùng lệnh, chạy lại thì PASS.
