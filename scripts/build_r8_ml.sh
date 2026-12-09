@@ -67,10 +67,23 @@ for entry in "${MODULES[@]}"; do
     # The generic pattern rule only exists for the stock ML_MODULES list, so for
     # our out-of-tree modules (ogate/ogprobe/lvlut) descend into the module dir
     # as well; otherwise a clean build would silently skip them.
-    make -C "$ML/modules/$src" CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD" \
-        >/dev/null 2>&1 || true
-    make -C "$ML/modules" CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD" \
-        "$src/build/module_complete"
+    # Force a rebuild of THIS module: the pattern-rule make below is a no-op when
+    # build/module_complete is newer than the sources, which used to hide compile
+    # errors and ship a stale .mo (found round 17 when ogprobe failed to compile
+    # yet the build still reported PASS).
+    rm -f "$ML/modules/$src/build/module_complete"
+    if ! make -C "$ML/modules/$src" CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD" \
+            > "$ML/modules/$src/build/build.log" 2>&1; then
+        echo "[FAIL] module $src failed to build:" >&2
+        tail -20 "$ML/modules/$src/build/build.log" >&2
+        exit 1
+    fi
+    if ! make -C "$ML/modules" CROSS_COMPILE=arm-none-eabi- STAT_CMD="$STAT_CMD" \
+            "$src/build/module_complete" >> "$ML/modules/$src/build/build.log" 2>&1; then
+        echo "[FAIL] module $src failed at the module_complete step:" >&2
+        tail -20 "$ML/modules/$src/build/build.log" >&2
+        exit 1
+    fi
 done
 
 # --- Sanity: every artefact must exist before we copy anything -------------
