@@ -265,3 +265,56 @@ enc cfg: InputMode=.. InputBitDepth=.. InputColorFormat=.. DmacPort=..
 ```
 ⇒ Một lần chạy trên máy sẽ cho biết **BW/W/H/X/Y thật** Canon đang dùng ở photo / movie / Standby Low-res,
 và `InputBitDepth` thật khi bật 8-bit vs 10-bit.
+
+---
+
+## 10. Vòng 22 — gọi đúng TÊN từng mắt (Canon module names, decode từ chuỗi tự-log)
+
+### 10.1 Chuỗi xử lý sau RAW, theo đúng tên module của Canon
+| Bước | Module Canon | Bằng chứng (chuỗi trong ROM) |
+|---|---|---|
+| khởi tạo đường movie | `InitializeMvPath SetGear:%d %d %d` | `0xE0C1B0E2` |
+| develop ảnh (RAW→ảnh) | **`Prima::ImgDevelop.c`** / `ImgDevelopStage.c` / `hpGPrima::ImgDevelopState.c` | `0xE010CC10`, `0xE0127BFC`, `0xE0147BE5` |
+| hậu develop | **`Prima::PostDevelopStage.c`** (`POSTDEV`, `POSTDEV_EIS`) | `0xE01281F8`, `0xE0128220` |
+| sub post-dev | **`Prima::SubPostDevStage.c`** (`SUBPOSTDEV`) | `0xE0128650` |
+| đường YUV ra | `[POSTDEV] CumuloInYuvAddr / CumuloOutYuvAddr / PclvYuvAddr / MoviePhotoOutAddr` | `0xE0149F28…0xE014A39C` |
+| **encoder / ORCADS** | **`ORCADS`** (`0xE014A3F4`), `------OrcaDSInit-----`, `Prima::ImgDevOrcaParam.c`, `Prima::StlOrcaMain.c` (`StlOrca`, “>>Lock Orca”) | `0xE014A3F4`, `0xE017DECC`, `0xE017DFD8`, `0xE0C75240` |
+| callback RAW | `DAFRawComp`, `RawProCBR`, `KizuWriteCBR`, `SapReadCBR` | `0xE0C73CEE…0xE0C73D48` |
+| đường ảnh tĩnh | `dev_mem1develop` (lệnh), CRX lib | `0xE0131884`, `0xE0596xxx` |
+
+### 10.2 Thứ tự các block trong `Isp StartPath` (decode từ 0xE0BF8BE6…0xE0BF8C30)
+Hàm StartPath kiểm tra từng cờ trong `ISP_obj` rồi gọi block tương ứng **theo thứ tự**:
+```asm
+cmp [obj+0x18C],#1 ; bl 0xE0C74C4E   → Prima::ObIntegPath.c      ("Stl ObInt")
+cmp [obj+0x190],#1 ; bl 0xE0C748D4   → (block không tự log tên)
+cmp [obj+0x1E8]    ; bl 0xE0C23240   → Prima::LtkidsParam.c      (LtKids)
+cmp [obj+0x194],#1 ; bl 0xE0C7519E   → Prima::StlOrcaMain.c      ("StlOrca")
+cmp [obj+0x198],#1 ; bl 0xE0C73CB6   → DAFRawComp / RawProCBR / KizuWriteCBR / SapReadCBR
+ldrd r1,r0,[obj+8]                   → ★ MEM1 addr (64-bit) đưa vào log "Isp StartPath MEM1=%llx"
+```
+⇒ **RAW được xử lý bởi nhóm `RawProCBR`/`DAFRawComp`**, sau đó mới tới `StlOrca` (ảnh tĩnh) hoặc
+`OrcaDS` (movie/encoder). Đây là "cách xử lý của Canon" ở mức block.
+
+### 10.3 Cái tên "Orca" nghĩa là gì trong firmware R8
+- **`ORCADS`** = Orca **D**ata **S**tream (bộ điều khiển encoder) — `OrcaDS_Init/OrcaDS_Set` với
+  `InputBitDepth`, `InputColorFormat`, `DmacPort`, `ResizeInputWidth/Height`, `Tft/Evf_Output*`.
+- **`StlOrca`** = Orca cho **ảnh tĩnh**, **`OrcaCtrlAbort`**, **`OrcaCtrl_CumuloVramAddr`** = cổng Orca vào VRAM.
+- **Cumulo** = block trung gian YUV (`CumuloInYuvAddr`/`CumuloOutYuvAddr`) trước encoder.
+⇒ Toàn bộ "Canon xử lý ảnh" trên R8 = **ImgDevelop → PostDev → SubPostDev → (Cumulo YUV) → OrcaDS → codec**.
+
+### 10.4 Bảng cấu hình OrcaDS đầy đủ (đủ field đã decode)
+| Offset | Field | Ghi chú |
+|---|---|---|
+| `+0x00` | InputMode | nguồn vào (RAW-proc / YUV) |
+| `+0x04` | **InputBitDepth** | 8 hoặc 10 |
+| `+0x08` | InputColorFormat | vd `0x8C`=140 trong nhánh movie 8-bit |
+| `+0x0C` | DmacPort | cổng DMA kéo dữ liệu vào encoder |
+| `+0x1C` | ResizeMode | |
+| `+0x34` | ZoomType | độ zoom số |
+| `+0x38` | PprchMode | "Pprch" = pre-punch (chuẩn bị khung) |
+| `OrcaDS_Set` | OrcaInputWidth/Height, ResizeInputWidth/Height, Tft_/Evf_ Output* | kích thước input & output |
+
+### 10.5 Còn thiếu (đã có probe trả lời trên máy)
+`InputBitDepth` **= 8 hay 10** phụ thuộc nhánh setup; đã xác định nhánh nằm trong
+`0xE014AF60…0xE014D7A0` và trường được ghi tại `cfg+0x04`. Đọc lúc chạy bằng `RAW path probe` ở 3
+trạng thái (photo / movie 8-bit / movie HDR PQ 10-bit) là chốt được.
