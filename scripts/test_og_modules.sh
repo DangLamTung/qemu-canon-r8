@@ -154,6 +154,7 @@ ok "ogprobe streams a structurally valid MLV with CRX-class frames (13660 B)"
 # parse the file the MODULE wrote on the camera, so the two implementations of the
 # MLV+CRX layout can never drift apart silently.
 cp -f "$MLVF" /tmp/r8_og_crx_mlv.MLV
+cp -f "$OGP" /tmp/r8_og_probe.log
 if command -v python3 >/dev/null 2>&1 && [ -f "$HERE/tools/crx_pack.py" ]; then
     python3 "$HERE/tools/crx_pack.py" dump /tmp/r8_og_crx_mlv.MLV \
         > /tmp/r8_og_crx_mlv.json 2>&1 \

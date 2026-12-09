@@ -902,3 +902,55 @@ năng phải tự chạy `CRawCreate` + `CRawResourceInit`.
 **Kết luận:** khả thi **cao** và không còn phụ thuộc vào việc Canon đã init sẵn hay chưa —
 nhưng vẫn cần **1 dump RAM lúc Canon encode ảnh tĩnh** để lấy đúng `param+0x10..0x23`
 (20 byte config) và kích thước buffer. Đó chính xác là việc `CRX probe` đang chờ.
+
+---
+
+## 37. Nơi `param` thực sự sống: **`obj + 0xF0`**, và selector `4097 / 8192`
+
+`CRawCreate` chỉ được gọi từ một wrapper duy nhất — `0xE088279E(obj /*r0*/, mode /*r1*/)`:
+
+```asm
+0xE08827A4  cmp  r1, #16
+0xE08827A8  mov.w r7, #0x2000          ; 8192
+0xE08827AE  movw r5, #0x1001           ; 4097   (khi mode < 16)
+0xE08827BA  mov  r5, r7                ; 8192   (khi mode >= 16)
+0xE08827BC  str  r0, [r4, #0x110]      ; obj[0x110] = (mode<16) ? 0 : 1
+0xE08827C0  ldr  r3, [r4, #0x30]       ; obj[0x30] = selector đã cache
+0xE08827C2  cmp  r3, r5
+0xE08827C4  beq  skip                  ; đã đúng config -> khỏi tạo lại
+0xE08827D4  add.w r0, r4, #0xF0        ; ★ r8 = param = obj + 0xF0
+0xE08827DA  cmp  r1, r7
+0xE08827E2  bl   0xE088D498            ; CRawCreate(0,    param)   khi obj[0x30] == 8192
+0xE08827EA  bl   0xE088D498            ; CRawCreate(r5,   param)   luôn gọi sau đó
+0xE08827F0  str  r5, [r4, #0x30]       ; cache selector
+0xE08827F2  loop i=0..29: obj[0x1A8+4i]=0; obj[0x2C4+8i]=0
+```
+
+### 37.1 Hệ quả (rất quan trọng cho việc tự mang-up)
+
+| Sự thật | Ý nghĩa |
+|---|---|
+| `param = obj + 0xF0` với `obj` **do caller cấp** | Ta tự cấp `obj` được; `param` chỉ là 0x24 byte nằm trong đó |
+| `obj` cần **ít nhất `0x2C4 + 8*30 = 0x3B4`** byte (vòng lặp zero tới `obj[0x2C4+8*29]`) | vùng object ~**948 byte** (làm tròn 1024) |
+| selector chỉ là `4097` (`0x1001`, mode<16) hoặc `8192` (`0x2000`, mode>=16) | **không phải kích thước buffer** — chỉ là "cấu hình encoder đã chọn"; đặt `obj[0x30]=0` để buộc khởi tạo |
+| `param+0x04` (u64 buffer ptr) nằm ở `obj+0xF4` | đây là **buffer ctx** ta phải cấp: cần `align32(buf+99) + (max_id+1)*488` byte |
+| `param+0x0C` (u8 max_id) ở `obj+0xFC` | số channel; `EncIni`/`EncSet` dùng `ctx[26]` làm giới hạn id |
+| `param+0x10..0x23` (20 B config) ở `obj+0x100..0x113` | **giá trị duy nhất còn phải lấy từ dump RAM lúc Canon encode ảnh tĩnh** |
+
+### 37.2 Trình tự bring-up tối thiểu (đã có đủ địa chỉ)
+
+```c
+obj = calloc_aligned(1024);                 // đặt trong ML heap (CPU), nội dung 0
+ctxbuf = exmem_dram3_alloc(64*1024);        // IBus, align 32
+*(u32*)(obj+0xF4) = ctxbuf_lo;              // buffer ptr (u64 tại obj+0xF4)
+*(u32*)(obj+0xF8) = ctxbuf_hi;
+*(u8 *)(obj+0xFC) = max_id;                 // 3..? lấy từ bảng channel của Canon
+*(u8 *)(obj+0x100..0x113) = <20B config>;   // ← lấy từ dump
+*(u32*)(obj+0x30) = 0;                      // buộc CRawCreate chạy
+CRawCreate_wrapper(0xE088279E)(obj, 0);     // -> CRawCreate + CRawFillCtx
+CRawResourceInit(0xE0890828)();             // tạo CRawEvent/Sem/Mutex tại 0x2BED0
+// sau đó: EncIni(0xE088F4BC) / EncSet(0xE088F66C) / start cb / CRaw_WaitEvent(0x20|0x400)
+```
+
+Liệt kê trên là **toàn bộ** những gì còn thiếu để nén được frame đầu tiên — không còn mắt
+xích ẩn nào khác trong chuỗi này.
