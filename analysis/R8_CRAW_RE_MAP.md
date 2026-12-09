@@ -1160,3 +1160,44 @@ thật trước khi chọn hướng (a) hay (b) của §40.4.
 Các mục §28–§40 vẫn đúng về **địa chỉ, offset, assert và thứ tự gọi** (chúng đến từ
 disassembly trực tiếp, không phải từ bản đồ caller). Chỉ các **suy luận "ai gọi ai"** cần
 đọc lại theo §41.
+
+---
+
+## 42. XÁC NHẬN (bản đồ caller đã sửa): ctx CRaw **chỉ** được tạo qua đường AlgsMgr (ảnh tĩnh)
+
+### 42.1 Mọi đường dẫn tới `CRawCreate`
+
+`*(0x2BEC4)` chỉ được gán trong `CRawCreate @0xE088D498` (§36.1). Wrapper duy nhất của nó là
+`0xE088279E`, và **toàn bộ** caller của wrapper (bản đồ BL-aware, §41):
+
+| Call site | Vùng | Đi lên tiếp |
+|---|---|---|
+| `0xE05E222A` | **AlgsMgr** (`0xE05E221C`) | 0 caller → **vtable method** |
+| `0xE05E25D2` | **AlgsMgr** (`0xE05E25B6`) | `0xE05E2D1A` → 0 caller → vtable method |
+| `0xE05E3A3E` | `0xE05E3A2C` | 0 caller → vtable method |
+| `0xE05E3A90` | `0xE05E3A7A` | 0 caller → vtable method |
+| `0xE088296A` | CRaw (`0xE0882946`) | `0xE05E2BBA` → 0 caller |
+| `0xE0884F92` / `0xE0884FBA` | CRaw (`0xE0884DF0`) | `0xE05E34C2` → 0 caller |
+
+⇒ **Tất cả đường tạo ctx đều nằm trong lớp AlgsMgr (encoder ảnh tĩnh) hoặc do nó gọi.**
+Không có đường nào từ code movie (`0xE05F0000..0xE0620000`).
+
+### 42.2 Hệ quả cuối cùng cho Bước 2
+
+| Khẳng định | Trạng thái |
+|---|---|
+| Code movie **không** tạo ctx CRaw | ✅ chứng minh (mục 42.1) |
+| Code movie **không** dùng hàm encode dựa trên ctx (`0xE088FE5E`, 0 caller) | ✅ chứng minh (§41.3) |
+| Code movie có dùng helper endian/bộ nhớ của CRaw | ✅ 113 điểm (§41.2) |
+| `*(0x2BEC4)` có sống ở Movie LV không | ❓ **chỉ đo được trên máy** |
+
+### 42.3 Vì sao "chụp 1 ảnh tĩnh rồi sang Movie LV" là cách thử đúng
+
+Vì ctx chỉ do AlgsMgr tạo, nên thao tác **chụp 1 ảnh tĩnh** chính là cách duy nhất **không cần
+gọi ROM thủ công** để có ctx. `CRX probe` (menu) đọc `*(0x2BEC4)` ở 3 thời điểm sẽ trả lời:
+
+1. Movie LV **trước** khi chụp ảnh → ctx = ? (kỳ vọng 0)
+2. Ngay **sau** khi chụp 1 ảnh tĩnh → ctx = ? (kỳ vọng khác 0)
+3. Quay lại Movie LV → ctx **còn** khác 0? (quyết định mode 2 dùng được hay không)
+
+Đó là toàn bộ dữ liệu còn thiếu của Bước 2 — không cần thêm suy luận tĩnh nào nữa.
