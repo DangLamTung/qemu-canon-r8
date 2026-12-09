@@ -1201,3 +1201,25 @@ gọi ROM thủ công** để có ctx. `CRX probe` (menu) đọc `*(0x2BEC4)` �
 3. Quay lại Movie LV → ctx **còn** khác 0? (quyết định mode 2 dùng được hay không)
 
 Đó là toàn bộ dữ liệu còn thiếu của Bước 2 — không cần thêm suy luận tĩnh nào nữa.
+
+---
+
+## 43. Thử map layout `ctx` bằng heuristic — **THẤT BẠI**, ghi lại để khỏi lặp
+
+Mục tiêu: biết 20 byte config tại `ctx[0x30..0x43]` có được đọc ở đâu không (nếu không ai đọc
+thì giá trị 0 là đủ, khỏi cần dump).
+
+Cách làm đã thử: tìm mọi chỗ `ldr rN, =0x2BEC4` → `ldr rM, [rN, #0]` (46 điểm nạp ctx), rồi
+quét 0x80 byte tiếp theo tìm các truy cập `[rM, #imm]`.
+
+**Kết quả không dùng được.** Ví dụ với `0xE088FE62` (`ctx -> r0`): chỉ vài lệnh sau `r0` đã bị
+ghi đè bởi giá trị khác, nên các truy cập `[r0, #n]` về sau **không** phải truy cập ctx.
+Heuristic không theo dõi được việc tái sử dụng thanh ghi ⇒ cả dương tính giả (offset nhỏ
++0x00..+0x1D) lẫn khả năng âm tính giả ở cửa sổ `+0x30..+0x43`.
+
+⇒ **Không kết luận gì** về việc 20 byte config có cần hay không. Muốn biết phải có **dataflow
+thực sự** (emulate/step qua hàm) hoặc đọc giá trị thật từ RAM máy ảnh — tức vẫn là việc của
+`CRX ctx snapshot`.
+
+Bài học: đừng dùng "quét offset theo thanh ghi" làm bằng chứng; nó chỉ đáng tin khi thanh ghi
+giữ nguyên giá trị, mà trong code CRaw thì không.
