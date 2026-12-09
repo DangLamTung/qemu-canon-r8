@@ -165,3 +165,47 @@ người dùng bật `prop.extra = 1` **sau khi máy đã boot** → mở khoá 
 1. `canon_len` thật của `0x800000D8` (dự đoán **1** theo bản ghi ROM `0xE1DC0374`).
 2. `ACCEPTED` hay `IGNORED` khi ghi thử (ogprobe → "Prop write test").
 3. Nếu `ACCEPTED`: bật `prop.extra = 1` rồi thử WB/ISO từ menu ML.
+
+---
+
+## 8. Vòng 10 — đọc property không cần handler, và **bug id sai** của DIGIC X
+
+### 8.1 `prop_read_int()` — đọc giá trị bằng getter của Canon
+Không cần `PROP_HANDLER` (nên không đăng ký gì vào PropMgr):
+```c
+int prop_read_int(unsigned property, int *out);   /* 0xE085B5FA, copy 1..4 byte đầu */
+```
+
+### 8.2 Bug tìm được: `PROP_MOVIE_SOUND_RECORD` khác nhau giữa các đời máy
+`src/property.h`:
+```c
+#ifdef CONFIG_5D2
+#define PROP_MOVIE_SOUND_RECORD 0x2050015
+#else
+#define PROP_MOVIE_SOUND_RECORD 0x205000E      <-- DIGIC X
+#endif
+```
+Code test ban đầu hardcode `0x02050015` (id của 5D2) ⇒ `is_prop_allowed()` từ chối ⇒ tưởng
+"property write không chạy". Sửa: dùng **macro**, không hardcode.
+
+### 8.3 Bug thứ hai: `prop_write_int()` dùng cache thay vì hỏi Canon
+`prop_write_int()` gọi `prop_get_prop_len()` (chỉ cache ML) nên trả 0 với property Canon chưa gửi lần nào.
+Đã đổi sang `prop_len_of()` (có fallback `prop_get_value` @`0xE085B5FA`).
+
+### 8.4 Kết quả chạy QEMU (đường đi đầy đủ)
+```
+---- prop write test ----
+prop=0x02050015 write_enabled=1 canon_len=4
+read before: orig=0 len=4
+wrote 1 -> read back 0  (IGNORED)
+restored 0 -> read back 0
+```
+- `canon_len=4` lấy từ Canon getter ⇒ **hết assert độ dài**.
+- `read` trước/sau đều chạy ⇒ `prop_read_int()` OK.
+- `IGNORED` là **do QEMU**: model chỉ lưu property, không áp dụng thay đổi (stub). Path đã chạy hết:
+  gate → độ dài → post message → đọc lại; **ASSERT=0**.
+
+### 8.5 Công cụ cho máy thật
+`ogprobe` có thêm **`Debug → Prop length table (read only)`** + hook `ML/SETTINGS/PROPLEN.RUN`:
+in cho 12 property (standby, ISO, SHUTTER, APERTURE, AE, 3×WB LV/PH, CustomWB, DRIVE, movie sound)
+**`len` + `value` + đọc được hay không**. Một lần chạy trên R8 là có bảng độ dài thật để điền whitelist.
