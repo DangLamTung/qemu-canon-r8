@@ -781,3 +781,43 @@ SubHeader **không cần** dựng lại bằng tay: đúng đường của Canon
 `0xE088D73A` (mode 1 → `0xE08D1EA0`, mode 2 → `0xE08D2BCE`) như `CRawDirectCreateSubHeader`
 (`0xE08843FA`) vẫn làm, nó tự malloc `0x600` byte và tự điền. Việc decode ở trên chỉ để
 **đọc/kiểm tra** sub-header khi debug bitstream, không phải để tự sinh.
+
+---
+
+## 35. Bằng chứng CRX thật từ file `.CR3` của R8 (không cần máy ảnh)
+
+Mẫu: `MagicLatern/card_backup/DCIM/100CANON/IMG_5423.CR3` (24.24 MB, `ftyp` = `crx `).
+Cấu trúc ISO-BMFF: `moov` (chứa `uuid 85c0b687…` = metadata Canon + 4 `trak`) →
+`uuid eaf42b5e…` (320 296 B) → `uuid` 65 560 B → `free` → **`mdat` @0x6C5F0, payload 0x6C600,
+kích thước 23 797 410 B**.
+
+Trong `mdat`: một **preview JPEG** (`FFD8…FFD9` @0x6C600 → EOI @0x234B13, ~1.8 MB), sau đó
+vùng đệm/CRX.
+
+### 35.1 Chuỗi header CRX quan sát được (byte-exact)
+
+Tại `0x234C00`, chuỗi marker khớp **đúng** danh sách của LibRaw `crx.cpp` (§27):
+
+```
+@0x234C00  FF01 hdrSize=8  BE32=0x00134980 (1 264 000)   <- tile
+@0x234C0C  FF02 hdrSize=8  BE32=0x00048278 (  295 544)   <- component
+@0x234C18  FF03 hdrSize=8  BE32=0x00048278 (  295 544)   <- subband
+@0x234C24  FF02 hdrSize=8  BE32=0x00052B08 (  338 696)
+...
+```
+
+Mỗi header **12 byte** = `sig(2) + hdrSize(2) + BE32(4) + params(4)`, và header kế tiếp nằm
+đúng `+12` khi `hdrSize == 8`. Đây chính là chuỗi mà builder mode 1 sinh ra (§34.2 ghi
+`buf[0]=0xFF, buf[1]=0x01` rồi `buf[2..3] = BE(size+8)`), tức **format đã được xác nhận
+hai chiều**: ROM builder ↔ file thật của R8.
+
+### 35.2 Ý nghĩa cho Bước 3
+Một frame CRX hoàn chỉnh = **CMP1 main header (`0x80`)** + **tile header `FF01`** + chuỗi
+`FF02/FF03` + **payload wavelet**. `craw_rec.mo` đã có đúng chỗ để mang nguyên khối này
+trong `VIDF` (xem `craw_frame_source()`), nên không cần biết định dạng wavelet để đóng gói:
+chỉ cần chép nguyên unit mà encoder trả về.
+
+### 35.3 Giới hạn của hướng này
+Không tìm thấy CMP1 main header theo pattern `version∈{0x100,0x200}` + `6000×4000` trong
+`mdat` — Canon có thể đặt nó ở offset không căn 4 hoặc mã hoá khác. Vì vậy **không kết luận**
+được layout CMP1 từ file; muốn chốt phải có dump RAM lúc Canon đang encode (Bước 2).
