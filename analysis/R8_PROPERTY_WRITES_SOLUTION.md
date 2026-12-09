@@ -118,3 +118,50 @@ int prop_write_available(void);                    /* 1 nếu CONFIG_PROP_REQUES
   cả khi Canon chưa gửi property lần nào.
 - `mlv_lite` "Standby low res" và `ogprobe` "Prop write test" đều đã chuyển sang API này và log
   `canon_len` để lần chạy trên máy thật là kết luận được ngay.
+
+---
+
+## 7. Vòng 9 — bộ ghi property **opt-in lúc runtime** (giải pháp cuối)
+
+### 7.1 Vấn đề còn lại
+Sau khi sửa lỗi boot (AFMA) và lỗi độ dài (`prop_write_int`), ML vẫn chỉ ghi được **1 property**
+(`prop_write_allow[]`). Muốn WB / ISO / drive / movie-audio hoạt động phải mở rộng whitelist — nhưng
+mở rộng whitelist **lúc boot** là đúng thứ từng gây rủi ro.
+
+### 7.2 Giải pháp: 2 tầng whitelist
+| Bảng | Nội dung | Khi nào có hiệu lực |
+|---|---|---|
+| `prop_write_allow[]` | 1 property: Standby low-res | **luôn** (kể cả lúc boot) |
+| `prop_write_allow_extra[]` | ISO, SHUTTER, APERTURE, AE, WB_MODE_LV/PH, WB_KELVIN_LV/PH, CUSTOM_WB, DRIVE, MOVIE_SOUND_RECORD | **chỉ khi** `MAGIC.CFG` có `prop.extra = 1` |
+
+```c
+CONFIG_INT("prop.extra", prop_extra_writes, 0);
+
+static int is_prop_allowed(uint32_t property)
+{
+    if (prop_extra_writes) { /* duyệt prop_write_allow_extra */ }
+    /* duyệt prop_write_allow */
+}
+```
+⇒ Boot luôn diễn ra với whitelist tối thiểu (không thể có write lạ trước khi PropMgr sẵn sàng);
+người dùng bật `prop.extra = 1` **sau khi máy đã boot** → mở khoá WB/ISO/drive/audio.
+
+### 7.3 Sửa kèm: include đúng cho DIGIC X
+`property_whitelist.h` trước chỉ được include khi `CONFIG_DIGIC_678X`; nay là
+`#if defined(CONFIG_DIGIC_678X) || defined(CONFIG_DIGIC_X)`, cộng `#include "config.h"` để dùng
+`CONFIG_INT`.
+
+### 7.4 Kiểm chứng (QEMU)
+| Cấu hình | Kết quả |
+|---|---|
+| `prop.extra` = 0 (mặc định) | ASSERT=0, CRASH=0 |
+| `prop.extra` = 1 | ASSERT=0, CRASH=0 |
+| suite | PASS=7 / FAIL=2 (2 lỗi có sẵn) |
+| `test_og_modules`, `lint` | PASS, 16/16 clean |
+
+`autoexec.bin` = **275,584 B**; core có `__config_prop_extra_writes`, `prop_write_int`, `prop_len_of`.
+
+### 7.5 Việc còn lại (chỉ đo được trên máy)
+1. `canon_len` thật của `0x800000D8` (dự đoán **1** theo bản ghi ROM `0xE1DC0374`).
+2. `ACCEPTED` hay `IGNORED` khi ghi thử (ogprobe → "Prop write test").
+3. Nếu `ACCEPTED`: bật `prop.extra = 1` rồi thử WB/ISO từ menu ML.
