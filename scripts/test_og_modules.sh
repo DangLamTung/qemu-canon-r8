@@ -146,6 +146,18 @@ grep -q -- "ctx ABSENT" "$OGP" \
     || fail "ogprobe: CRX ctx snapshot did not report the expected QEMU state"
 ok "ogprobe runs the CRX ctx snapshot (3-point measurement helper)"
 
+# the ctx-snapshot analyzer must give the right verdict for all three outcomes
+python3 "$HERE/scripts/analyze_crx_ctx.py" --selftest > /tmp/r8_crx_ctx_st.out 2>&1 \
+    || fail "scripts/analyze_crx_ctx.py --selftest failed"
+grep -q "SELFTEST PASS" /tmp/r8_crx_ctx_st.out \
+    || fail "analyze_crx_ctx.py selftest did not pass"
+# and it must parse the real log this run produced
+python3 "$HERE/scripts/analyze_crx_ctx.py" "$OGP" > /tmp/r8_crx_ctx_run.out 2>&1 \
+    || fail "analyze_crx_ctx.py could not parse the real probe log"
+grep -q "snapshot(s) in" /tmp/r8_crx_ctx_run.out \
+    || fail "analyze_crx_ctx.py produced no snapshot report"
+ok "analyze_crx_ctx.py verdicts are correct and it parses the real log"
+
 # CRX -> MLV writer (step 3 scaffolding): the module must produce a real MLV whose
 # header says videoClass = RAW|CRX(0x10) and whose size matches the formula
 # 60 + 5 * (32 + 0x80 + 0x600 + 1024) = 60 + 5*2720 = 13660 bytes.
