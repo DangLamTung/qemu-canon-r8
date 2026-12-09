@@ -71,7 +71,7 @@ Hai mục mới trong `Debug`:
    (`EncIni`/`EncSet`/`rec+0x18C` start callback/`CRaw_WaitEvent 0x400`) nhưng
    **không gọi gì** (an toàn tuyệt đối, không thể treo máy).
 
-### �� Bước 2 — Cần dữ liệu vàng từ máy (ĐANG CHỜ)
+### ⏳ Bước 2 — Cần dữ liệu vàng từ máy (ĐANG CHỜ)
 Chạy trên R8: **LiveView ảnh tĩnh** → `Debug → CRX probe` → chụp **1 ảnh tĩnh** (Canon
 chạy CRX thật) → `Debug → CRX probe` lần nữa → `Debug → CRX encode dry-run`.
 Cắm thẻ lại để đọc `ML/LOGS/OGPROBE.LOG`. Log cho biết:
@@ -81,7 +81,7 @@ Cắm thẻ lại để đọc `ML/LOGS/OGPROBE.LOG`. Log cho biết:
 - hình học tile (`+0x1BA/+0x1BB/+0x1BC/+0x19C/+0x1C4`) của một `id` mode 1;
 - MMIO `0xD2721000/08/1C` khi rảnh → biết có phải tự bật power/clock hay không.
 
-### 🟡 Bước 3 — Container: PHẦN KHÔNG CẦN MÁY ẢNH ĐÃ XONG
+### 🟡 Bước 3 — Container: WRITER STREAMING ĐÃ XONG (verified)
 Writer MLV+CRX đã chạy và được kiểm chứng **hai chiều** ngay trong regression test QEMU:
 
 - `ogprobe.mo` → menu **`Debug → CRX MLV writer selftest`** (và hook `OGPROBE_MLV.RUN`)
