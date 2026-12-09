@@ -37,6 +37,7 @@ mkdir -p "$SD/ML/SETTINGS" "$SD/ML/LOGS"
 : > "$SD/ML/SETTINGS/OGPROBE.RUN"
 : > "$SD/ML/SETTINGS/OGPROBE_CRX.RUN"
 : > "$SD/ML/SETTINGS/OGPROBE_CRXDRY.RUN"
+: > "$SD/ML/SETTINGS/CRAWCTX.RUN"
 : > "$SD/ML/SETTINGS/OGPROBE_MLV.RUN"
 : > "$SD/ML/SETTINGS/craw_rec.en"
 : > "$SD/ML/SETTINGS/CRAWREC.RUN"
@@ -139,6 +140,11 @@ grep -q -- "EncIni @0xE088F4BC" "$OGP" \
 grep -q -- "NOT CALLED (dry run only)" "$OGP" \
     || fail "ogprobe: CRX dry-run missing safety marker"
 ok "ogprobe runs the CRX probe and the CRX encode dry-run (read only)"
+grep -q -- "---- crx ctx snapshot ----" "$OGP" \
+    || fail "ogprobe: CRX ctx snapshot did not run"
+grep -q -- "ctx ABSENT" "$OGP" \
+    || fail "ogprobe: CRX ctx snapshot did not report the expected QEMU state"
+ok "ogprobe runs the CRX ctx snapshot (3-point measurement helper)"
 
 # CRX -> MLV writer (step 3 scaffolding): the module must produce a real MLV whose
 # header says videoClass = RAW|CRX(0x10) and whose size matches the formula
@@ -290,6 +296,29 @@ if "$HERE/scripts/prepare_ogate_card.sh" "$FAKE" --level 99 >/dev/null 2>&1; the
 fi
 rm -rf "$FAKE"
 ok "prepare_ogate_card.sh --level writes/validates ogate.lvl"
+
+# prepare_craw_card.sh: safe defaults for a C-RAW session
+FAKE="/tmp/r8_craw_card"
+rm -rf "$FAKE"; mkdir -p "$FAKE/ML/MODULES" "$FAKE/ML/SETTINGS" "$FAKE/ML/LOGS" "$FAKE/ML/SOUNDS"
+printf 'uia' > "$FAKE/ML/SOUNDS/UIA.WAV"
+: > "$FAKE/ML/SETTINGS/OGATE_ALL.RUN"
+: > "$FAKE/ML/SETTINGS/CRAWREC.RUN"
+: > "$FAKE/ML/SETTINGS/CRAWBR.RUN"
+"$HERE/scripts/prepare_craw_card.sh" "$FAKE" > /tmp/r8_craw_card.out 2>&1 \
+    || fail "prepare_craw_card.sh failed on a valid card"
+en=$(ls "$FAKE/ML/SETTINGS/"*.en 2>/dev/null | xargs -n1 basename 2>/dev/null | sort | tr '\n' ' ')
+[ "$en" = "craw_rec.en ogprobe.en " ] || fail "prepare_craw_card.sh enabled the wrong modules: $en"
+leftover=$(ls "$FAKE/ML/SETTINGS/"*.RUN 2>/dev/null | wc -l | tr -d ' ')
+[ "$leftover" = "0" ] || fail "prepare_craw_card.sh left $leftover stale RUN hook(s)"
+grep -q "^craw_rec.arm = 2$" "$FAKE/ML/SETTINGS/craw_rec.cfg" \
+    || fail "prepare_craw_card.sh did not set the SAFE reuse mode (arm = 2)"
+[ -f "$FAKE/ML/SOUNDS/UIA.WAV" ] || fail "prepare_craw_card.sh deleted UIA.WAV"
+mkdir -p /tmp/r8_craw_notml
+if "$HERE/scripts/prepare_craw_card.sh" /tmp/r8_craw_notml >/dev/null 2>&1; then
+    fail "prepare_craw_card.sh accepted a non-ML directory"
+fi
+rm -rf "$FAKE" /tmp/r8_craw_notml
+ok "prepare_craw_card.sh sets safe C-RAW defaults and refuses non-ML dirs"
 
     python3 "$HERE/scripts/verify_ogate_doc.py" > /tmp/r8_og_doc.out 2>&1 \
         || fail "OPEN_GATE_STATUS.md no longer matches the ROM/artefacts"
