@@ -1006,3 +1006,59 @@ Movie LiveView → `craw_rec.arm=2` đọc ctx**. Nếu ctx còn sống sau khi 
 | Tự dựng ctx được không? | **KHÔNG** (assert CRaw.c:256) — cần thêm hiểu biết object AlgsMgr |
 | Tái dùng ctx Canon được không? | **Chưa biết** — phải đo trên máy: `*(0x2BEC4)` có khác 0 ở Movie LV không (mode 2 trả lời bằng 1 dòng log) |
 | Còn phải làm gì | 1 lần chạy `CRX probe` + `CRAWBREC` mode 2 trên R8 để chốt hướng |
+
+---
+
+## 39. TÌM RA NGUYÊN NHÂN `CRaw.c:256` — và bước chặn tiếp theo (`KerRLock.c:205`)
+
+### 39.1 Assert `CRaw.c:256` là kiểm tra **kích thước buffer**
+
+Disassembly `0xE088D600..0xE088D630`:
+
+```asm
+0xE088D600  ldr  r1, [r4, #12]        ; param[0x0C] = max_id
+0xE088D602  ldr  r2, [r0, #40]        ; r2 = ctx[0x28]  (bảng channel)
+0xE088D604  add.w r3, r1, r1, lsl #1  ; 3*max_id
+0xE088D608  rsb  r1, r3, r1, lsl #6   ; 61*max_id
+0xE088D60C  add.w r1, r2, r1, lsl #3  ; r1 = ctx[0x28] + 488*max_id  = địa chỉ CUỐI
+0xE088D610  str  r1, [r0, #20]        ; ctx[0x14] = địa chỉ cuối
+0xE088D612  ldrd r0, r2, [r4, #4]     ; r0 = param[4] (base), r2 = param[8]
+0xE088D616  adds r3, r0, r2           ; ★ r3 = base + param[8]
+0xE088D618  cmp  r3, r1
+0xE088D61A  bcs  0xE088D634           ; ok nếu base + param[8] >= cuối
+0xE088D628  mov.w r2, #256            ; ★ line 256
+0xE088D62C  add  r1, pc, #112         ; file 'CRaw/AHD/CRaw.c'
+0xE088D630  bl   0xE086C690           ; ASSERT
+```
+
+⇒ **`param[0x04]` = địa chỉ base, `param[0x08]` = KÍCH THƯỚC buffer (byte)**, và điều kiện là
+`base + size >= ctx[0x28] + 488 × max_id`. Trước đó ta để `param[0x08] = 0` nên assert nổ.
+
+**Đã sửa trong `craw_rec.c`**: `obj+0xF8 = ctxkb*1024`. Sau khi sửa, **assert 256 biến mất** —
+chứng minh chẩn đoán đúng.
+
+### 39.2 Bước chặn mới: `SystemIF::KerRLock.c:205`
+
+Sau khi qua 256, QEMU báo:
+
+```
+[r8] ASSERT4: lr=0xe083ecb5 line=205
+  file='SystemIF::KerRLock.c'
+```
+
+⇒ Đường `CRawCreate`/`CRawResourceInit` **cần một kernel read-lock đang được giữ** (hoặc phải
+chạy trong task Canon đúng chuẩn, không phải task module ML). Đây là yêu cầu **ngữ cảnh gọi**,
+không phải dữ liệu — nghĩa là cách đúng là gọi từ trong một Canon task/lock, hoặc tái dùng ctx
+mà Canon đã dựng (mode 2).
+
+### 39.3 Tổng kết chuỗi chặn (đo được, không suy đoán)
+
+| Bước | Kết quả đo |
+|---|---|
+| Gọi wrapper với object zeroed, `param[8]=0` | ❌ `ASSERT CRaw.c:256` |
+| Sửa `param[8] = size` | ✅ **qua 256** |
+| Bước kế tiếp | ❌ `ASSERT SystemIF::KerRLock.c:205` → cần kernel lock/task Canon |
+| Mode 2 (tái dùng ctx Canon) | ✅ an toàn, chạy được, báo `no ctx` khi Canon chưa init |
+
+⇒ Hướng còn lại rõ ràng: (a) gọi trong ngữ cảnh có kernel lock, hoặc (b) mode 2 sau khi Canon
+đã dựng ctx. Cả hai đều **đã có code sẵn** trong `craw_rec.mo`.
