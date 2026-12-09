@@ -55,3 +55,23 @@
 ### 2.3 Thứ tự thực hiện đề xuất
 1. **Ưu tiên 1 (RE 10-bit `miss=0x52`):** Trace `m7[0x00]` + `OrcaDS +0x2C/+0x78` trong ROM để chốt nguyên nhân 10-bit treo `Viton-HEAD`.
 2. **Ưu tiên 2 (RE timing 50p/60p):** Dump bảng timing `T0..T6` của `col 13, fps0/fps1` trong ROM `gang100.bin` để xem **line clock 50p/60p** có đọc kịp `4120` dòng trong `< 16.67 ms` hay `< 20.00 ms` không — 1 lệnh Python trên Mac là biết ngay!
+
+---
+
+## 2.4 CẬP NHẬT TỪ ROM `0xE138D17C` (đính chính: **4K 60p Open Gate KHẢ THI VẬT LÝ!**)
+
+Dump trực tiếp bảng timing `T0 (VTOTAL)` & `T6 (RO_US)` (stride 24 byte) cho thấy **4K 50p/60p chạy ở `row=3` (KHÔNG phải `row=13`)**:
+
+| Row | Chế độ | `T0` (VTOTAL) | `T6` (readout thực) | Tốc độ đọc / dòng |
+|---|---|---|---|---|
+| **`row=3`** | **4K 60p / 50p** | **`1127` (60p) / `1351` (50p)** | **`10,843 µs` (`10.84 ms`)** | **`3.10 µs/dòng`** (ADC video tốc độ cao!) |
+| `row=13` | 4K 30p / 25p / 24p | `2255 / 2703 / 2818` | `11,686 µs` (`11.69 ms`) | `3.34 µs/dòng` |
+| `row=12` | Photo 3:2 LV (Slot #0, 4120 dòng) | `2822` | `18,281 µs` (`18.28 ms`) | `4.44 µs/dòng` (ADC ảnh tĩnh chậm) |
+
+⇒ **Đính chính tính toán §2.1:**
+- `18.28 ms` chỉ là thời gian đọc của **ADC ảnh tĩnh (`row=12`, Slot #0)**.
+- Ở **clock video tốc độ cao của `row=3`** (`3.10 µs/dòng`): **`4120 dòng × 3.10 µs ≈ 12.77 ms < 16.67 ms` (dư `3.90 ms` blanking ở 60 fps!)**.
+- **Kết luận mới:** **4K 50p & 60p Open Gate `3840×2560` KHẢ THI VỀ MẶT VẬT LÝ CẢM BIẾN** — nhưng **không thể dùng Slot #0 (`row=12`, 18.28 ms)** mà phải:
+  1. Giữ nguyên **clock/ADC mode của `row=3` (4K 50p/60p)**, chỉ nới số dòng đọc trong sensor blob của `row=3` từ `3496 → 4120` và nới `T2`/`T6` của `row=3` từ `10,843 µs → ~12,800 µs`.
+  2. Bổ sung patch cho `row=3` trong `OutImageSize` / `MvRawPro` / `ShadingItg` / `DevPathParam` / `MemoryNavigator` + gỡ guard `fps > 30` trong `ogate.c`.
+  3. **Băng thông thẻ:** 4K 60p 8-bit IPB = 230 Mbps (~29 MB/s, thẻ 45 MB/s quay được); 4K 60p 10-bit IPB = 340 Mbps (~42.5 MB/s, cần thẻ V60/V90).
