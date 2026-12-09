@@ -169,6 +169,17 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$HERE/tools/crx_pack.py" ]; then
     grep -q '"trailing_bad_block"' /tmp/r8_og_crx_mlv.json \
         && fail "host tool: on-camera MLV has an unparsable trailing block"
     ok "host tools/crx_pack.py parses the on-camera written CRX MLV (cross-check)"
+
+    python3 "$HERE/tools/crx_pack.py" stats /tmp/r8_og_crx_mlv.MLV \
+        --width 3840 --height 2560 --bit-depth 14 > /tmp/r8_og_crx_stats.json 2>&1 \
+        || fail "tools/crx_pack.py stats failed on the on-camera MLV"
+    grep -q '"crx_flag": true' /tmp/r8_og_crx_stats.json \
+        || fail "stats: CRX flag missing"
+    grep -q '"frames": 5' /tmp/r8_og_crx_stats.json \
+        || fail "stats: frame count missing"
+    grep -q '"raw_frame_bytes": 17203200' /tmp/r8_og_crx_stats.json \
+        || fail "stats: raw frame size wrong for 3840x2560x14"
+    ok "host tools/crx_pack.py stats reports compression + bandwidth for the on-camera file"
 fi
 
 # the Open Gate card profile: must refuse non-ML dirs and enable exactly the probes
