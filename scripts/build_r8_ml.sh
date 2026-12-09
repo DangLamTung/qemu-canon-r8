@@ -40,6 +40,7 @@ MODULES=(
     "file_man:file_man"
     "silent:silent"
     "raw_video/mlv_lite:mlv_lite"
+    "raw_video/mlv_play:mlv_play"
     "fsgui:fsgui"
     "audiose:audiose"
     "xpan_mmu:xpan_mmu"
