@@ -53,9 +53,16 @@ if [ "$ENABLE_ALL" = 1 ]; then
 fi
 if [ "$EXTRA_WRITES" = 1 ]; then
     mkdir -p "$CARD/ML/SETTINGS"
-    grep -v '^prop\.extra' "$CARD/ML/SETTINGS/MAGIC.CFG" > /tmp/magic.cfg.dep 2>/dev/null || true
-    { cat /tmp/magic.cfg.dep 2>/dev/null; echo 'prop.extra = 1'; } > "$CARD/ML/SETTINGS/MAGIC.CFG"
-    echo "  prop.extra = 1 written to MAGIC.CFG"
+    # Reuse whatever name the camera itself created (it writes "magic.cfg" on R8;
+    # a case-sensitive volume would otherwise end up with two config files).
+    CFG=""
+    for cand in "$CARD/ML/SETTINGS/magic.cfg" "$CARD/ML/SETTINGS/MAGIC.CFG"; do
+        [ -f "$cand" ] && CFG="$cand" && break
+    done
+    [ -n "$CFG" ] || CFG="$CARD/ML/SETTINGS/magic.cfg"
+    grep -vE '^prop\.(extra|mode)' "$CFG" > /tmp/magic.cfg.dep 2>/dev/null || true
+    { cat /tmp/magic.cfg.dep 2>/dev/null; echo 'prop.mode = 2'; } > "$CFG"
+    echo "  prop.mode = 2 written to $(basename "$CFG") (base + extra write set)"
 fi
 
 if [ "$PROBES" = 1 ]; then
@@ -65,6 +72,7 @@ if [ "$PROBES" = 1 ]; then
     echo "  ogprobe enabled, old log removed (run probes from ML menu: Debug -> Prop length table / Prop write test)"
 fi
 
+find "$CARD/ML" -name "._*" -delete 2>/dev/null || true
 echo "=== [3/4] verify SHA-256 ==="
 fail=0
 a=$(shasum -a 256 "$HERE/build_R8_150_menu/autoexec.bin" | cut -d' ' -f1)
