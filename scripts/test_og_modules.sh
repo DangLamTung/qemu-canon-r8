@@ -138,14 +138,15 @@ ok "ogprobe runs the CRX probe and the CRX encode dry-run (read only)"
 
 # CRX -> MLV writer (step 3 scaffolding): the module must produce a real MLV whose
 # header says videoClass = RAW|CRX(0x10) and whose size matches the formula
-# 60 + 3 * (32 + 0x80 + 0x600 + 1024) = 60 + 3*2720 = 8220 bytes.
+# 60 + 5 * (32 + 0x80 + 0x600 + 1024) = 60 + 5*2720 = 13660 bytes.
 MLVF="$SD/ML/LOGS/CRX_MLV_T.MLV"
 [ -f "$MLVF" ] || fail "ogprobe: CRX MLV writer produced no file"
+# 60 + 5 * (32 + 0x80 + 0x600 + 1024) = 60 + 5*2720 = 13660 bytes
 mlvsz=$(wc -c < "$MLVF" | tr -d ' ')
-[ "$mlvsz" = "8220" ] || fail "ogprobe: CRX MLV size $mlvsz != 8220"
+[ "$mlvsz" = "13660" ] || fail "ogprobe: CRX MLV size $mlvsz != 13660"
 [ "$(head -c4 "$MLVF")" = "MLVI" ] || fail "ogprobe: CRX MLV missing MLVI magic"
-grep -q "FIO wrote = 8220" "$OGP" || fail "ogprobe: CRX MLV writer did not report 8220 bytes"
-ok "ogprobe writes a structurally valid MLV with CRX-class frames (8220 B)"
+grep -q "frames written = 5 of 5" "$OGP" || fail "ogprobe: CRX MLV writer did not report 5/5 frames"
+ok "ogprobe streams a structurally valid MLV with CRX-class frames (13660 B)"
 
 # Cross-check inside the regression: the host-side packer/dumper must be able to
 # parse the file the MODULE wrote on the camera, so the two implementations of the
@@ -157,13 +158,14 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$HERE/tools/crx_pack.py" ]; then
         || fail "tools/crx_pack.py could not parse the on-camera written MLV"
     grep -q '"is_crx": true' /tmp/r8_og_crx_mlv.json \
         || fail "host tool: on-camera MLV does not report the CRX flag"
-    grep -q '"video_frame_count": 3' /tmp/r8_og_crx_mlv.json \
+    grep -q '"video_frame_count": 5' /tmp/r8_og_crx_mlv.json \
+        || fail "host tool: on-camera MLV videoFrameCount not patched to 5" \
         || fail "host tool: on-camera MLV frame count mismatch"
     grep -q '"video_class": 17' /tmp/r8_og_crx_mlv.json \
         || fail "host tool: on-camera MLV videoClass != 17 (RAW|CRX)"
     # the module must emit fully walkable blocks: exactly 3 VIDF frames, no leftovers
     nfr=$(python3 -c 'import json;print(len(json.load(open("/tmp/r8_og_crx_mlv.json"))["frames"]))')
-    [ "$nfr" = "3" ] || fail "host tool: walked $nfr frames, expected 3"
+    [ "$nfr" = "5" ] || fail "host tool: walked $nfr frames, expected 5"
     grep -q '"trailing_bad_block"' /tmp/r8_og_crx_mlv.json \
         && fail "host tool: on-camera MLV has an unparsable trailing block"
     ok "host tools/crx_pack.py parses the on-camera written CRX MLV (cross-check)"
