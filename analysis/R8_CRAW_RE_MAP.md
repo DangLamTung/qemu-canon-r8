@@ -1062,3 +1062,61 @@ mà Canon đã dựng (mode 2).
 
 ⇒ Hướng còn lại rõ ràng: (a) gọi trong ngữ cảnh có kernel lock, hoặc (b) mode 2 sau khi Canon
 đã dựng ctx. Cả hai đều **đã có code sẵn** trong `craw_rec.mo`.
+
+---
+
+## 40. Kernel-lock handle `*(0x2BED8)` — và chuỗi precondition khi tự bring-up
+
+### 40.1 `KerRLock.c:205` là vì `*(0x2BED8) == 0`
+
+Hai helper Dengen của CRaw đều mở lock y hệt nhau:
+
+```asm
+0xE089B4B6  ldr  r4, [pc, #844]   ; r4 = &0x0002BED8
+0xE089B4BC  ldr  r0, [r4, #0]     ; r0 = *(0x2BED8) = KERNEL LOCK handle
+0xE089B4BE  bl   0xE083EC78       ; KerRLock_lock(handle, 0)
+```
+(`0xE089B530` bản thứ hai giống hệt.)
+
+`KerRLock_lock @0xE083EC78` assert khi **`r4 == 0` hoặc `r4` lẻ** (`0xE083ECAA..0xE083ECB4`,
+line = 205). Vì ta chưa tạo resource nên `*(0x2BED8)` = 0 → assert.
+
+### 40.2 `CRawResourceInit` chính là bên tạo lock handle đó
+
+`0xE0890828` ghi ba OS object vào khối `0x2BED0`:
+
+| Global | Nội dung | Caller |
+|---|---|---|
+| `0x2BED0` | `CreateOSEvent("CRawEvent")` (`0xE089082E`) | `CRaw_WaitEvent` |
+| `0x2BED4` | `0xE086C2E8(...)` (`0xE0890858`) | semaphore |
+| **`0x2BED8`** | **`0xE086B8A2("CRaw Lock")` (`0xE089087C`)** | **Dengen helpers gọi `KerRLock_lock`** |
+
+⇒ **Phải gọi `CRawResourceInit` TRƯỚC wrapper tạo ctx.** Đã đổi thứ tự trong `craw_rec.c`.
+
+### 40.3 Kết quả sau khi đổi thứ tự: `KerRLock` hết, lộ blocker kế tiếp
+
+```
+[r8] ASSERT4: lr=0xe0958c39 line=643
+  msg =''
+  file='Peripheral::DengenApi.c'
+```
+
+⇒ Chuỗi precondition khi tự bring-up ngoài task Canon:
+
+| # | Chặn | Cách xử lý | Kết quả đo |
+|---|---|---|---|
+| 1 | `CRaw.c:256` | `param[0x08]` = **size** (không phải 0) | ✅ qua |
+| 2 | `SystemIF::KerRLock.c:205` | gọi `CRawResourceInit` **trước** wrapper | ✅ qua |
+| 3 | `Peripheral::DengenApi.c:643` | cần ngữ cảnh **power/Dengen của task Canon** | ❌ chưa xử lý |
+
+### 40.4 Kết luận đo được (thay cho phỏng đoán)
+
+Tự dựng CRaw từ đầu trong task module ML đòi **tái tạo cả ngữ cảnh task + power của Canon**
+(Dengen), không chỉ vài field. Vì vậy đường đúng là:
+
+- **Ưu tiên 1 — mode 2**: để Canon tự dựng ctx (chụp 1 ảnh tĩnh → nó chạy `AlgsMgr init` →
+  `CRawCreate` → `CRawResourceInit`), rồi chỉ **tái dùng** `*(0x2BEC4)` và gọi
+  `EncIni`/`EncSet`/start cb/`WaitEvent`.
+- Ưu tiên 2 — chạy lời gọi bên trong task Canon (hook vào task/lock phù hợp) — chưa làm.
+
+`craw_rec.arm` giữ **2** (mode an toàn) làm mặc định cho test.
