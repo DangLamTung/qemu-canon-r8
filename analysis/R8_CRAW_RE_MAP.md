@@ -1,0 +1,616 @@
+# R8 `1.5.0` — CRaw driver RE map (Phase 1, partial)
+
+> Nguồn: `qemu_model/flash/gang100.bin`, vùng `0xe0880000..0xe0891000`.
+> Công cụ: `radare2 -a arm -b 16`, đối chiếu log strings.
+> Đây là **bước đầu của Giai đoạn 1**; chưa phải API hoàn chỉnh.
+
+## 1. Hàm & entry point đã xác định
+
+| Địa chỉ | Tên suy ra | Bằng chứng |
+|---|---|---|
+| `0xe088f4bc` | `CRawEncInit` | Prologue `push.w`; validate config; log `EncIni:Id%dF%d/%dT%d/%d`, `Bit%dDwt%dCo%dCt%d` |
+| `0xe088f922` | `CRawEncSet` | Prologue; log `EncSet:Id%dT%dDup%dAddr0x%09llx`; nhận **IBus 64-bit** |
+| `0xe088fb48` (cần xác nhận) | `AlgsEncSetStatic` | Log `Sta AlgsEncSetStatic` @ `0xe088fa28` |
+| `0xe088fbe0..0xe088fcb0` | `AlgsEncSetDynamic` | Log `Sta AlgsEncSetDynamic` @ `0xe0890084`; xử lý địa chỉ/offset |
+| `0xe088fd2e` | `AlgsEncStart` (ứng viên) | Log `Sta AlgsEncStart` @ `0xe08900a4` |
+| `0xe08900b8` | `AlgsEncGetIrqReg` | Log `Sta AlgsEncGetIrqReg` |
+| `0xe08900e4` | `AlgsEncGetErrReg` | Log `Sta AlgsEncGetErrReg` |
+| `0xe0890534` | `EncAbort` | Log `EncAbort` |
+| `0xe0890548` | `AlgsEncTerminate` | Log `Sta AlgsEncTerminate` |
+| `0xe08903c4` | `QueEncIni` | Prologue; log `QueEncIni Id%d` |
+| `0xe08904c2` | `QueEncReq` (ứng viên) | Log `QueEncReq Id%d` |
+| `0xe089068a` | `QueEncRdyCb` / queue callback | Log `QueEncRdyCb` |
+| `0xe0890828` | `CRawResourceInit` | Tạo `CRawEvent`, `CRawSem FreeTop`, `CRawMutex Dengen` |
+
+## 2. `CRawEncInit` — tham số & validate
+
+Chữ ký suy ra:
+
+```c
+int CRawEncInit(int id /*r0*/, struct craw_cfg *cfg /*r1*/);
+```
+
+`cfg` được validate:
+
+| Offset | Điều kiện | Suy đoán |
+|---|---|---|
+| `+0x08` | `< 0x2c` | width/tile limit |
+| `+0x0c` | `< 0x2c` | height/tile limit |
+| `+0x10` | `>= 8`; nếu `== 0xe` (14) | bit depth (8/10/12/14) |
+| `+0x18` | `>= 4` | tile count / buffer count |
+| `+0x2c` | `== 3` khi `+0x34==0x13` | DWT level / mode |
+| `+0x34` | `== 0x13` | codec profile? |
+| `+0x38` | `== 0x10` | tile size / alignment |
+| `+0x50` | `== 1` | flag |
+
+Log `Bit%dDwt%dCo%dCt%d` lấy:
+- `cfg+0x10` = bit depth
+- `cfg+0x2c` = DWT
+- `cfg+0x18` = Co
+- `cfg+0x34` = Ct
+
+→ Có thể map trực tiếp sang **Lossless (DWT=0)** và **C-RAW (DWT>0)**.
+
+## 3. `CRawEncSet` — IBus 64-bit
+
+Log:
+
+```
+EncSet:Id%dT%dDup%dAddr0x%09llx
+```
+
+- `%09llx` chứng minh input/output là **địa chỉ IBus 64-bit**, không phải CPU pointer.
+- Hàm nhận `id`, `T` (tile?), `Dup`, `Addr`.
+- Đây là điểm mấu chốt: **không cần `CreateMemorySuite`**, khác `lossless.c` D5.
+
+## 4. `CRawResourceInit` — power/OS resources
+
+`0xe0890828` tạo:
+- `CRawEvent` (`CreateOSEvent`)
+- `CRawSem FreeTop` (`CreateOSSemaphore`)
+- `CRawMutex Dengen` (`CreateOSMutex`)
+
+Chưa thấy MMIO trực tiếp trong driver này. Các thao tác thanh ghi `AlgsEnc*` được gọi qua con trỏ hàm/struct (global `0x2bec4`, `0x2bec8`), không phải hằng MMIO trong code.
+
+→ **Cần RE tiếp `AlgsEncSetStatic/Dynamic` + `AlgsEncStart` để tìm base MMIO và IRQ.**
+
+## 5. Việc còn thiếu của Phase 1
+
+1. Xác nhận prologue/địa chỉ chính xác của `AlgsEncSetStatic`, `AlgsEncStart`, `AlgsEncTerminate` (một số hàm bị r2 nhận là `nofunc`).
+2. Disassemble `0xe088fd2e..0xe0890300` để lấy:
+   - thanh ghi điều khiển (`ALGS_ENC_CTRL`, `STATUS`, `IRQ`, `ERR`);
+   - base MMIO (dải `0xD0xxxxxx`/`0xD2xxxxxx`).
+3. Đọc global `0x2bec4`/`0x2bec8` trong RAM để lấy con trỏ bảng hàm `AlgsEnc*`.
+4. RE `CRawResource.c` phần `Dengen` (bật clock/power) — hiện mới thấy tạo mutex, chưa thấy ghi PMIC/clock.
+5. Xác định IRQ number của `AlgsEnc` (từ `AlgsEncGetIrqReg` hoặc GIC registration).
+
+## 6. Kết luận tạm
+
+- Đã xác định được **entry point init/set/start/stop** của CRaw encoder.
+- Đã xác nhận **IBus 64-bit** và **bit depth/DWT** trong config.
+- Chưa có base MMIO/IRQ/power sequence → chưa thể gọi thử.
+- Bước tiếp theo là disassemble `0xe088fd2e..0xe0890300` và đọc bảng con trỏ `AlgsEnc*`.
+
+## 7. Phát hiện quan trọng: không có MMIO trực tiếp trong driver ARM
+
+Disassemble `AlgsEncStart` (`0xe088fd2e..0xe0890300`):
+
+- Không có hằng MMIO `0xD0xxxxxx` / `0xD2xxxxxx`.
+- Hardware được gọi qua **con trỏ hàm** trong struct/global:
+  - `blx r0` với `r0 = [global 0x2bec4] + 0x00`
+  - `bl 0xe089b3d0`
+  - `bl 0xe089bd48`
+  - `bl 0xe089be28`
+  - `bl 0xe089b48a`
+- `0xe089bd48` là wrapper quanh codec firmware:
+  - `bl 0xe08d6b6c`, `0xe08d6a70`, `0xe08d6b44`, `0xe086a138` — các hàm cấp phát/cấu hình buffer codec.
+- `0x2bec4` / `0x2bec8` là con trỏ tới **bảng hàm AlgsEnc** trong RAM, không phải địa chỉ ROM cố định.
+
+**Hệ quả:** không thể "ghi thanh ghi CRaw" trực tiếp từ ML; phải:
+1. Gọi đúng API `AlgsEnc*`/`CRawDirect*` qua bảng hàm.
+2. Hoặc gọi các wrapper `0xe089b3d0` / `0xe089bd48` / `0xe089be28`.
+3. Cấp buffer/struct đúng layout mà codec firmware yêu cầu.
+
+## 8. Bước tiếp theo chính xác
+
+1. Disassemble `0xe089b3d0`, `0xe089bd48`, `0xe089be28`, `0xe089b48a` — đây là **cầu nối ARM ↔ codec firmware**.
+2. Tìm bảng hàm tại global `0x2bec4`/`0x2bec8` (RAM), dump khi Canon chụp ảnh.
+3. Xác định entry point `CRawDirectCreateMainHeader/SubHeader` và cấu trúc `AlgsMgrState`.
+4. Khi có API, làm proof 1 frame như Giai đoạn 4.
+
+Chưa có thay đổi code; đây là kết quả RE tĩnh.
+
+## 9. MMIO & power sequence — đã tìm thấy
+
+Disassemble `0xe089be84..0xe089bf00`:
+
+| Địa chỉ MMIO | Vai trò |
+|---|---|
+| `0xd2720008` | clock/global gate; `|= 0xd0000000` trước khi bật, restore sau |
+| `0xd2721000` | control: write `2` để power-on; write `1 + (arg<<8)` để enable clock |
+| `0xd2721008` | status; poll bit 5 (`lsrs #5; lsls #30`) |
+| `0xd272100c` | config low 6 bits; `OR` với giá trị clock/divider |
+| `0xd272101c` | status `ubfx #16, 5` |
+| `0xd2721064` | base + 0x64; dùng để suy ra các reg trên |
+
+### Chuỗi power-on (`0xe089be90`)
+```c
+old = read32(0xd2720008);
+write32(0xd2720008, old | 0xd0000000);
+write32(0xd2721000, 2);
+while (!(read32(0xd2721008) & (1 << 5))) ;
+write32(0xd2720008, old);
+```
+
+### Enable clock (`0xe089bec0`)
+```c
+write32(0xd2721000, 1 + (arg << 8));
+if (arg == 1)
+    while (!(read32(0xd2721000) & (1 << 16))) ;
+```
+
+### Set clock/divider (`0xe089beda`)
+```c
+v = read32(0xd272100c);
+v = (v & 0x1f) | arg;
+write32(0xd272100c, v & 0x3f);
+```
+
+### Đọc trạng thái (`0xe089be84`)
+```c
+return (read32(0xd2721000) >> 16) & 0x1f;
+```
+
+**Kết luận:** CRaw hardware base = **`0xd2721000`**, clock gate = **`0xd2720008`**. Đây là các thanh ghi cần dùng để bật/tắt khối nén và đọc trạng thái/IRQ.
+
+## 10. Cập nhật bước tiếp theo
+
+1. Disassemble `0xe08d6c28`, `0xe08d6c30`, `0xe08d6c38` — các hàm IRQ/power wrapper.
+2. Xác định IRQ number từ `0xe08d6c28`.
+3. Đọc `0xd2721000`/`0xd272101c` khi Canon chụp ảnh để lấy trạng thái thực.
+4. Viết proof `craw_test`: bật clock, cấu hình, nén 1 frame.
+
+## 11. IRQ / error status wrappers — đã xác định
+
+| Địa chỉ | Chức năng |
+|---|---|
+| `0xe08d6c28` | `CRaw_GetIrqStatus()`: đọc `0xd2721008`, lấy low byte |
+| `0xe08d6c30` | `CRaw_ClearIrq(mask)`: ghi `~mask` vào `0xd2721008` |
+| `0xe08d6c38` | `CRaw_GetErrorStatus(out*)`: đọc `0xd272101c` (status +0x14), parse bitfield vào struct |
+
+### Bitfield lỗi (`0xe08d6c38`)
+- `[3:0]` → `out+0xc`
+- `[19:16]` → `out+0x10`
+- `[7:4]` → `out+0xf`
+- `[23:20]` → `out+0x11`
+- `bit 8` → `out+0xd`
+- `bits 11:9` → `out+0xe`
+
+### Clock/version
+`0xe08d6cac` đọc `0xd2720000` (module ID/clock), rồi cấu hình `0xd2720000` bằng các bit:
+- `[1:0]` từ `out+3`
+- `[21:20]` từ `out+4`
+- `[19:18]` từ `out+2`
+- `[17:16]` từ `out+1`
+- `[15:?]` từ `out+0`
+
+## 12. Trạng thái Phase 1
+
+Đã có:
+- entry point `CRawEncInit/Set/Start/Abort/Terminate`;
+- `QueEncIni/QueEncReq`;
+- MMIO base `0xd2721000`, clock gate `0xd2720008`;
+- power-on, enable clock, set divider;
+- IRQ status/clear/error parse.
+
+Còn thiếu:
+- IRQ number / GIC registration;
+- địa chỉ bảng hàm `AlgsEnc*` (global `0x2bec4/0x2bec8`);
+- format input/output buffer chính xác;
+- proof nén 1 frame.
+
+Bước tiếp theo: tìm `RegisterInterrupt`/GIC cho CRaw, rồi viết `craw_test` trên R8 thật.
+
+## 13. Completion mechanism: OS event, không phải GIC IRQ
+
+| Địa chỉ | Chức năng |
+|---|---|
+| `0xe08908e0` | `CRaw_WaitEvent(id, timeout=500ms)` — `WaitEvent` trên `CRawEvent` |
+| `0xe089091c` | `CRaw_SetEvent(id)` — `SetEvent` |
+| `0xe08908ac` | `CRaw_DeleteResources()` — xóa event/sem/mutex |
+
+- `CRawResourceInit` lưu handle event tại global `0x2bed0`.
+- `WaitEvent` được gọi từ:
+  - `0xe088eab0`
+  - `0xe088ec6a`
+  - `0xe0890192` (trong `AlgsEncStart`)
+  - `0xe089047a` (trong queue request)
+- **Không tìm thấy `RegisterInterrupt`/GIC number** cho CRaw.
+- Kết luận: hoàn tất nén được báo qua **OS event `CRawEvent`**, không phải IRQ ARM. `craw_test` chỉ cần `WaitEvent(CRawEvent, 500ms)`.
+
+## 14. Trạng thái Phase 1 — gần đủ để viết probe
+
+Đã có:
+- MMIO `0xd2720000/0xd2721000/0xd2721008/0xd272100c/0xd272101c`.
+- Power-on / enable clock / set divider.
+- IRQ status/clear/error parse (dù là event, vẫn cần clear status).
+- Entry point init/set/start/abort/terminate.
+- Completion: `WaitEvent(CRawEvent, 500)`.
+
+Còn thiếu:
+- Handle event thực tế (`CRawEvent`) lấy từ global `0x2bed0` sau `CRawResourceInit`.
+- Cách signal event (codec CBR) — có thể chỉ cần wait sau start.
+- Buffer format/align.
+
+Bước tiếp theo: viết `craw_test` bật clock, cấu hình, start, wait event, đọc output size.
+
+## 15. CRX header creation — đã decode
+
+### MainHeader
+- Hàm: `0xe0881514` (`CRawDirectCreateMainHeader`).
+- Cấp **0x80 byte** cho header (`0xe0841882(0x3f, 0x80)`).
+- Log `MainHeader[%d] %#x %#x`, `algsmgrCreateMainHeader %#x`, `CRawDirectCreateMainHeader %d`.
+- Output: con trỏ header + size qua `out[0]`, `out[1]` (`r8`).
+- Builder thực tế: `0xe088d6d4`.
+
+### SubHeader
+- Hàm: `0xe08843fa` (cùng vùng `algsmgrCreateSubHeader`).
+- Cấp **0x600 byte** (`0xe086b954(0x600)`).
+- Log `algsmgrCreateSubHeader %#x`; nếu builder trả 0 → log `CRawDirectCreateSubHeader Size=0`, free buffer, return 1.
+- Builder thực tế: `0xe088d73a`.
+- `AlgsMgrExec` log `ShiftAmount %d` @ `0xe08844c8`; `ShiftAmount` là tham số shift bit-depth khi tạo subheader.
+
+### CRX header builder
+- `0xe08d86b8` (thuộc `File::FcsCraw.c`):
+  - nhận struct config (r2), output header (r3), image W/H, tile W/H.
+  - ghi các field:
+    - `header+0x00..0x06`: W/H/TileW/TileH (16-bit)
+    - `header+0x08..0x1c`: các word từ config
+    - `+0x38=9`, `+0x3a=0x10`, `+0x3c=9`, `+0x3e=0x80`
+    - `+0x42`, `+0x43`: tile counts
+    - `+0x1c8..0x1ca = 2`
+    - `+0x1cc`, `+0x1ce`: image W/H
+- Đây là header CRX/CR3; có thể dùng để đối chiếu với `LibRaw crx.cpp`.
+
+## 16. Kết luận decode tĩnh
+
+Đã decode được:
+- entry point init/set/start/abort/terminate;
+- MMIO/power/clock/status/error;
+- completion event;
+- **MainHeader 0x80 byte**, **SubHeader 0x600 byte**;
+- builder CRX header và các field cơ bản.
+
+Chưa decode:
+- nội dung đầy đủ của 0x600 SubHeader (cần dump golden từ Canon);
+- bảng hàm `AlgsEnc*` trong RAM;
+- format bitstream wavelet.
+
+Đây là mức tối đa có thể làm **không cần R8 thật/QEMU model**.
+
+## 17. CRX header builder dispatch — decode thêm
+
+### MainHeader builder
+`CRawDirectCreateMainHeader` (`0xe0881514`) chọn builder theo byte `state+0x1bf`:
+
+| Giá trị | Builder |
+|---|---|
+| `1` | `0xe08d1b9e` |
+| `2` | `0xe08d2788` |
+
+### SubHeader builder
+`CRawDirectCreateSubHeader` (`0xe08843fa`) chọn:
+
+| Giá trị | Builder |
+|---|---|
+| `1` | `0xe08d1ea0` |
+| `2` | `0xe08d2bce` |
+
+### Metadata builder `0xe088d794`
+- Tính `out[0]`, `out[8]` từ `r2` với hằng `0x2710` (10000) — likely duration/timebase.
+- `out[0x10] = 1001`.
+- `out[0x14]` chọn theo `r5`:
+  - `1` → `0x1d4c0` (120000)
+  - `2` → `0x18704` (100100)
+  - `3` → `0xea60` (60000)
+  - `4` → `0xc382` (50000)
+  - `5` → `0xbbb0` (48000)
+  - `6` → `0xbb80` (48000)
+- Các hằng này giống **time scale / duration** cho CRX; cần golden trace để xác nhận.
+
+## 18. Ý nghĩa cho 4K/6K lossless
+
+Đã decode được:
+- header size + builder + dispatch mode;
+- metadata layout sơ bộ.
+
+Vẫn thiếu để encode:
+- `AlgsEnc*` function table;
+- buffer input layout (tile/stride);
+- wavelet bitstream;
+- proof.
+
+Bước tiếp theo: decode `0xe08d1b9e`/`0xe08d1ea0` (mode 1) và `0xe08d2788`/`0xe08d2bce` (mode 2) để lấy field header đầy đủ.
+
+## 19. MainHeader mode 1 — layout decode
+
+Builder `0xe08d1b9e`:
+
+| Offset header | Giá trị |
+|---|---|
+| `+0x00` | `0xFF` |
+| `+0x01` | `0` |
+| `+0x04` | `1` |
+| `+0x05` | `0` |
+| `+0x06..0x07` | `0` |
+| `+0x08..0x0b` | BE32(state+0x130) |
+| `+0x0c..0x0f` | BE32(state+0x134) |
+| `+0x10..0x13` | BE32(state+0x138) |
+| `+0x14..0x17` | BE32(state+0x13c) |
+| `+0x18` | byte(state+0x140) |
+
+- `state+0x130` là vùng metadata CRX (4 word).
+- `state+0x14` là color count; code xử lý color table sau `+0x18` (chưa decode hết).
+- Header 0x80 byte; phần còn lại chứa color table + padding.
+
+## 20. SubHeader mode 1 — cấu trúc bước đầu
+
+Builder `0xe08d1ea0`:
+- Mỗi entry **0xc byte** (`0xe08d1f12: adds r0, #0xc`).
+- `sl = 3 * byte(state+0x148) + 1` — số tile/entry.
+- Gọi `0xe08d1df2` cho từng entry, tham số: base, index, `sb` (buffer descriptor), output.
+- Entry chứa IBus/offset; cần decode `0xe08d1df2` để lấy layout đầy đủ.
+
+## 21. Tiến độ cho 4K/6K lossless
+
+Đã decode:
+- MainHeader `0x80` + layout mode 1.
+- SubHeader `0x600` + entry size `0xc`.
+- Builder mode 1/2.
+- Metadata/timebase sơ bộ.
+
+Còn thiếu:
+- `0xe08d1df2` entry layout;
+- full color table;
+- AlgsEnc table/buffer;
+- proof.
+
+Bước tiếp: decode `0xe08d1df2`, rồi `0xe08d2788`/`0xe08d2bce` (mode 2).
+
+## 22. SubHeader entry 0xc byte — layout decode (`0xe08d1df2`)
+
+Mỗi entry 12 byte:
+
+| Offset | Giá trị |
+|---|---|
+| `+0x00` | `0xFF` |
+| `+0x01` | `0x03` |
+| `+0x02` | `0` |
+| `+0x03` | `8` |
+| `+0x04..0x07` | BE32(align8(buffer_offset + tile_offset)) |
+| `+0x08` | bitfield: `[7:4]=tile_index`, `[3]=flag`, `[2:0]=byte>>5` |
+| `+0x09` | bitfield: `[7:3]=byte`, `[2:0]=size>>16` |
+| `+0x0a` | `(size >> 8) & 0xFF` |
+| `+0x0b` | `size & 0xFF` |
+
+Trong đó:
+- `size = aligned_end - base` (byte length của tile).
+- `buffer_offset` lấy từ `buffer_desc+4` tại index `ip`.
+- `*out += 0xc`, `*total_size += size`.
+
+Đây là **bảng tile offset/size** của CRX SubHeader; đủ để bắt đầu parse/ghi header nếu có dữ liệu nén.
+
+## 23. Tiến độ
+
+Đã decode:
+- MainHeader 0x80 (mode 1 field layout).
+- SubHeader 0x600, entry 0xc (offset/size).
+- Builder mode 1/2.
+- MMIO/power/event/entry point.
+
+Còn thiếu:
+- color table đầy đủ;
+- mode 2 layout (`0xe08d2788`, `0xe08d2bce`);
+- AlgsEnc table + buffer format;
+- proof.
+
+Bước tiếp: decode mode 2, rồi tìm buffer format từ `CRawEncSet`.
+
+## 24. MainHeader mode 2 — layout (`0xe08d2788`)
+
+| Offset | Giá trị |
+|---|---|
+| `+0x00` | `0xFF` |
+| `+0x01` | `0x10` |
+| `+0x04` | `2` |
+| `+0x05` | `0` |
+| `+0x06..0x07` | `0` |
+| `+0x08..0x0b` | BE32(state+0x130) |
+| `+0x0c..0x0f` | BE32(state+0x134) |
+| `+0x10..0x13` | BE32(state+0x138) |
+| `+0x14..0x17` | BE32(state+0x13c) |
+| `+0x18` | byte(state+0x140) |
+
+- Khác mode 1 chỉ ở header type/version (`0x10`/`2`).
+- SubHeader mode 2 (`0xe08d2bce`): entry vẫn `0xc` byte; nếu `state+0x1c0 == 1` cộng thêm 8 byte/entry.
+- `state+0x148` vẫn là tile count factor (`3*n+1`).
+
+## 25. Tiến độ research 4K/6K
+
+Đã decode:
+- MainHeader mode 1/2 (0x80).
+- SubHeader 0x600, entry 0xc.
+- Header builder dispatch.
+- MMIO/power/event.
+- Entry point CRaw.
+
+Còn thiếu:
+- AlgsEnc function table + buffer descriptor.
+- Wavelet bitstream.
+- Proof.
+
+Kết luận: header đã đủ để **parse**, chưa đủ để **encode**.
+
+## 26. CORRECTIONS sau review (quan trọng)
+
+Các mục trước có 4 lỗi đọc nhầm; sửa lại:
+
+1. **`0xe08900b8`, `0xe08900e4`, `0xe0890534`, `0xe0890548` là địa chỉ STRING**, không phải địa chỉ hàm:
+   - `"Sta AlgsEncGetIrqReg"`, `"Sta AlgsEncGetErrReg"`, `"EncAbort"`, `"Sta AlgsEncTerminate"`.
+2. **`0xe088f922` là `CRawEncStart`, không phải `CRawEncSet`:**
+   - Log bên trong là `EncSta Id%d`.
+   - **`CRawEncSet` thực tế = `0xe088f66c`** (log `EncSet:Id%dT%dDup%dAddr0x%09llx` @ `0xe088f6d2`).
+3. **`0x2bec4` không phải bảng hàm `AlgsEnc*`:**
+   - `0x2bec4` là con trỏ tới **context toàn cục CRaw**; `[ctx+0x28]` là mảng channel, stride `0x1e8`.
+   - `0x2bec8` là **log level** truyền vào `DryosDebugMsg(0x52, *0x2bec8, ...)`.
+4. **Chưa có bằng chứng GIC IRQ hay không:**
+   - Chưa tìm thấy `RegisterInterrupt`/IRQ number trong lát cắt đã disassemble.
+   - `CRaw_SetEvent` có thể được gọi từ ISR, nhưng **chưa xác minh**; không nên kết luận "chỉ OS event" hoặc "có GIC IRQ".
+
+### Hệ quả cho port
+- API đúng để gọi: `CRawEncInit` (`0xe088f4bc`), `CRawEncSet` (`0xe088f66c`), `CRawEncStart` (`0xe088f922`).
+- Cần dump `*0x2bec4` trên R8 thật để lấy context + channel table.
+- Chưa đủ để encode; vẫn thiếu buffer/bitstream/proof.
+
+## 27. Đối chiếu với LibRaw `crx.cpp` — xác nhận CRX format
+
+Đã fetch LibRaw `src/decoders/crx.cpp` (Canon CR3 decoder). Header ROM khớp:
+
+### `crxParseImageHeader` (CMP1)
+| Offset | Field | ROM mode 1 | ROM mode 2 |
+|---|---|---|---|
+| `+4` | version | `1` → `0x100` | `2` → `0x200` |
+| `+8` | f_width | BE32(state+0x130) | same |
+| `+12` | f_height | BE32(state+0x134) | same |
+| `+16` | tileWidth | BE32(state+0x138) | same |
+| `+20` | tileHeight | BE32(state+0x13c) | same |
+| `+24` | nBits | byte(state+0x140) | same |
+| `+25` | nPlanes/cfaLayout | — | — |
+| `+26` | encType/imageLevels | — | — |
+| `+28` | mdatHdrSize | — | — |
+
+→ Mode 1 = CRX **version 0x100**; mode 2 = **version 0x200**.
+
+### SubHeader entry
+ROM entry `FF 03 00 08` = `hdrSign=0xFF03`, `hdrSize=8`, `+4` subbandSize.
+LibRaw check:
+```c
+if ((hdrSign != 0xFF03 || hdrSize != 8) &&
+    (hdrSign != 0xFF13 || hdrSize != 16)) return -1;
+```
+→ Khớp hoàn toàn.
+
+### Các header khác trong mdat
+- Tile: `FF01 0008` hoặc `FF11` (8/16).
+- Component: `FF02`/`FF12`, size 8.
+- Subband: `FF03`/`FF13`.
+
+**Kết luận:** Format bitstream CRX đã có decoder tham chiếu LibRaw; không cần RE wavelet. Encoder chỉ cần tạo đúng:
+1. CMP1 header (0x80).
+2. mdat header (tile/comp/subband).
+3. bitstream wavelet.
+
+Đây là bước tiến lớn: **header/bitstream format không còn là ẩn số**; còn thiếu buffer contract + proof.
+
+---
+
+## 18. Verified function map (disassembly 2026-12-10, corrects §1)
+
+The names in §1 were guesses. Direct disassembly of `0xE0882000..0xE0891000` plus the
+log-string cross references gives this authoritative map (each entry proven by the
+literal address of its own log format string):
+
+| Địa chỉ | Tên | Log string chứng minh | Signature suy ra |
+|---|---|---|---|
+| **`0xE088F4BC`** | **`EncIni`** | `EncIni:Id%dF%d/%dT%d/%d` @ `0xE088F9B4` (ref from `0xE088F5CC`) | `int EncIni(int id, struct enc_cfg *cfg)` |
+| **`0xE088F66C`** | **`EncSet`** | `EncSet:Id%dT%dDup%dAddr0x%09llx` @ `0xE088F9E8` (ref from `0xE088F6D2`) | `int EncSet(int id, struct enc_set *p)` |
+| **`0xE088F922`** | **`EncSta`** | `EncSta Id%d` @ `0xE088FA40` (ref from `0xE088F96A`) | `int EncSta(int id, void *out, void *ctx)` |
+
+Callers (proven by BL decoding):
+
+| Caller | Calls | Note |
+|---|---|---|
+| `0xE0882934` | `EncIni(id = *(u8*)(obj+0x1C), cfg_on_stack)` | builds `cfg` at `sp+24` (104 bytes) from the outer object |
+| `0xE0882B5E` | `EncSet(id = *(u8*)(obj+0x1C), params_on_stack)` | params built by `0xE088223E` into `sp` (40 bytes) |
+| `0xE08841C8` | `EncSta(id = *(u8*)(obj+0x1C), ctx+0x38, obj)` | after `blx` of the per-id ready callback |
+
+**`*(u8*)(obj + 0x1C)` is the encoder id** used by all three.
+
+## 19. `EncIni` config struct — validated fields (verified)
+
+`EncIni` reads the cfg passed in `r1` and hard-asserts on these (`ASSERT` on failure):
+
+| Offset | Test in code | Meaning |
+|---|---|---|
+| `+0x08` | `cmp #0x2C` / `bcs` | must be `< 44` |
+| `+0x0C` | `cmp #0x2C` / `bcs` | must be `< 44` |
+| `+0x10` | `cmp #8` / `bcs`, then `cmp #0xE` | **bit depth** (8..14) |
+| `+0x18` | `cmp #4` / `bcc` | **`>= 4`** (tile / line count) |
+| `+0x2C` | `cmp #3` when `+0x34==0x13` | DWT / transform mode |
+| `+0x34` | `cmp #0x13` | codec profile (`19`) |
+| `+0x38` | `cmp #0x10` | must be `16` |
+| `+0x50` | `cmp #1` | must be `1` |
+
+The `Bit%dDwt%dCo%dCt%d` log reads `+0x10` (bits), `+0x2C` (DWT), `+0x18` (Co), `+0x34` (Ct)
+— confirms the mapping above.
+
+## 20. `EncSet` params struct — verified byte layout
+
+`EncSet` copies u16 fields straight into the per-id core object (`r6`), and takes a
+**64-bit IBus address** with `ldrd`:
+
+| Offset | Size | Written to | Meaning (inferred) |
+|---|---|---|---|
+| `+0x00` | u8 | log `T` | tile/type selector |
+| `+0x02` | u16 | log `Dup` word | duplicate flag |
+| `+0x04..+0x08` | 3×u16 | — | presence flags (each `!= 0` → flag 1) |
+| `+0x0A` | u16 | `sp+0x3C` | **width** |
+| `+0x0C` | u16 | `sp+0x3E` | **height** |
+| `+0x0E` | u16 | `core+0x06` | stride/offset 0 |
+| `+0x10` | u16 | `core+0x08` | stride/offset 1 |
+| `+0x12` | u16 | `core+0x0A` | stride/offset 2 |
+| `+0x14` | u16 | `core+0x0C` | stride/offset 3 |
+| `+0x16` | u16 | `core+0x0E` | stride/offset 4 |
+| **`+0x18`** | **u64** | `ldrd r0,r1,[r4,#24]` → `sp+0x30` | **IBus source/dest address** |
+| `+0x1C` | u8 | read by callers | **encoder id** (0..max) |
+| `+0x20` | u32 | log `Dup` | `0` or `1` |
+| `+0x30` | u32 | — | source stride/size |
+| `+0x34` | u32 | `cmp #19` branch | must be `19` in some modes |
+| `+0x38` | u16 | `cmp #16` | must be `16` |
+| `+0x50` | u32 | `cmp #1`, `beq` | must be `1` |
+
+`if (core+0x60 == 1) { assert(p->w == 0); assert(p->h == 0); }` — when the "dimensions
+from config" flag is set, `EncSet` refuses explicit width/height.
+
+## 21. Encoder object core layout (per id, `record(id)` at `table + id*488`)
+
+`EncSet` receives the core object in `r6 = table + id*488` and writes:
+
+| Core offset | Written value |
+|---|---|
+| `+0x06..+0x0E` | u16 stride/offset fields from `params+0x0E..+0x16` |
+| `+0x130..+0x1A0` | per-tile parameter block (`+0x1A8 + 4*k` = per-tile flag array) |
+| `+0x198` | completion status word (`EncSta` reads `+0x198+1 == 0` → busy) |
+| `+0x1B8` | "has pending work" flag (from `sp+0x7A/0x7B`) |
+| `+0x1B9` | "has pending work 2" flag (from `sp+0x78/0x79`) |
+| `+0x1BA` | tile count |
+| `+0x1BB` | tile-size shift |
+| `+0x1BC` | tile width |
+| `+0x1BF` | **codec mode: 1 = codec A, 2 = codec B** |
+| `+0x1C0` | flag (used to gate the `+0x19C` size formula) |
+| `+0x1C4` | buffer end / size (`EncSta` uses it) |
+| `+0x19C` | u16 computed output-size/stride word |
+
+## 22. Probe added (2026-12-10)
+
+`ogprobe.mo` → `CRX RAM probe` now additionally dumps, read-only and safe in LiveView:
+
+- **every word of the global struct `*(0x2BEC4)` (`+0x00..+0x40`)** — this is where the
+  `AlgsEnc*` function table pointers live (analysis §7: can't be read statically);
+- **`CRawEvent` handle `*(0x2BED0)`** and `*(0x2BEC8)`;
+- **the CRaw hardware MMIO block** `0xD2720000/08/0C`, `0xD2721000/04/08/0C/10/14/18/1C`,
+  `0xD2721064` — power/clock/status/error, per §9 and §11.
+
+Workflow to collect golden data: enter **still photo LiveView**, press the probe, then take
+one **still photo** (which runs the real CRX encode) and press the probe again — the two logs
+show the idle vs. active global struct, event handle and MMIO state.
