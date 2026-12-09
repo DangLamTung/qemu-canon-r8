@@ -821,3 +821,84 @@ chỉ cần chép nguyên unit mà encoder trả về.
 Không tìm thấy CMP1 main header theo pattern `version∈{0x100,0x200}` + `6000×4000` trong
 `mdat` — Canon có thể đặt nó ở offset không căn 4 hoặc mã hoá khác. Vì vậy **không kết luận**
 được layout CMP1 từ file; muốn chốt phải có dump RAM lúc Canon đang encode (Bước 2).
+
+---
+
+## 36. CHỨNG MINH KHẢ THI: ctx CRaw do **caller cấp buffer**, không phải Canon giữ riêng
+
+Đây là mắt xích quyết định cho câu hỏi "gọi được CRX từ Movie LiveView không". Kết quả
+disassembly mới (2026-12-10) **gỡ bỏ rủi ro lớn nhất**.
+
+### 36.1 `*(0x2BEC4)` được gán từ buffer của CALLER
+
+Hàm tạo ctx `CRawCreate @0xE088D498(flags /*r0*/, param /*r1*/)`:
+
+```asm
+0xE088D4E6  ldr  r0, [r4, #4]        ; r0 = param->buf  (con trỏ buffer do caller truyền)
+0xE088D4EA  adds r0, #31
+0xE088D4EC  bic.w r0, r0, #31        ; r0 = align32(param->buf)
+0xE088D4F4  str  r0, [r6, #0]        ; ★ *(0x2BEC4) = align32(param->buf)   (r6 = &0x2BEC4)
+0xE088D4F0  add.w r1, r0, #99
+0xE088D4F6  bic.w r1, r1, #31
+0xE088D4FA  str  r1, [r0, #20]       ; ctx[0x14] = align32(buf+99)
+0xE088D4FC  str  r1, [r0, #40]       ; ctx[0x28] = align32(buf+99)  <- bảng channel (stride 488)
+0xE088D502  bl   0xE088D3B0          ; điền nốt ctx
+```
+
+⇒ **Canon không malloc ctx này.** Nó là vùng RAM do **người gọi** đưa vào qua `param+0x04`.
+Nên ML **tự cấp buffer được** (đặt trên DRAM3 WorkMem, IBus) và tự dựng ctx.
+
+### 36.2 Hợp đồng đầy đủ của `param` (tối thiểu 0x24 byte)
+
+Suy ra từ `0xE088D498` + `CRawFillCtx @0xE088D3B0`:
+
+| Offset | Size | Ý nghĩa | Ghi vào ctx |
+|---|---|---|---|
+| `+0x00` | u32 | word khởi tạo | `ctx[0x00]` |
+| `+0x04` | u32 | **buffer ptr low** (IBus) | `ctx[0x08]` |
+| `+0x08` | u32 | buffer ptr high | `ctx[0x0C]` |
+| `+0x0C` | u8 | **max channel id** | `ctx[26]` ← chính là `max_id` mà `EncIni`/`EncSet` dùng |
+| `+0x10` | 20 B | config block | `ctx[0x30..0x43]` (`memcpy`, `0xE086C57C`) |
+
+`0xE088D3B0(ctx, param, r2)` còn đặt: `ctx[0x10] = ctx`, `ctx[0x28] = align32(buf+99)`,
+`ctx[0x1C] = r2`.
+
+### 36.3 `CRawResourceInit` tự tạo event/semaphore/mutex
+
+`0xE0890828` ghi thẳng vào khối `0x2BED0`: `[+0]=CreateOSEvent(...)`, `[+4]=CreateOSSemaphore`,
+`[+8]=CreateOSMutex`. ⇒ Nếu Movie LiveView chưa có CRawEvent, **ta gọi hàm này là có**,
+không cần Canon.
+
+### 36.4 Completion dùng HAI event bit: `0x20` và `0x400`
+
+- `0xE088D3E2` (kết thúc đường encode qua `CRawCreate`) → `movs r0,#32` rồi
+  `b.w CRaw_WaitEvent` = **`CRaw_WaitEvent(0x20)`**.
+- `0xE0890186..0xE0890192` → `mov.w r0,#0x400` = **`CRaw_WaitEvent(0x400)`**.
+Cả hai là bit trên **cùng một** event object do `CRawResourceInit` tạo; `CRaw_WaitEvent`
+`ClearEvent` sau mỗi lần nên không xung đột.
+
+### 36.5 Có sẵn trong Movie LiveView chưa? — bằng chứng nghiêng về "CHƯA"
+
+| Kiểm tra | Kết quả |
+|---|---|
+| Toàn bộ 20 literal ref `0x0002BEC4` trong ROM | **đều nằm trong module CRaw** (`0xE088D000..0xE089B000`, `0xE08D1xxx..0xE08D3xxx`) |
+| Literal ref `0x0002BED0` (CRawEvent) | **đúng 1 chỗ** (`0xE0890954`, trong `CRaw_WaitEvent`) |
+| Hàm khởi tạo CRaw (`0xE088D418` → `CRawResourceInit`) có mấy caller? | **1** (`0xE088273C`), và nó chỉ được gọi từ `AlgsMgr init @0xE05E2220` |
+| `AlgsMgr init` có caller trực tiếp? | **0** → là method gọi qua bảng lớp, chỉ dùng cho đường **ảnh tĩnh** |
+| Code vùng movie (`0xE05F0000..0xE0620000`) có gọi AlgsMgr (`0xE05E2xxx`)? | **0 lần**. Chỉ gọi vài helper CRaw nhỏ (`0xE089AB48`, `0xE089ACAC`, `0xE089AAFE`, `0xE089ACAC`) — đều là accessor bảng trạng thái, không phải đường encode |
+
+⇒ **Không có bằng chứng tĩnh nào cho thấy ctx CRaw tồn tại ở Movie LiveView.** Nhiều khả
+năng phải tự chạy `CRawCreate` + `CRawResourceInit`.
+
+### 36.6 Kết luận khả thi (cập nhật)
+
+| Câu hỏi | Trả lời | Cơ sở |
+|---|---|---|
+| Có **API gọi được** từ ML không? | **CÓ** | 5 hàm địa chỉ cố định, gọi trực tiếp bằng con trỏ hàm: `0xE088D498` (create), `0xE0890828` (resources), `0xE088F4BC` (EncIni), `0xE088F66C` (EncSet), `0xE088F922` (EncSta) |
+| Có bị Canon "khoá" ctx không? | **KHÔNG** | `*(0x2BEC4)` lấy từ buffer của caller (§36.1) |
+| Có cần quyền riêng/tài liệu không? | **KHÔNG** | toàn bộ là C function trong ROM, không vtable |
+| Rủi ro còn lại | **Thấp, đã cụ thể hoá** | (a) kích thước/align buffer cho `ctx[0x28]` (align32(buf+99) phải đủ chỗ cho `max_id` × 488 B); (b) `param+0x0C`/`+0x10..0x23` phải đúng giá trị Canon đặt (lấy từ dump RAM 1 lần); (c) assert 500 ms nếu hardware không báo xong |
+
+**Kết luận:** khả thi **cao** và không còn phụ thuộc vào việc Canon đã init sẵn hay chưa —
+nhưng vẫn cần **1 dump RAM lúc Canon encode ảnh tĩnh** để lấy đúng `param+0x10..0x23`
+(20 byte config) và kích thước buffer. Đó chính xác là việc `CRX probe` đang chờ.
