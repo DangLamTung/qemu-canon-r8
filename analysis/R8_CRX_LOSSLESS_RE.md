@@ -107,3 +107,84 @@ Nén CRX 10-bit đo trên dự án EOS R: **1.9–3.9 bit/px** (25–38% RAW th�
 4. **Bước D:** ghép vào `mlv_lite` — nén mỗi frame trước khi ghi; thêm menu `Compression: OFF/Lossless` như EOS R.
 
 **Rủi ro chính:** codec A/B có thể yêu cầu buffer theo định dạng nội bộ (không phải Bayer thô) → khi đó phải chèn bước chuyển đổi, làm giảm lợi ích. Bước B sẽ trả lời sớm.
+
+---
+
+## 6. ✅ ĐÃ TÌM RA HÀM ENCODE (Track 2 bước A hoàn thành)
+
+### 6.1 API thật của module `CRaw/AHD/CRawEnc.c`
+| Chuỗi log (tự in) | Địa chỉ | Ý nghĩa |
+|---|---|---|
+| `AlgsRcInit` | `0xE088F538` | init resource |
+| `EncIni:Id%dF%d/%dT%d/%d` | `0xE088F9B4` | init encoder (Id, F, T) |
+| `Bit%dDwt%dCo%dCt%d` | `0xE088F9D0` | **Bit = bit depth**, Dwt = số mức wavelet, Co, Ct |
+| **`EncSet:Id%dT%dDup%dAddr0x%09llx`** | **`0xE088F9E8`** | **★ đặt frame + địa chỉ buffer** |
+| `Sta AlgsEncSetStatic` | `0xE088FA28` | nạp tham số tĩnh |
+| `Sta AlgsEncSetDynamic` | `0xE0890084` | nạp tham số động |
+| `Sta AlgsEncStart` | `0xE08900A4` | **chạy encode** |
+| `Sta AlgsEncGetIrqReg` / `EncRes Irq0x%08x` | `0xE08900B8` / `0xE08900D0` | chờ/đọc kết quả |
+| `Sta AlgsEncGetErrReg` | `0xE08900E4` | đọc lỗi |
+| `EncAbort` / `Sta AlgsEncTerminate` | `0xE0890534` / `0xE0890548` | huỷ / kết thúc |
+| `QueEncIni Id%d` / `QueEncReq Id%d` / `QueEncRdyCb` | `0xE0890588…0xE08905A8` | đường queue + callback xong |
+
+### 6.2 HÀM ENCODE 1 FRAME: `EncSet` @ **`0xE088F66C`**
+```asm
+e088f66c: stmdb sp!, {r4-r11, lr}
+e088f670: r9 = r0                       ; ★ arg0 = Id
+e088f676: r4 = r1                       ; ★ arg1 = con trỏ struct tham số
+e088f67e: r0 = 61*Id ; r7 = *(*(0x0002BEC4)) ; table = *(r7+0x28)
+e088f68e: r6 = table + 61*Id*8          ; record(codec) ; r5 = r6 + 0x130 (sub-block)
+e088f6a0: if (Id > *(u8*)(global+26)) error
+e088f6b6: if (!arg1) error              ; "...NULL"
+e088f6c8: ldrd r0, r1, [r4, #24]        ; ★ 64-bit tại params+0x18 = ADDR
+e088f6d2: log "EncSet:Id%dT%dDup%dAddr0x%09llx"
+e088f6da: T = *(u8*)(params+0x00) ; Dup = *(u32*)(params+0x20)
+e088f6ee: M/X/Y = *(u16*)(params+0x02), *(u16*)(params+0x0A), *(u16*)(params+0x0C)
+e088f758: param block nội bộ:  [sp+0x28] = (global->0 != 0) ? 6 : 2
+e088f772:                      [sp+0x30] = ★ (u64)params+0x18  (ADDR)
+e088f778:                      [sp+0x40..0x43] = *(u8*)(sub+0x14), *(u8*)(sub+0x60), *(u8*)(sub+0x10)
+e088f784:                      [sp+0x3C] = *(u16*)(params+0x0A), [sp+0x3E] = *(u16*)(params+0x0C)
+e088f77a: bl 0xE089B3D0   ; -> AlgsEncSetStatic
+```
+
+### 6.3 Struct tham số của `EncSet` (layout đã decode)
+| Offset | Field | Lấy từ đâu (trong Canon) |
+|---|---|---|
+| `+0x00` | `T` (u8) | `*(u8*)(job+0x20)` |
+| `+0x02` | u16 (M0) | job |
+| `+0x04`,`+0x06`,`+0x08` | u16 | job |
+| `+0x0A` | **X** (u16) | job |
+| `+0x0C` | **Y** (u16) | job |
+| `+0x0E`,`+0x10` | u16 | job |
+| **`+0x18`** | **ADDR (u64) = buffer frame** | **`*(job+8)` → array → `record[idx] + 0x18`** (stride 88 byte) |
+| `+0x20` | `Dup` (u32) | 0 |
+
+### 6.4 Hàm bao ngoài: `0xE0882B4E(job)`
+```asm
+e0882b4e: push {r4,lr} ; r4 = r2 (job)
+e0882b56: bl 0xE088223E      ; dựng param block 40 byte trên stack từ job
+e0882b5a: r0 = *(u8*)(job+0x1C)   ; ★ Id
+e0882b5c: r1 = sp                 ; param block
+e0882b5e: bl 0xE088F66C           ; ★ EncSet(Id, params)
+```
+Và `0xE088223E(job, ?, ?, parambuf)` chính là chỗ nạp **ADDR**:
+```asm
+e0882290: r0 = *(job+8)                 ; mảng record (stride 88 byte)
+e0882298: r1 = 24 + (11*idx)*8          ; offset tới field
+e088229e: ldrd r1, r0, [r0 + r1]        ; ★ địa chỉ 64-bit của frame
+e08822a2: strd r1, r0, [parambuf, #24]  ; -> params+0x18
+```
+
+### 6.5 Kết luận Track 2 bước A
+**Đã tìm ra đúng hàm cần gọi:**
+- `0xE088223E` → dựng param (T, X, Y, **ADDR**, Dup)
+- **`0xE088F66C` = `CRawEnc::EncSet(Id, params)`** → nạp frame vào codec
+- `EncIni` (`0xE088F580`) với `Bit` = bit depth, `Dwt` = wavelet levels
+- `AlgsEncStart` (`0xE08900A4`) → chạy, `AlgsEncGetIrqReg` (`0xE08900B8`) → chờ xong
+
+⇒ ML chỉ cần: dựng struct param (điền ADDR = frame buffer của ML) → `EncSet` → `AlgsEncStart` → chờ IRQ → ghi bitstream ra thẻ.
+
+### 6.6 Việc còn lại (bước B/C)
+1. Xác định **Id** đúng cho "raw video 10-bit": đọc `*(u8*)(global+26)` (số Id) và `record(id)+0x1BF` (mode 1/2) trên QEMU.
+2. Xác định **kích thước buffer đích** mà `AlgsEncStart` cần + cách đọc bitstream ra (thanh ghi IRQ trả `EncRes Irq0x%08x`).
+3. Test trong QEMU: dựng 1 frame giả, gọi chuỗi trên, xuất file → so với `crx2mlv.py`.
