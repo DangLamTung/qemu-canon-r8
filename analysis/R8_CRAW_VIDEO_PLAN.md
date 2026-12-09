@@ -81,7 +81,7 @@ Cắm thẻ lại để đọc `ML/LOGS/OGPROBE.LOG`. Log cho biết:
 - hình học tile (`+0x1BA/+0x1BB/+0x1BC/+0x19C/+0x1C4`) của một `id` mode 1;
 - MMIO `0xD2721000/08/1C` khi rảnh → biết có phải tự bật power/clock hay không.
 
-### 🟡 Bước 3 — Container: WRITER STREAMING ĐÃ XONG (verified)
+### 🟡 Bước 3 — Container + module ghi: XONG phần không cần encoder
 Writer MLV+CRX đã chạy và được kiểm chứng **hai chiều** ngay trong regression test QEMU:
 
 - `ogprobe.mo` → menu **`Debug → CRX MLV writer selftest`** (và hook `OGPROBE_MLV.RUN`)
@@ -98,6 +98,21 @@ Writer MLV+CRX đã chạy và được kiểm chứng **hai chiều** ngay tron
   ghi lại header), y như `mlv_rec.c:3029`. Regression assert nghiêm ngặt
   `video_frame_count == 5` sau khi host tool đọc lại.
 - Còn lại của Bước 3 (sau khi có Bước 2): thay tile payload giả bằng bitstream CRaw thật.
+
+#### Module `craw_rec.mo` — integration target của Bước 3 đã có
+`ml_build_r8_150/modules/craw_rec/craw_rec.c` (menu **`Movie → CRAW recorder`**):
+
+- Sở hữu nửa *container* của pipeline: `craw_mlv_begin` / `craw_mlv_add` / `craw_mlv_end`,
+  ghi `videoClass = RAW|CRX(0x10)`, `blockSize` = tổng gồm header, `videoFrameCount`
+  vá tại chỗ lúc đóng file.
+- **Một điểm nối duy nhất** cho encoder: `craw_frame_source()` — hiện sinh CRX unit
+  tổng hợp (`MainHeader 0x80 + SubHeader 0x600 + tile`), Bước 2 chỉ cần thay *thân hàm
+  này* bằng lời gọi CRaw hardware encoder; toàn bộ đường container không đổi.
+- Có guard: từ chối chạy khi `RECORDING`, giới hạn `1..600` frame, và hook
+  `CRAWREC.RUN` để chạy tự động trong QEMU.
+- **Đã kiểm chứng**: QEMU chạy hook ghi `ML/LOGS/CRAW_TEST.MLV` = **24 frame /
+  65340 B**, host `tools/crx_pack.py dump` đọc lại thấy `is_crx: true` và
+  `videoFrameCount == 24 == số frame walk được`.
 ### ⏳ Bước 4 — Ghép Open Gate: chưa bắt đầu (phụ thuộc Bước 2)
 
 ### Ghi chú kỹ thuật đã kiểm chứng thêm
