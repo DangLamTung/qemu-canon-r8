@@ -46,6 +46,8 @@ MODULES=(
     "deflick:deflick"
     "lua:lua"
     "adv_int:adv_int"
+    "ettr:ettr"
+    "autoexpo:autoexpo"
     "fsgui:fsgui"
     "audiose:audiose"
     "xpan_mmu:xpan_mmu"
