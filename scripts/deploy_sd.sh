@@ -5,6 +5,7 @@
 #   ./scripts/deploy_sd.sh                 # deploy, keep the card's module .en set
 #   ./scripts/deploy_sd.sh --enable-all     # also enable every staged module
 #   ./scripts/deploy_sd.sh --extra-writes   # also set prop.extra = 1 (wider prop writes)
+#   ./scripts/deploy_sd.sh --probes       # auto-run the property probes at boot
 #   ./scripts/deploy_sd.sh --no-eject
 set -euo pipefail
 
@@ -16,10 +17,12 @@ export COPYFILE_DISABLE=1
 ENABLE_ALL=0
 EXTRA_WRITES=0
 DO_EJECT=1
+PROBES=0
 for a in "$@"; do
     case "$a" in
         --enable-all)   ENABLE_ALL=1 ;;
         --extra-writes) EXTRA_WRITES=1 ;;
+        --probes)       PROBES=1 ;;
         --no-eject)     DO_EJECT=0 ;;
         *) echo "[FAIL] unknown option: $a" >&2; exit 1 ;;
     esac
@@ -53,6 +56,14 @@ if [ "$EXTRA_WRITES" = 1 ]; then
     grep -v '^prop\.extra' "$CARD/ML/SETTINGS/MAGIC.CFG" > /tmp/magic.cfg.dep 2>/dev/null || true
     { cat /tmp/magic.cfg.dep 2>/dev/null; echo 'prop.extra = 1'; } > "$CARD/ML/SETTINGS/MAGIC.CFG"
     echo "  prop.extra = 1 written to MAGIC.CFG"
+fi
+
+if [ "$PROBES" = 1 ]; then
+    : > "$CARD/ML/SETTINGS/PROPLEN.RUN"
+    : > "$CARD/ML/SETTINGS/PROPPROBE.RUN"
+    : > "$CARD/ML/SETTINGS/ogprobe.en"
+    rm -f "$CARD/ML/LOGS/OGPROBE.LOG"
+    echo "  probes armed: PROPLEN.RUN + PROPPROBE.RUN (ogprobe enabled, old log removed)"
 fi
 
 echo "=== [3/4] verify SHA-256 ==="
