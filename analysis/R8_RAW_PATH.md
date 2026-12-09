@@ -203,3 +203,65 @@ và CRX (CR3/cRAW) là một bước trong đó — nên không có "API video c
 | `InputBitDepth` thực tế = 8 hay 10 khi bật HDR PQ / C-Log3 | **Đọc `OrcaDS ctx 0x239F8`** lúc chạy (probe `OG 10-bit RAM probe` đã dump) — so 3 trạng thái 8-bit / HDR PQ / C-Log3 |
 | Bảng tham số của `0xE074DE46` (id → giá trị) | RE thêm: tìm bảng switch trong hàm đó |
 | MEM1 thật khi đang record | probe `RAW path probe` (dump `0x8818+0x30`) |
+
+---
+
+## 9. Vòng 20–21 — decode phần **Canon xử lý RAW**: bảng descriptor Mem1 (bpp / W / H / X / Y)
+
+### 9.1 Bảng descriptor — nơi Canon giữ hình học RAW
+```asm
+; getter 0xE0BB1756(ctx):
+e0bb1756: cbz  r0, use0            ; ctx == 0           -> index = 0
+e0bb1758: lsls r1, r0, #31         ; ctx lẻ (bit0=1)    -> index = 0
+e0bb175c: ldr  r0, [r0, #0x844]    ; *(ctx+0x844)
+e0bb1760: cmp  r0, #13             ; == 13              -> index = 1
+e0bb1766: ldr  r1, [pc]  @0xE0BB1908 = 0x00007488
+e0bb1768: ldr  r1, [r1, #4]        ; ★ table = *( *(0x7488) + 4 )
+e0bb176a: add  r0, r1, r0, lsl #5  ; ★ record = table + index*32   (stride 32 byte)
+e0bb176e: adds r0, #8              ; ★ descriptor = record + 8
+```
+⇒ **Có 2 record 32 byte**: `index 0` (buffer chính) và `index 1` (buffer phụ, khi `*(ctx+0x844)==13`).
+
+### 9.2 Canon tính kích thước frame RAW như thế nào (đã decode chính xác)
+```asm
+; trong 0xE015FDD2, ngay trước khi log "Mem1Addr(0x%llx) BW/W(%d/%d) H(%d)"
+e015fdf2: mov  r8, r0 ; mov r7, r1     ; r8:r7 = địa chỉ 64-bit (từ 0xE0C14378)
+e015fe08: bl   0xE0BB1756              ; r4 = descriptor (record+8)
+e015fe0e: ldr  r0, [r4, #8]            ; ★ trường bit-width (BW)
+e015fe12: ldrd r2, r1, [r4, #20]       ; ★ +0x14 = W , +0x18 = H
+e015fe1e: adr  r0, "Mem1Addr(0x%llx) BW/W(%d/%d) H(%d)"
+e015fe30: bl   0xE0BB11CE              ; ★ trả về W (pitch/width)
+e015fe36: ldr  r0, [r4, #8]            ; BW
+e015fe38: muls r1, r0                  ; W * BW
+e015fe3c: lsrs r1, r1, #3              ; / 8      → byte/row
+e015fe3a: ldr  r0, [r4, #24]           ; ★ +0x18 = H
+e015fe3e: mul.w sl, r1, r0             ; ★ size = (W*BW/8) * H
+```
+**Công thức chuẩn của Canon:**
+```
+frame_bytes = (width × bits_per_pixel / 8) × height
+```
+- `BW` = **bits per pixel** (14 cho RAW LV, có thể 12/10 cho đường khác)
+- với 2064×688 @14bpp: `2064×14/8 × 688` = **2,483,712 byte** ≈ 2.49 MB — khớp con số mình tính cho MLV.
+- Ngoài ra log `Mem1 BaseW:%d W:%d H:%d X:%d Y:%d` @`0xE015BBBA` cho thấy descriptor còn có
+  **BaseW** (width của cảm biến) + **X/Y offset** → đây chính là chỗ mô tả crop/Open Gate.
+
+### 9.3 Ý nghĩa cho MLV
+| Trước đây (ML) | Bây giờ (đã decode) |
+|---|---|
+| đoán `frame_size`, `pitch`, `width/height` từ LV | đọc **descriptor** `*(*(0x7488)+4) + idx*32 + 8`: có BW, W, H, X, Y, BaseW |
+| đọc buffer LV | có thể đặt **MEM1 = buffer ML** qua `IMAGER_SaveRawWithMem1Addr` |
+| không biết Canon crop thế nào | `X/Y/BaseW` trong descriptor chính là mô tả crop (dùng cho Open Gate) |
+
+### 9.4 Probe đã cập nhật
+`Debug → RAW path probe` giờ in thêm:
+```
+Mem1 desc global 0x00007488 -> 0x........
+  descriptor table = *(global+4) = 0x........
+  rec[0] @0x........: +0x00 … (32 byte)
+  rec[1] @0x........: +0x00 … (32 byte)
+MEM1 via 0xE08488AC(1) = 0x........
+enc cfg: InputMode=.. InputBitDepth=.. InputColorFormat=.. DmacPort=..
+```
+⇒ Một lần chạy trên máy sẽ cho biết **BW/W/H/X/Y thật** Canon đang dùng ở photo / movie / Standby Low-res,
+và `InputBitDepth` thật khi bật 8-bit vs 10-bit.
