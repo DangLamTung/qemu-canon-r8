@@ -40,6 +40,7 @@ mkdir -p "$SD/ML/SETTINGS" "$SD/ML/LOGS"
 : > "$SD/ML/SETTINGS/OGPROBE_MLV.RUN"
 : > "$SD/ML/SETTINGS/craw_rec.en"
 : > "$SD/ML/SETTINGS/CRAWREC.RUN"
+: > "$SD/ML/SETTINGS/CRAWBR.RUN"
 : > "$SD/ML/SETTINGS/OGATE.RUN"
 # pin the open-gate height so the assertion below cannot depend on a compiled
 # default or on any config ML may have persisted
@@ -57,6 +58,7 @@ printf 'ogate.th = 2560\nogate.value = 5440\nogate.lvl = 61\n' > "$SD/ML/SETTING
 : > "$SD/ML/SETTINGS/OGATE_SENWIN.RUN"
 : > "$SD/ML/SETTINGS/OGATE_PBIDX.RUN"
 printf 'module.ignore_crashes = 1\n' > "$SD/ML/SETTINGS/MAGIC.CFG"
+printf 'craw_rec.arm = 2\ncraw_rec.maxid = 3\ncraw_rec.ctxkb = 32\ncraw_rec.frames = 5\n' > "$SD/ML/SETTINGS/craw_rec.cfg"
 
 echo "=== running QEMU headless for ${WAIT}s ==="
 ( cd "$FLASH" && exec env \
@@ -155,6 +157,7 @@ ok "ogprobe streams a structurally valid MLV with CRX-class frames (13660 B)"
 # MLV+CRX layout can never drift apart silently.
 cp -f "$MLVF" /tmp/r8_og_crx_mlv.MLV
 cp -f "$OGP" /tmp/r8_og_probe.log
+cp -f "$SD/ML/LOGS/CRAWREC.LOG" /tmp/r8_og_crawrec.log 2>/dev/null || true
 if command -v python3 >/dev/null 2>&1 && [ -f "$HERE/tools/crx_pack.py" ]; then
     python3 "$HERE/tools/crx_pack.py" dump /tmp/r8_og_crx_mlv.MLV \
         > /tmp/r8_og_crx_mlv.json 2>&1 \
@@ -201,6 +204,18 @@ nfrc=$(python3 -c 'import json;print(len(json.load(open("/tmp/r8_crawrec.json"))
 vfc=$(python3 -c 'import json;print(json.load(open("/tmp/r8_crawrec.json"))["header"]["video_frame_count"])')
 [ "$vfc" = "$nfrc" ] || fail "craw_rec: videoFrameCount $vfc != walked $nfrc"
 ok "craw_rec records a valid CRX-class MLV ($nfrc frames, $crawsz bytes)"
+
+# armed CRaw bring-up (RE map section 37): the module must execute the decoded
+# CRawCreate wrapper + CRawResourceInit without hanging.
+BRING="$SD/ML/LOGS/CRAWREC.LOG"
+[ -f "$BRING" ] || fail "craw_rec: bring-up wrote no log"
+grep -q "bringup hook rc=" "$BRING" || fail "craw_rec: bring-up hook did not run"
+brc=$(sed -n 's/.*bringup hook rc=\(-*[0-9]*\).*/\1/p' "$BRING" | tail -1)
+[ -n "$brc" ] || fail "craw_rec: bring-up rc not parseable"
+case "$brc" in
+    -1|-2) fail "craw_rec: armed bring-up reported rc=$brc (should have executed)" ;;
+esac
+ok "craw_rec runs the armed CRaw bring-up (rc=$brc)"
 fi
 
 # the Open Gate card profile: must refuse non-ML dirs and enable exactly the probes
