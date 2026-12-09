@@ -427,6 +427,19 @@ if [ -x "$ANALYSE" ]; then
     python3 "$ANALYSE" /tmp/r8_og_e.log > /tmp/r8_og_e.out 2>&1
     grep -q "NOT TOUCHED" /tmp/r8_og_e.out || fail "analyser missed the xpan.lv=0 case"
     ok "log analyser classifies write / refusal / untouched"
+
+# The card staged for a hardware session must pair an autoexec.bin with the
+# R8_150.sym produced by the SAME build. A mismatch makes every .mo silently fail
+# to load on the camera (this exact bug broke this harness once).
+SB="$HERE/sd_card"
+BB="$HERE/ml_build_r8_150/platform/R8.150/build"
+if [ -f "$SB/autoexec.bin" ] && [ -f "$BB/autoexec.bin" ]; then
+    cmp -s "$SB/autoexec.bin" "$BB/autoexec.bin" \
+        || fail "staged sd_card/autoexec.bin is not the current platform build"
+    cmp -s "$SB/ML/MODULES/R8_150.sym" "$BB/R8_150.sym" \
+        || fail "staged sd_card/ML/MODULES/R8_150.sym does not match the staged autoexec build"
+    ok "staged SD pairs a matching autoexec.bin + R8_150.sym"
+fi
 fi
 
 rm -rf "$SD"
