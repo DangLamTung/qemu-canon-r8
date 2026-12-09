@@ -119,6 +119,7 @@ BUILT = [
     "raw_video/mlv_lite/mlv_lite.c",
     "fsgui/fsgui.c", "audiose/audiose.c", "xpan_mmu/xpan_mmu.c", "fspost/fspost.c",
     "ogprobe/ogprobe.c", "ogate/ogate.c", "batt_v/batt_v.c",
+    "craw_rec/craw_rec.c",
 ]
 
 

@@ -38,6 +38,8 @@ mkdir -p "$SD/ML/SETTINGS" "$SD/ML/LOGS"
 : > "$SD/ML/SETTINGS/OGPROBE_CRX.RUN"
 : > "$SD/ML/SETTINGS/OGPROBE_CRXDRY.RUN"
 : > "$SD/ML/SETTINGS/OGPROBE_MLV.RUN"
+: > "$SD/ML/SETTINGS/craw_rec.en"
+: > "$SD/ML/SETTINGS/CRAWREC.RUN"
 : > "$SD/ML/SETTINGS/OGATE.RUN"
 # pin the open-gate height so the assertion below cannot depend on a compiled
 # default or on any config ML may have persisted
@@ -180,6 +182,24 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$HERE/tools/crx_pack.py" ]; then
     grep -q '"raw_frame_bytes": 17203200' /tmp/r8_og_crx_stats.json \
         || fail "stats: raw frame size wrong for 3840x2560x14"
     ok "host tools/crx_pack.py stats reports compression + bandwidth for the on-camera file"
+
+# craw_rec (plan step 3 integration module): the .RUN hook must drive a real record
+# cycle through the streaming writer, and the host tool must accept that file too.
+CRAWL="$SD/ML/LOGS/CRAW_TEST.MLV"
+[ -f "$CRAWL" ] || fail "craw_rec: record cycle produced no MLV"
+crawsz=$(wc -c < "$CRAWL" | tr -d ' ')
+[ "$crawsz" -gt 60 ] || fail "craw_rec: MLV too small ($crawsz bytes)"
+[ "$(head -c4 "$CRAWL")" = "MLVI" ] || fail "craw_rec: missing MLVI magic"
+grep -q "craw_rec" "$SD/ML/LOGS/CRAWREC.LOG" 2>/dev/null || true
+python3 "$HERE/tools/crx_pack.py" dump "$CRAWL" > /tmp/r8_crawrec.json 2>&1 \
+    || fail "craw_rec: host tool cannot parse the module-written MLV"
+grep -q '"is_crx": true' /tmp/r8_crawrec.json \
+    || fail "craw_rec: videoClass missing the CRX flag"
+nfrc=$(python3 -c 'import json;print(len(json.load(open("/tmp/r8_crawrec.json"))["frames"]))')
+[ "$nfrc" -ge 1 ] || fail "craw_rec: host tool walked $nfrc frames"
+vfc=$(python3 -c 'import json;print(json.load(open("/tmp/r8_crawrec.json"))["header"]["video_frame_count"])')
+[ "$vfc" = "$nfrc" ] || fail "craw_rec: videoFrameCount $vfc != walked $nfrc"
+ok "craw_rec records a valid CRX-class MLV ($nfrc frames, $crawsz bytes)"
 fi
 
 # the Open Gate card profile: must refuse non-ML dirs and enable exactly the probes
