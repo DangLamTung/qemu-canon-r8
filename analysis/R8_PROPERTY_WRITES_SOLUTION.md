@@ -77,3 +77,44 @@ restored <x> -> read back <x>
 - QEMU: bật property writes → **ASSERT=0**, ML Menu mở full-screen, suite PASS=7/FAIL=2 (2 lỗi có sẵn).
 - **Chưa** chốt được `ACCEPTED/IGNORED` vì QEMU không có property `0x800000D8` (`orig=-1 len=0`) —
   cần 1 lần chạy trên R8 thật.
+
+---
+
+## 6. Vòng 8 — vì sao trước đây ghi property hay "nổ", và API mới
+
+### 6.1 `prop_get_prop_len()` **không hỏi Canon** — chỉ tra cache của ML
+```c
+static uint32_t prop_get_prop_len(uint32_t property)
+{
+    for (entry...) if (property_handlers[entry].property == property)
+        return property_handlers[entry].property_length;   /* 0 nếu chưa có handler / chưa nhận lần nào */
+    return 0;
+}
+```
+`property_length` được điền **khi Canon gửi property đó tới handler của ML lần đầu**. Trước lần đó,
+`prop_request_change()` cũ rơi vào nhánh `PROP_LEN(%x) = 0` → `ml_assert_handler()` + `info_led_blink()`
+→ đúng kiểu "vừa làm gì là crash/nháy LED". Tương tự, nếu truyền len sai so với Canon →
+`PROP_LEN correct:%x called:%x`.
+
+### 6.2 Mô tả property của Canon trong ROM (bằng chứng cho độ dài thật)
+Quét literal `0x800000D8` **theo 4-byte alignment** được 4 bản ghi; đáng chú ý:
+```
+0xE1DC0374: { id=0x800000D8, len=1, 0x000000FC, 0xE1D89A60 }   <-- Standby: Low res.
+0xE1DD1724: { id=0x800000D8, 0x800000EC, 0x80000004, 0x80000050 }  (danh sách id)
+0xE21D62A4: { id=0x800000D8, handler=0xE03D8DA5, 0, 0x80040099 }
+```
+⇒ `Standby: Low res.` là property **1 byte**, không phải 4 byte. Code MLV cũ gọi
+`prop_request_change(prop, &v, 4)` ⇒ **lệch độ dài** ⇒ assert. Đây là "lỗi thứ hai" che sau lỗi boot.
+
+### 6.3 API mới (đã build + test QEMU)
+```c
+int prop_write_int(unsigned property, int value);  /* hỏi độ dài trước, ghi đúng số byte */
+int prop_len_of(unsigned property);                /* cache ML, không có thì hỏi Canon 0xE085B5FA */
+int prop_write_available(void);                    /* 1 nếu CONFIG_PROP_REQUEST_CHANGE bật */
+```
+- `prop_write_int`: `canon_len = prop_len_of()` → nếu `0` thì **từ chối** (không assert, không nháy LED);
+  nếu 1/2/4 thì cắt giá trị đúng độ dài rồi ghi.
+- `prop_len_of`: ưu tiên cache ML, fallback gọi Canon `prop_get_value` @`0xE085B5FA` → biết độ dài ngay
+  cả khi Canon chưa gửi property lần nào.
+- `mlv_lite` "Standby low res" và `ogprobe` "Prop write test" đều đã chuyển sang API này và log
+  `canon_len` để lần chạy trên máy thật là kết luận được ngay.
