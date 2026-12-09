@@ -144,6 +144,50 @@ def dump_mlv(path):
     return out
 
 
+CARD_CLASSES = [
+    ("UHS-I 45 MB/s", 45.0),
+    ("UHS-II V60 60 MB/s", 60.0),
+    ("UHS-II V90 90 MB/s", 90.0),
+    ("UHS-II V90 250 MB/s", 250.0),
+]
+
+
+def mlv_stats(path, width, height, bit_depth):
+    """Compression/bandwidth report for a packed CRX MLV.
+
+    Answers the three questions of analysis/R8_CRAW_VIDEO_PLAN.md section 6.3:
+    real per-frame compressed size, real compression ratio, and whether the
+    resulting stream fits a given SD write speed at the file's fps.
+    """
+    d = dump_mlv(path)
+    if not d["frames"]:
+        raise SystemExit(f"{path}: no VIDF frames")
+    raw_bytes = (width * height * bit_depth + 7) // 8
+    sizes = [f["payload_bytes"] for f in d["frames"]]
+    total = sum(sizes)
+    fps = d["header"]["fps"][0] / max(1, d["header"]["fps"][1])
+    mean = total / len(sizes)
+    mb = 1024.0 * 1024.0
+    stream_mb_s = mean * fps / mb
+    rep = {
+        "path": path,
+        "frames": len(sizes),
+        "geometry": f"{width}x{height} @{bit_depth} bit",
+        "raw_frame_bytes": raw_bytes,
+        "raw_frame_MB": round(raw_bytes / mb, 3),
+        "payload_min": min(sizes),
+        "payload_max": max(sizes),
+        "payload_mean_bytes": round(mean, 1),
+        "payload_mean_MB": round(mean / mb, 3),
+        "compression_ratio": round(raw_bytes / mean, 2) if mean else 0,
+        "fps": round(fps, 3),
+        "stream_MB_s": round(stream_mb_s, 2),
+        "fits": {name: (stream_mb_s <= limit) for name, limit in CARD_CLASSES},
+        "crx_flag": bool(d["header"]["is_crx"]),
+    }
+    return rep
+
+
 def _synthetic_crx_frame(idx, width, height, bit_depth):
     """A fake but structurally correct CRX unit: 0x80 main + 0x600 sub + payload.
 
@@ -204,6 +248,18 @@ def selftest():
         for name, cond in checks:
             print(f"  [{'PASS' if cond else 'FAIL'}] {name}")
             ok = ok and cond
+
+        st = mlv_stats(p, 3840, 2560, 14)
+        stats_checks = [
+            ("stats frames", st["frames"] == 5),
+            ("stats raw frame", st["raw_frame_bytes"] == (3840 * 2560 * 14 + 7) // 8),
+            ("stats crx flag", st["crx_flag"] is True),
+            ("stats ratio > 1", st["compression_ratio"] > 1),
+            ("stats fps", st["fps"] == 25.0),
+        ]
+        for name, cond in stats_checks:
+            print(f"  [{'PASS' if cond else 'FAIL'}] {name}")
+            ok = ok and cond
     print("SELFTEST", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
@@ -227,6 +283,12 @@ def main(argv):
     d = sub.add_parser("dump")
     d.add_argument("inp")
 
+    s = sub.add_parser("stats", help="compression + bandwidth report for a CRX MLV")
+    s.add_argument("inp")
+    s.add_argument("--width", type=int, required=True)
+    s.add_argument("--height", type=int, required=True)
+    s.add_argument("--bit-depth", type=int, default=14)
+
     sub.add_parser("selftest")
 
     a = ap.parse_args(argv)
@@ -247,6 +309,10 @@ def main(argv):
     if a.cmd == "dump":
         import json
         print(json.dumps(dump_mlv(a.inp), indent=2))
+        return 0
+    if a.cmd == "stats":
+        import json
+        print(json.dumps(mlv_stats(a.inp, a.width, a.height, a.bit_depth), indent=2))
         return 0
     return 2
 
