@@ -1120,3 +1120,43 @@ Tự dựng CRaw từ đầu trong task module ML đòi **tái tạo cả ngữ 
 - Ưu tiên 2 — chạy lời gọi bên trong task Canon (hook vào task/lock phù hợp) — chưa làm.
 
 `craw_rec.arm` giữ **2** (mode an toàn) làm mặc định cho test.
+
+---
+
+## 41. HIỆU CHỈNH: bản đồ BL cũ có **dương tính giả** — đã sửa và xác nhận lại
+
+### 41.1 Lỗi phương pháp
+
+Bản đồ `bl_callers` dùng cho các mục §28–§40 quét ROM **từng 2 byte** và không nhảy qua
+cặp halfword của lệnh BL. Hệ quả: **halfword thứ hai của một BL** (`xxxx 1111 xxxx xxxx`)
+cũng khớp mẫu `0xF000/F800` và bị giải mã như một BL mới → sinh caller giả.
+
+Bản đồ mới (dùng từ đây) **nhảy 4 byte sau mỗi BL**: 116 839 target (bản cũ: 144 217).
+Các kết luận dưới đây đã tính lại bằng bản đồ đúng.
+
+### 41.2 Kết quả ĐÚNG: code movie gọi CRaw ở **113 điểm** — nhưng chỉ là helper đổi endian/bộ nhớ
+
+| Nhóm hàm CRaw được code movie gọi | Vai trò (disassembly) |
+|---|---|
+| `0xE089FB5C` (20 lần) | đọc 8 byte → ghép thành 2 word **big-endian** (byte swap) |
+| `0xE089F8A4` (17 lần) | `rev` 32-bit + ghi ra: **đổi endian** khi đọc header |
+| `0xE089F4C2 / F434 / F55E / F606 / F6AE / F7FC / F854 / F8A4 / F958 / FA38 / FA8A / FAC0 / FAE2 / FB1A / FB5C` | nhóm helper **byte-order / đọc-ghi metadata** |
+| `0xE0887146 / 0xE0887BC4 / 0xE0887C68…CD0 / 0xE089AB48 / 0xE089AAFE / 0xE089AABE / 0xE089ACAC / 0xE089ADE2` | accessor bảng trạng thái nhỏ |
+
+### 41.3 Sửa lại kết luận quan trọng
+
+- ❌ **SAI** (nếu đọc theo bản đồ cũ): "code movie gọi hàm CRaw có dùng ctx `*(0x2BEC4)`" —
+  đó là **dương tính giả**: `0xE088FED6` nằm giữa lệnh BL tại `0xE05F0D96`.
+- ✅ **ĐÚNG**: hàm dùng ctx `*(0x2BEC4)` là `0xE088FE5E` — **0 caller trong toàn ROM**.
+  Vậy đường encode dựa trên ctx **không được gọi từ code movie**.
+- ✅ Code movie **không** gọi AlgsMgr (`0xE05E2xxx`): **0 điểm**.
+- ✅ Chuỗi init CRaw `0xE088273C ← 0xE05E2222` chỉ từ **AlgsMgr init** (đường ảnh tĩnh).
+
+⇒ Kết luận §36.5 **vẫn đứng vững và mạnh hơn**: **không có bằng chứng tĩnh nào cho thấy ctx
+CRaw được khởi tạo ở Movie LiveView.** Điều này củng cố việc phải đo `*(0x2BEC4)` trên máy
+thật trước khi chọn hướng (a) hay (b) của §40.4.
+
+### 41.4 Ghi chú
+Các mục §28–§40 vẫn đúng về **địa chỉ, offset, assert và thứ tự gọi** (chúng đến từ
+disassembly trực tiếp, không phải từ bản đồ caller). Chỉ các **suy luận "ai gọi ai"** cần
+đọc lại theo §41.
