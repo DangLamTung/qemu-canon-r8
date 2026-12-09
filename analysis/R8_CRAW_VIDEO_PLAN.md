@@ -81,8 +81,20 @@ Cắm thẻ lại để đọc `ML/LOGS/OGPROBE.LOG`. Log cho biết:
 - hình học tile (`+0x1BA/+0x1BB/+0x1BC/+0x19C/+0x1C4`) của một `id` mode 1;
 - MMIO `0xD2721000/08/1C` khi rảnh → biết có phải tự bật power/clock hay không.
 
-### ⏳ Bước 3 — Streaming + container: chưa bắt đầu (phụ thuộc Bước 2)
-### ⏳ Bước 4 — Ghép Open Gate: chưa bắt đầu (phụ thuộc Bước 3)
+### 🟡 Bước 3 — Container: PHẦN KHÔNG CẦN MÁY ẢNH ĐÃ XONG
+Writer MLV+CRX đã chạy và được kiểm chứng **hai chiều** ngay trong regression test QEMU:
+
+- `ogprobe.mo` → menu **`Debug → CRX MLV writer selftest`** (và hook `OGPROBE_MLV.RUN`)
+  ghi `ML/LOGS/CRX_MLV_T.MLV` = `60 + 3 × 2720 = 8220 B`, `videoClass = RAW(1)|CRX(0x10)`,
+  mỗi `VIDF` mang 1 CRX unit `MainHeader 0x80 + SubHeader 0x600 + 1024 B tile`.
+- `tools/crx_pack.py dump` trên host đọc lại đúng **3 frame**, `is_crx: true`,
+  `video_class: 17`, **không còn block lạ** — cả hai phía không thể lệch nhau mà không
+  làm test đỏ.
+- Bug thật đã bị bắt bởi chính cross-check: `blockSize` của `VIDF` phải là **kích thước
+  tổng gồm cả 16-byte block header** (giống `MLVI` = 60 = 16 + 44), không phải trừ đi.
+- Còn lại của Bước 3 (sau khi có Bước 2): thay tile payload giả bằng bitstream CRaw thật
+  và stream liên tục ra thẻ.
+### ⏳ Bước 4 — Ghép Open Gate: chưa bắt đầu (phụ thuộc Bước 2)
 
 ### Ghi chú kỹ thuật đã kiểm chứng thêm
 - `IMG_2068.CR3` (mẫu ngoài repo) xác nhận container `.CR3` = ISO-BMFF: `moov` + `uuid`
