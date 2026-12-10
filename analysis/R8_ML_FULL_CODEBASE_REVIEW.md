@@ -573,14 +573,14 @@ trường version/hash trong file .sym và so với core lúc nạp (rẻ, chặ
 
 ---
 
-## 10. Tổng hợp phần 1
+## 10. Tổng hợp (cập nhật đến vòng 3)
 
 | # | Mức | Vấn đề |
 |---|---|---|
 | 1 | **A** | Frame sync là timer giả 2 ms, không phải frame cảm biến; giải pháp thật (poll `SensorDriverState` từ task) đã có nhưng bị tắt |
 | 2 | **A** | Comment MMU/SGI nói "BLOCKER, đừng bật" nhưng code đã bật, và lý do nêu ra sai về mặt code |
 | 3 | **A** | 11 hàm EDMAC rỗng trong core — bẫy im lặng cho mọi module |
-| 4 | **B** | Boot bị đốt ~3.5 s bằng `msleep` cố định thay vì chờ điều kiện |
+| 4 | **B** | Boot bị đốt **~4.3 s** bằng `msleep` cố định thay vì chờ điều kiện |
 | 5 | **B** | Hình học `vram_lv` copy từ R5, tự ghi "false" |
 | 6 | **B** | `prop_len_of()` không bao giờ trả quá 4 |
 | 7 | **B** | Property system 3 tầng chặn chồng nhau, khó suy luận |
