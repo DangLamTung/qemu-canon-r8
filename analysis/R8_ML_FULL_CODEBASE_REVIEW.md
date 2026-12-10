@@ -402,6 +402,57 @@ Quét ra **16 chỗ** gọi 11 hàm EDMAC rỗng:
 - `mlv_lite` có 41 `ASSERT` nhưng đó là code MLV chuẩn; vấn đề nằm ở §8b (ASSERT không
   halt), không phải số lượng.
 
+## 8j. 🔴 A — Ba file kể **ba câu chuyện khác nhau** về cùng một subsystem vsync/MMU
+
+Đây là phát hiện về "sự thật bị phân mảnh" — đọc riêng từng file thì mỗi file đều có vẻ
+hợp lý, đọc cùng lúc thì mâu thuẫn.
+
+**Câu chuyện 1** — `platform/R8.150/internals.h:24-26`:
+```c
+/** state object hooks: LiveView vsync from SensorDriverState (wait_lv_frames etc.),
+ *  see platform/R8.140/include/platform/state-object.h */
+#define CONFIG_STATE_OBJECT_HOOKS
+```
+→ nói **hooks ĐANG BẬT**, vsync lấy từ `SensorDriverState`. (Và trỏ sai đường dẫn
+`R8.140` thay vì `R8.150`.)
+
+**Câu chuyện 2** — `platform/R8.150/include/platform/state-object.h:33-37`:
+```c
+/* Temporarily disabled on R8 1.5.0: spying SENSOR_DRIVER_STATE inside INT-10h
+ * triggered Canon ASSERT: nullptr at Prima::SensorDriverState.c:2858 ... */
+// #define SENSOR_DRIVER_STATE (*(struct state_object **)0x16030)
+```
+→ nói **hooks BỊ TẮT** vì assert.
+
+**Câu chuyện 3** — `src/state-object.c:129-130`:
+```c
+/* R8 has no SensorDriverState spy yet; tick CBR_VSYNC / wait_lv_frames from
+ * a dedicated task, using the frame period reported by fps_get_current_x1000(). */
+```
+→ nói **không có spy**, dùng timer giả.
+
+**Kết quả thực tế của code:** `CONFIG_STATE_OBJECT_HOOKS` bật ⇒ khối hook **được biên dịch**;
+nhưng `SENSOR_DRIVER_STATE` không tồn tại ⇒ `state-object.c:380-385` không được biên dịch ⇒
+không có spy nào được cài. Nên hành vi đúng là câu chuyện 3, còn câu chuyện 1 là **macro
+gây hiểu nhầm**.
+
+### Nguy hiểm tiềm ẩn: busy-wait không giới hạn
+`src/state-object.c:384`:
+```c
+while (!SENSOR_DRIVER_STATE) msleep(50);
+stateobj_start_spy(SENSOR_DRIVER_STATE, stateobj_lv_spy);
+```
+Nếu ai đó "sửa" bằng cách bật lại `SENSOR_DRIVER_STATE` (đúng như comment gợi ý), và object
+không xuất hiện (mode không phải LV, hoặc địa chỉ 0x16030 sai trên fw khác), thì **tiến
+trình init treo vĩnh viễn** ở vòng `while` này. Không có timeout.
+
+### Đề xuất
+1. `#undef CONFIG_STATE_OBJECT_HOOKS` cho R8 (hoặc thêm nhánh R8 thật), để macro không
+   hứa điều code không làm.
+2. Sửa đường dẫn `R8.140` → `R8.150`.
+3. Thêm timeout cho vòng `while (!SENSOR_DRIVER_STATE)`.
+4. Viết **một** chỗ duy nhất mô tả trạng thái vsync của R8 (hiện đang nằm rải ở 3 file).
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -439,6 +490,7 @@ Quét ra **16 chỗ** gọi 11 hàm EDMAC rỗng:
 | 13 | **B** | `menu.c` tắt hết điều kiện tự đóng ML Menu trên R8 |
 | 14 | **A** | `craw_rec` (staged) dùng `%p` — log in ra `p` thay vì địa chỉ |
 | 15 | **A** | EDMAC rỗng bị gọi ở **16 chỗ / 4 module**, không chỉ `silent` |
+| 16 | **A** | 3 file kể 3 câu chuyện khác nhau về vsync/MMU; `CONFIG_STATE_OBJECT_HOOKS` bật nhưng hook không tồn tại; busy-wait không timeout |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
