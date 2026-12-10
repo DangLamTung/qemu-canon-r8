@@ -251,3 +251,52 @@ python3 scripts/clog2_make.py --export-post tools/lut/post
 
 Đã verify: `linear→CLog2` sai số **0.0002** code value; `CLog3→CLog2` sai số **0.098**
 code value ngoài vùng clamp (dưới CLog3 black thì output = 0, đúng).
+
+---
+
+## 9. ĐÍNH CHÍNH (quan trọng): CLog2 phải nằm ở **LUT tone 1D 512 entry**, không phải cube 25³
+
+Khi làm mục này mình đã bỏ qua chính tài liệu cũ `analysis/CLOG3_LUT_APPLY.md`. Tài liệu đó
+đã chứng minh xong kiến trúc **hai tầng** từ trước:
+
+```
+develop (BlockAffineLayer 0xE01AE832)
+  ├─► Lucky 3D cube 25³ (3 biến thể)      ← MÀU        (15625 word × 4 B, FIFO ctx+0x68)
+  └─► LesserLucky 1D LUT 512 × 4 B        ← TONE/GAMMA (3 kênh, stream vào thanh ghi)
+```
+
+- **Round 4 §4** và **Round 11 §1**: `0xE020E462` gọi `0xE0840C5C(1, ptr, channel)` **3 lần**
+  (`cmp r7,#3`), với `ptr = [ctx+0xAC]`; bên trong `0xE0840C5C` là vòng **512 entry**
+  (`mov.w r8,#512`), mỗi entry 4 byte (1 byte/kênh), `str r0,[r5,#0]` → ghi thanh ghi.
+- **Round 12 §3**: PostDev (`0xE017DE9C`) nhận `CanonLogGamma ∈ {2,3}` nhưng **cả hai map về
+  cùng mã 5** ⇒ ép `CanonLogGamma = 2` **không** tạo ra CLog2.
+- **Round 12 §3**: convert CLog3→CLog2 ở post có sai số lớn nhất **0.1473 stop** (tại code 129).
+
+### Vì sao điều này làm thay đổi cách làm
+
+Curve log là **tone**, nên chỗ đúng là **LUT 1D 512 entry**, không phải cube màu 25³. Số đo
+độ chính xác xác nhận rõ:
+
+| Độ phân giải LUT | Sai số lớn nhất của curve CLog3→CLog2 (10-bit code value) |
+|---|---|
+| **25 điểm** (cube 3D trong máy — cách mình đã làm) | **14 – 23** |
+| **512 điểm** (LUT tone 1D trong máy — cách đúng) | **0.98** |
+| 1024 điểm | 0.00 |
+| 4096 điểm (bản post) | 0.098 |
+
+⇒ Bản đã bake vào cube 3D (mục 3–4 ở trên) **không sai về công thức** nhưng **sai về tầng**:
+nó nhét curve tone vào lưới 25 điểm nên sai tới ~14–23 code value ở shadow. Cách đúng là
+**patch LUT tone 1D 512 entry**, sai số dưới 1 code value, và rẻ hơn (2 KB/kênh so với
+62.5 KB/cube).
+
+### Việc cần làm để sửa cho đúng
+
+1. Dump `[ctx+0xAC]` lúc chạy (ogprobe đã có đường đọc context) để biết bảng 512 entry nằm
+   ở **ROM hay RAM**, và 3 kênh dùng chung hay riêng pointer.
+2. Nếu là pointer runtime → patch con trỏ (cùng kỹ thuật đã dùng cho cube) trỏ vào bảng
+   512×4 B của ta trong RAM; nếu bảng nằm trong RAM → ghi đè trực tiếp.
+3. Sinh bảng 512 entry bằng `clog2_make.py` (thêm hàm xuất theo format 1 byte/kênh).
+4. Giữ cube 25³ cho phần **màu**; chỉ dùng cube cho look sáng tạo như `look.lut` hiện tại.
+
+Các file post (`tools/lut/post/*.cube`, 4096 điểm) **vẫn đúng** và vẫn là đường chính xác
+nhất khi hậu kỳ từ RAW.
