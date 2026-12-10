@@ -849,6 +849,58 @@ pic_view silent xpan_mmu`
 | Bị §6 (EDMAC rỗng) | **`silent`** (lossless DNG) |
 | Chỉ rà cơ học, chưa rà ngữ nghĩa sâu | `file_man`, `fsgui`, `fspost`, `mlv_play`, `mmutest`, `lua` |
 
+## 8z. 🟡 B — `raw_lv_get_resolution()`: có `pitch` nhưng **không đối chiếu** với width/height
+
+`src/raw.c:797-806` (nhánh `CONFIG_DIGIC_X`):
+```c
+uint32_t pitch = raw_lv_edmac->xb & 0x3FFFE;        /* field widths: see struct edmac_mmio */
+if (!pitch) return 0;
+
+*width  = RAW_LV_WIDTH;      /* = *(int *)(RAW_LV_IMGC_STATE + 0x58), đọc live từ Canon */
+*height = MAX((raw_lv_edmac->yn & 0xFFFF) + 1, (raw_lv_edmac->yb & 0x7FFF) + 1);
+```
+
+BC thu thập từ hai nguồn **khác nhau**: width từ state của Mem1WritePath, height từ register
+EDMAC. `pitch` (byte/dòng) được tính ra nhưng **chỉ dùng để kiểm `!= 0`** — không hề đối
+chiếu `pitch == width × bpp / 8`.
+
+Hệ quả: nếu một trong hai nguồn còn **giá trị của mode trước** (R8 có 3 readout: 2064x688,
+6192x3496, 2064x1168, đổi theo video mode/zoom/standby), cặp (width, height) có thể **lệch
+mode** mà vẫn trả về "thành công":
+
+- `MAX(yn, yb)` chọn giá trị **lớn hơn** — nếu `yb` còn số của 6192x4120 trong khi đang ở
+  2064x688 thì height = 4120 (sai) và không có cảnh báo.
+- Không có kiểm tra `pitch` (bội số 16 byte, `pitch == width*bpp/8`).
+
+Đề xuất (rẻ): thêm một dòng kiểm
+```c
+if (pitch != (uint32_t)(RAW_LV_WIDTH * raw_lv_bpp() / 8)) return 0;   /* lệch mode -> chờ frame sau */
+```
+Vì `raw_lv_get_resolution()` đã được thiết kế để "return failure and wait for the next call"
+ở chỗ khác (`:1327`), trả 0 ở đây là pattern có sẵn trong code.
+
+## 9aa. 🟢 Đã kiểm: packing LE14 đúng về mặt toán học
+
+`src/raw.h:104-111` — bitstream 14-bit LSB-first, 8 pixel trong 7 word LE. Kiểm từng pixel:
+
+| Pixel | Bit range | Macro | Kết quả |
+|---|---|---|---|
+| 0 | 0..13 | `w0 & 0x3FFF` | ✓ |
+| 1 | 14..27 | `(w0>>14) \| (w1<<2)` | ✓ (2+12 bit) |
+| 2 | 28..41 | `(w1>>12) \| (w2<<4)` | ✓ (4+10 bit) |
+| 3 | 42..55 | `(w2>>10) \| (w3<<6)` | ✓ (6+8 bit) |
+| 4 | 56..69 | `(w3>>8) \| (w4<<8)` | ✓ (8+6 bit) |
+| 5 | 70..83 | `(w4>>6) \| (w5<<10)` | ✓ (10+4 bit) |
+| 6 | 84..97 | `(w5>>4) \| (w6<<12)` | ✓ (12+2 bit) |
+| 7 | 98..111 | `w6>>2` | ✓ (14 bit) |
+
+112 bit = 7 word = 14 byte cho 8 pixel ⇒ đúng alignment mà EDMAC và `struct raw_pixblock`
+yêu cầu. Không có lỗi mask/shift.
+
+Điều đáng ghi nhận: đây là chỗ duy nhất trong port mà format dữ liệu phần cứng được mô tả
+chính xác tới từng bit và **kiểm được bằng giấy bút**. Các module đọc raw (`mlv_lite`,
+`mlv_play`, `silent`) đều dùng `raw_pixblock_get()` nên chỉ cần đúng ở đây là đúng hết.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -858,7 +910,7 @@ pic_view silent xpan_mmu`
 | `src/gui.c`, `src/menu.c`, `src/zebra.c` | **đã rà** (vòng này) |
 | `src/afma.c` | **đã rà** (vòng này — tìm ra lỗi ghi đè) |
 | `src/lens.c` (tất cả 11 block) | **đã rà hết** (vòng này) |
-| `src/raw.c` (chi tiết) | **chưa** |
+| `src/raw.c` (readout, packing, resolution) | **đã rà** (vòng này) |
 | Quét cơ học 44 module (bảng lớp lỗi) | **đã làm** (vòng này) |
 | Rà **ngữ nghĩa** từng module còn lại (17 module staged + module phụ) | **chưa** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
@@ -904,6 +956,7 @@ pic_view silent xpan_mmu`
 | 28 | **A** | `lv-img-engio.c` "Digic register editor" **im lặng không ghi được** trên R8 (nạn nhân thật của §8l) |
 | 29 | **C** | `lens.c`: `get_bv`/`get_ae_state` sentinel mơ hồ; `:2573` bỏ qua `dx > 0` |
 | 30 | **A** | **`autoexpo`(9), `adv_int`(3), `ettr`(2) chết mặc định**; **`dot_tune`(12) bị lỗi AFMA** — đã đối chiếu 25 module staged |
+| 31 | **B** | `raw_lv_get_resolution()`: width/height lấy từ 2 nguồn khác nhau, **không đối chiếu `pitch`** ⇒ có thể lệch mode mà vẫn "thành công" |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
