@@ -453,6 +453,45 @@ trình init treo vĩnh viễn** ở vòng `while` này. Không có timeout.
 3. Thêm timeout cho vòng `while (!SENSOR_DRIVER_STATE)`.
 4. Viết **một** chỗ duy nhất mô tả trạng thái vsync của R8 (hiện đang nằm rải ở 3 file).
 
+## 8k. 🟡 B — Mẫu thiết kế "hằng số làm path thành vô hại + ghi WRONG"
+
+Port này xử lý mọi giá trị chưa biết bằng cùng một cách: **đặt một hằng số khiến nhánh code
+thành vô hại, rồi ghi `// WRONG!`**. Ví dụ trong `consts.h`:
+
+| Dòng | Hằng | Comment |
+|---|---|---|
+| `:216` | `HALFSHUTTER_PRESSED 0` | `/* WRONG! */` |
+| `:237` | `IMGPLAY_ZOOM_LEVEL_ADDR (0x2CBC)` | `//wrong` |
+| `:241` | `FOCUS_CONFIRMATION 0` | `// wrong, but safe, no focus lock` |
+| `:243` | `LV_BOTTOM_BAR_DISPLAYED 0x0` | `// wrong, fake bool` |
+| `:267` | `MVR_BUFFER_USAGE 70` | `/* obviously wrong, don't try and record video` |
+| `consts.h:244` | cả block | `// this block all copied from 50D, and probably wrong` |
+| `gui.h:4` | bảng nút | `/* Copied from R5, no idea if it correct */` |
+
+**Tổng: 141 dòng trong `platform/R8.150/` mang marker "chưa thật sự biết"** (`WRONG`, `fake`,
+`guess`, `no idea`, `not sure`, `TODO`).
+
+### Ví dụ cụ thể gây hệ quả: `HALFSHUTTER_PRESSED = 0`
+
+Được dùng ở:
+- `movtweaks.c:173,181,183,188` — logic "khi nửa cò" … `if (HALFSHUTTER_PRESSED)` **không
+  bao giờ đúng** ⇒ tính năng không bao giờ chạy; `while (HALFSHUTTER_PRESSED) msleep(50)`
+  thoát ngay.
+- `menu.c:5684` — `if (DISPLAY_IS_ON && !HALFSHUTTER_PRESSED)` **luôn đúng**.
+- `hdr.c:229` — `if (!HALFSHUTTER_PRESSED)` **luôn đúng**.
+- `tweaks.c:782`.
+
+Nghĩa là một **trạng thái input cốt lõi** bị đóng băng ở "chưa bao giờ nhấn". Một số chỗ
+vẫn hoạt động vì GUI event `BGMT_PRESS_HALFSHUTTER (0x9F)` vẫn tới — nhưng bất kỳ code nào
+đọc trực tiếp `HALFSHUTTER_PRESSED` đều nhận giá trị sai.
+
+### Đánh giá design
+Chiến lược này **đúng về mặt an toàn** (không ghi bậy vào phần cứng chưa hiểu) nhưng có hai
+cái giá:
+1. **Không phân biệt được "tính năng tắt" và "tính năng hỏng"** — người dùng thấy im lặng.
+2. **Không có danh sách tổng hợp**. 141 marker rải rác khắp nơi; không ai biết còn bao nhiêu
+   chỗ chưa thật. Nên có một file `KNOWN_UNKNOWNS.md` liệt kê từng cái + mức ảnh hưởng.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -491,6 +530,7 @@ trình init treo vĩnh viễn** ở vòng `while` này. Không có timeout.
 | 14 | **A** | `craw_rec` (staged) dùng `%p` — log in ra `p` thay vì địa chỉ |
 | 15 | **A** | EDMAC rỗng bị gọi ở **16 chỗ / 4 module**, không chỉ `silent` |
 | 16 | **A** | 3 file kể 3 câu chuyện khác nhau về vsync/MMU; `CONFIG_STATE_OBJECT_HOOKS` bật nhưng hook không tồn tại; busy-wait không timeout |
+| 17 | **B** | Mẫu "hằng số vô hại + WRONG": **141 dòng** trong platform layer; `HALFSHUTTER_PRESSED=0` làm 5 chỗ logic sai |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
