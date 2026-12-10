@@ -121,6 +121,22 @@ menu availability and an inert override that reports success**. Either implement
 getter from Canon's CFn data (`GetCFnData(0, n)` exists on R8 per the file's own comment),
 or make the dependency checks treat "unknown" explicitly instead of encoding it as 0.
 
+### Blast radius on the staged modules
+
+Every `.mo` staged on the card was grepped for the symbols behind S1-1/S1-2/S1-3/S3-9
+(`MVR_*`, the eleven EDMAC entry points, the two `cfn_*` AF-button calls, the five
+diagonal/UDLR button codes). Result:
+
+| Module | Affected by |
+|---|---|
+| `silent` | **S1-1** (`SetEDmac` in `lossless.c:390`) |
+| `mlv_lite`, `mlv_play`, `mlv_snd`, `mlv_rec` (under `modules/raw_video/`) | none |
+| `adv_int`, `audiose`, `autoexpo`, `batt_v`, `bench`, `bulb_nd`, `craw_rec`, `deflick`, `dot_tune`, `ettr`, `file_man`, `fsgui`, `fspost`, `img_name`, `lua`, `lvlut`, `mmutest`, `mvtest`, `ogate`, `ogprobe`, `pic_view`, `xpan_mmu` | none |
+
+So of the 25 shipped modules, **exactly one** (`silent`) reaches a known-broken binding.
+S1-2, S1-3 and S3-9 live in the **core** (`src/`), not in modules, which is why they hit
+every user regardless of which modules are enabled.
+
 ## S2-1. `features.h` states the opposite of what the code does (SGI / MMU remap)
 
 `platform/R8.150/features.h:36-45`:
@@ -407,6 +423,11 @@ regression when free memory drops after debugging.
   all three declared getters are defined, and `FPS_REGISTER_A 0xD2408198` /
   `+4 = 0xD240819C` match the sensor line-time registers the Open Gate work already
   touches, so the fps-override backend reads the right words.
+- **The boot breakpoints in `consts.h:9-18` are accurate.** `BR_BR_CSTART 0xe01000b0`
+  really is `ldr r0,[pc,#56]; orr r0,#1; bx r0` - an *indirect* branch, exactly as the
+  comment says (hence "we must patch"), and `BR_BZERO32 0xe010013c` really is
+  `bl 0xe086c6c0`, which is the same `bzero32` bound in `stubs.S:39`. The boot-patching
+  table therefore points at the instructions it claims to.
 - **`platform/R8.150/afma.h` + `afma-dx.c` are accurate.** I re-disassembled the two
   claimed entry points and the literal pool: `0xE0826776` really is
   `push {r4,lr}; cbz r0; ldr r4,=0x15130; movs r2,#17; ldr r0,[r4,#4]; adds r0,#0x98;
