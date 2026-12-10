@@ -145,3 +145,43 @@ Readout 3:2 = 18.28 ms > 16.67 ms. Không có cách nào bù.
 
 > Mọi con số ở trên lấy từ ROM (`gang100.bin`) và code `ogate.c`; **chưa có lượt máy nào**
 > cho 50p. Các kết luận về "khả năng" là suy luận từ ngân sách thời gian, không phải quan sát.
+
+---
+
+## 7. "Vì sao Canon chạy được 4K60 mà timing ghi 18 ms?" — không mâu thuẫn
+
+Đây là chỗ dễ nhầm nhất, và câu trả lời nằm ở **số dòng readout**, không phải fps.
+
+Đọc 3 cặp `(T2, T6)` từ bảng timing trong ROM (`0xE138D5xx` / `0xE138DFxx`):
+
+| Mode | T2 (số dòng đọc) | T6 (thời gian) | **µs/dòng** | Trần fps |
+|---|---|---|---|---|
+| `col13` native — 4K 30p của Canon | 1174 | 11 686 µs | 9.95 | 85.6 |
+| `row12` — Photo 3:2 LV (**full sensor**) | **2068** | 18 281 µs | 8.84 | **54.7** |
+| `row6` — HFR 50/60p (**crop**) | **1060** | 10 843 µs | 10.23 | 92.2 |
+| `row6` patched 60p | 1120 | 13 000 µs | 11.61 | 76.9 |
+| `row6` patched 50p | 1240 | 13 000 µs | 10.48 | 76.9 |
+
+⇒ **T6 ≈ số dòng × ~9.5 µs.** Line rate gần như **hằng số**; thời gian readout chỉ phụ thuộc
+**đọc bao nhiêu dòng**.
+
+Vậy:
+
+- **4K60 của Canon đọc ~1060 dòng** (crop: bỏ phần trên/dưới cảm biến) → **10.8 ms** ⇒ thừa
+  chỗ trong frame 16.67 ms ⇒ chạy 60p được.
+- **Open Gate đọc 2068 dòng** (toàn bộ chiều cao 3:2, binning 2×2 của 4000 dòng) →
+  **18.3 ms** ⇒ 60p (16.67 ms) **không thể**, 50p (20 ms) **vừa đủ**.
+
+### Ngân sách dòng ở line-rate ~9.5 µs
+
+| fps | Frame | Số dòng đọc được tối đa |
+|---|---|---|
+| 60p | 16 667 µs | **~1754 dòng** ⟵ OG cần 2068 ⇒ **thiếu 314 dòng** |
+| 50p | 20 000 µs | **~2105 dòng** ⟵ OG cần 2068 ⇒ **vừa đủ, dư 37 dòng (~1.7 ms)** |
+
+**Kết luận:** con số 18.28 ms **chỉ đúng cho readout full-sensor 3:2** (2068 dòng). Nó không
+mâu thuẫn với 4K60, vì 4K60 không đọc full sensor. Đây cũng chính là lý do Canon chỉ làm
+50/60p ở dòng `row6` (1060 dòng) chứ không làm ở `row12` (2068 dòng).
+
+Và nó cho thấy mức độ sát sao của OG 50p: **dư đúng 37 dòng (~1.7 ms)** — mọi overhead
+(blanking, exposure, INT) đều phải nằm trong đó.
