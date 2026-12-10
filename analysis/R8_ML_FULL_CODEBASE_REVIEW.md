@@ -1,0 +1,240 @@
+# Review toàn bộ codebase ML R8 — phần 1: kiến trúc & design choice
+
+Phạm vi: toàn bộ cây `ml_build_r8_150` (ML port cho Canon EOS R8 1.5.0), **trừ QEMU**.
+Bản này là **phần 1** của review liên tục; phần chưa làm được liệt kê ở §9 để các vòng sau
+đi tiếp, không tuyên bố "đã review hết" khi chưa xong.
+
+Mọi kết luận dưới đây đều kèm `file:line` hoặc trích code. Không có nhận định nào dựa
+vào cảm giác về code.
+
+Quy ước mức độ: **A** = sai/nguy hiểm có thật · **B** = design choice đáng chất vấn ·
+**C** = chi tiết nhỏ / tài liệu lệch.
+
+---
+
+## 1. Kiến trúc tổng thể: port này khác các port ML khác ở đâu
+
+ML truyền thống chạy trên 3 trụ:
+1. **state object / interrupt hook** để bắt từng frame (`stateobj_lv_spy`);
+2. **EDMAC API** để chuyển dữ liệu thô;
+3. **patch ROM** để đổi hành vi Canon.
+
+Port R8 đã bỏ trụ 1 và trụ 2, giữ trụ 3:
+
+| Trụ | Các port khác | **R8** | Hệ quả |
+|---|---|---|---|
+| Frame sync | hook state object trong interrupt | **timer 2 ms giả lập vsync** (§2) | timing là xấp xỉ, không phải frame thật |
+| EDMAC | `SetEDmac`/`StartEDmac` thật | **11 hàm rỗng** (`function_overrides.c`) | mọi module dùng EDMAC đều im lặng không làm gì (§6) |
+| ROM patch | `mmu_patches.h` có bảng | **cả 4 bảng rỗng** (`mmu_patches.h`) | không có hook ROM lúc boot; `ogate` tự patch runtime |
+
+Đây là **lựa chọn kiến trúc có chủ ý**, và nó giải thích phần lớn hành vi của port: overlay
+chạy được (không cần frame thật), nhưng recording/encoder cần timing thật thì phải làm
+đường riêng.
+
+---
+
+## 2. 🔴 A — Frame sync của R8 là **timer giả**, không phải frame thật
+
+Đây là phát hiện quan trọng nhất của phần này.
+
+`src/state-object.c:129-201`:
+
+```c
+/* R8 has no SensorDriverState spy yet; tick CBR_VSYNC / wait_lv_frames from
+ * a dedicated task, using the frame period reported by fps_get_current_x1000(). */
+static void ml_lv_tick_task(void *unused)
+{
+    while (ml_lv_tick_running) { ml_lv_vsync_tick_if_due(); msleep(2); }
+}
+```
+```c
+    uint32_t period_us = (uint32_t)(1000000000ULL / (uint32_t)fps);
+    if (acc_us >= period_us) { acc_us -= period_us; vsync_func(); }
+```
+
+Nghĩa là: **không có nguồn vsync thật**. Một task thức mỗi **2 ms** (500 lần/giây) rồi tự
+tính "đã đủ 1 frame chưa" từ `fps`. `vsync_func()` — nơi mọi thứ ML treo vào: global draw,
+histogram, zebra, `mlv_lite`'s `raw_rec_vsync_cbr`, `wait_lv_frames()` — chạy theo đồng hồ,
+không theo cảm biến.
+
+### Vì sao đây là vấn đề, không chỉ là "hơi lệch"
+
+1. **Pha bị trôi.** Tick là timer tự do; frame Canon đến theo nhịp khác. Hai nguồn không
+   đồng bộ ⇒ mỗi frame tick có thể đến sớm/muộn tới 1 chu kỳ 2 ms + sai số `msleep`.
+   Với 24p (41.7 ms) sai số 2 ms = 5 %; với 180p (5.5 ms) = 36 %.
+2. **Không có "frame đã xong" thật.** `mlv_lite` coi tick là frame; nếu Canon ghi RAW
+   chậm/khựng, tick vẫn đều ⇒ buffer tràn hoặc frame bị bỏ mà không biết.
+3. **`wait_lv_frames()` thành `msleep` trá hình** (`state-object.c:44-80`): nó chờ
+   `vsync_counter` tăng, mà counter tăng theo timer, không theo frame.
+4. **500 wakeup/giây** liên tục chỉ để giả lập sự kiện mà phần cứng đã phát miễn phí.
+
+### Điều làm phát hiện này nặng hơn: giải pháp thật **đã có sẵn trong cây**
+
+`platform/R8.150/include/platform/state-object.h` đã reverse-engineer **đầy đủ** nguồn
+sync thật:
+
+```
+SensorDriverState (28 inputs, 54 states, matrix 0xe137d1d0) ... global 0x15ff0
+(state 7, input 8) -> (5, 9) -> (5, 13) -> (5, 14) -> (5, 10) -> (6, 11)
+(5, 9)  srdvLvCvobVD: LV vertical drive
+(5, 10) = LV readout done, cách (5,9) 13.9 ms @24/25/30p, 12.2 ms @50/60p, 3.1 ms @120p
+frame period đo được: 41708 / 40000 / 33366 / 20000 / 16683 / 8341 / 5553 us
+```
+
+Nhưng dòng khai báo bị **comment out**:
+
+```c
+/* Temporarily disabled on R8 1.5.0: spying SENSOR_DRIVER_STATE inside INT-10h
+ * triggered Canon ASSERT: nullptr at Prima::SensorDriverState.c:2858 ...
+ * Reading the state object from a TASK is safe; ... */
+// #define SENSOR_DRIVER_STATE (*(struct state_object **)0x16030)
+```
+
+Chính comment đó nói **đọc từ task thì an toàn**, và `ml_lv_tick_task` **là** task. Nghĩa
+là có thể thay timer giả bằng cách **poll state object thật từ task 2 ms** — vẫn an toàn,
+nhưng vsync khớp cảm biến. Đây là cải tiến kiến trúc rõ ràng, không phải mò.
+
+### Ngoài ra: comment trong cây **tự mâu thuẫn**
+`src/state-object.c:130` viết *"R8 has no SensorDriverState spy yet"*, trong khi
+`platform/.../state-object.h` mô tả chi tiết chính state object đó (28 inputs, 54 states,
+timing từng mode). Một trong hai chỗ sai/đã cũ.
+
+---
+
+## 3. 🔴 A — Comment về MMU/SGI nói "BLOCKER, đừng bật" nhưng code **đã bật**
+
+`platform/R8.150/features.h:36-45` (BLOCKER ở `:36-43`, define ở `:44-45`):
+
+> *"BLOCKER (measured in QEMU): with these ON, boot hangs inside Canon's CPU1 bring-up
+> (pc0 spins at 0xE0276480) and no module ever loads. Root cause: src/sgi.c is compiled
+> only for CONFIG_DIGIC_678X, but R8 defines CONFIG_DIGIC_X, so register_wake_handler() is
+> not actually implemented on R8 ... Port sgi.c to DIGIC X ... before enabling these again.
+> The runtime-page MMU code is ported and compiles; it stays inactive."*
+
+Ngay bên dưới:
+```c
+#define CONFIG_SGI_HANDLERS
+#define CONFIG_MMU_REMAP
+```
+
+Ba vấn đề:
+1. **Nói "đừng bật" rồi bật.** Người đọc sau sẽ không biết tin dòng nào.
+2. **Lý do nêu ra là sai về mặt code**: `src/internals-common.h:32` derive
+   `CONFIG_DIGIC_678X` từ `CONFIG_DIGIC_X`, nên `sgi.c` **có** được biên dịch và
+   `register_wake_handler @0x00196d13` **có** trong `R8_150.sym` (đã kiểm ở review trước).
+3. Vì blocker đã không còn mà comment vẫn còn ⇒ **không ai biết MMU remap hiện có thật sự
+   hoạt động hay chỉ im lặng**.
+
+Đây là chỗ nguy hiểm nhất để tài liệu sai, vì nó nói về boot.
+
+## 4. 🟡 B — Boot bị đốt ~2.75 s bằng `msleep` cố định
+
+`src/module.c`:
+
+| Dòng | Code | Chi phí |
+|---|---|---|
+| `:2181` | `msleep(2000);` trước khi scan `.mo` | **2 s mỗi lần boot** |
+| `:674` | `msleep(30);` sau mỗi lần đọc module | 30 ms × N |
+| `:841` | `msleep(30);` sau mỗi module nạp | 30 ms × N |
+
+Với 25 module trên thẻ: 2 s + 0.75 s + 0.75 s ≈ **3.5 s** chỉ để ngủ.
+
+Comment nói mục đích: tránh `INT-10h` (`Prima::SensorDriverState.c:2858`) khi quét 24+ file
+`.mo`. Nhưng **ngủ cố định không phải điều kiện**. Cách đúng là chờ **điều kiện** (LV đã
+vào trạng thái ổn định / state object đạt state cụ thể) rồi mới quét — vừa nhanh hơn vừa
+chắc hơn trên máy chậm/thẻ chậm. Đây là design choice đánh đổi độ trễ lấy sự đơn giản.
+
+## 5. 🟡 B — Hình học LiveView VRAM là **copy nguyên từ R5**, tự nhận là sai
+
+`src/vram.c:363-375` (khối R5 ở `:349-361`, **giống hệt từng byte**):
+
+```c
+#elif defined(CONFIG_R8)
+    // false, depends on Panel, HDMI, EVF and if HDMI is clean or not.
+    vram_lv.width = 1024;  vram_lv.height = 682;  vram_lv.pitch = vram_lv.width * 2;
+```
+
+Khối này **giống hệt từng byte** khối `CONFIG_R5` ngay trên nó (dòng 349-361), kể cả comment. Không
+có phép đo nào cho R8.
+
+Người dùng của `vram_lv` (đều dùng `pitch`/`width` để tính offset):
+`src/raw.c:2327,2347,2442,2461,2482,2828` (raw preview), `src/lv-img-engio.c:617`,
+`src/falsecolor.c`, `src/debug.c:247`.
+
+Chú ý: đường Global Draw **không** dùng `vram_lv` (nó dùng `bmp_vram()` → `XCM[2]` 900×600),
+nên overlay vẫn đúng. Nhưng **raw preview / falsecolor / dump framebuffer** dùng số R5.
+Nếu LV buffer thật của R8 không phải 1024×682 thì các tính năng đó ghi sai chỗ.
+
+## 6. 🔴 A — 11 hàm EDMAC rỗng vẫn đang được link vào core
+
+`platform/R8.150/function_overrides.c` (đầu file ghi `/** WRONG: temporary overrides to get
+CONFIG_HELLO_WORLD working **/`) định nghĩa rỗng `SetEDmac`, `StartEDmac`,
+`ConnectWriteEDmac`, `ConnectReadEDmac`, `AbortEDmac`, `RegisterEDmac*CBR`… và chúng **có
+mặt trong core** (`SetEDmac @0x001b78bd`, `StartEDmac @0x001b78c3`).
+
+Đã xác định `silent.mo` link vào `SetEDmac` ⇒ lossless DNG fail âm thầm. Nhưng vấn đề design
+lớn hơn: **một API rỗng không báo lỗi là bẫy cho mọi module nạp sau này**. Sửa đúng không
+phải "implement cho đúng" mà là **`#undef`/bỏ hẳn để linker báo lỗi**.
+
+## 7. 🟡 B — Hệ thống property có 3 tầng chặn chồng nhau, khó suy luận
+
+`src/property.c` + `platform/R8.150/property_whitelist.h`:
+
+1. `is_prop_allowed()` — whitelist, kiểm **đầu tiên** (đúng, tránh assert).
+2. `prop_write_mode` (chế độ dry-run) — kiểm trước cả whitelist.
+3. `prop_len_of()` — fallback sang Canon getter `0xE085B5FA`, **nhưng chỉ chấp nhận
+   `len <= 4`** (`property.c:534-546`).
+
+Điểm 3 là lỗi design: hàm tên "len of" nhưng **không bao giờ trả > 4**. Property dài hơn
+4 byte (ví dụ AFMA 17 byte) sẽ trả 0 ⇒ người gọi tưởng property không tồn tại. Hiện chưa
+có caller nào cần >4 byte nên chưa nổ, nhưng đây là bẫy.
+
+Ngoài ra `prop_request_change()` có logic gác khá tốt (silent no-op cho prop bị chặn) —
+đây là phần làm **đúng** của port.
+
+## 8. 🟡 B — Task system: cấp stack từ heap, không giải phóng, ghi rõ là chủ ý
+
+`src/tasks.c:478-503` `task_create_own_stack()` — malloc stack rồi tạo task trên đó.
+
+Dùng ở 3 nơi:
+- `zebra.c:4350-4351` — 2 task LV, **48 KB**, `static` pointer, comment *"never freed, these
+  tasks run forever"* — đúng, tạo 1 lần lúc boot.
+- `menu.c:7226` — `run_test`, cấp mỗi lần bấm, **không free (32 KB/lần)** — đã ghi trong
+  comment là "~32 KB stays used per run".
+
+Handle trả về `(uint32_t)id << 1`, khớp quy ước `task_create` (`dryos.h:63`: `((int16_t
+unknown<<16)|(uint16_t task_id)) << 1`) — phần trên 16 bit bằng 0 thay vì "unknown", chấp
+nhận được.
+
+---
+
+## 9. Còn phải review (các vòng sau)
+
+| Vùng | Trạng thái |
+|---|---|
+| `src/lens.c` (11 block R8), `src/init.c` (11 block), `src/gui.c`, `src/menu.c`, `src/zebra.c`, `src/afma.c`, `src/raw.c` (chi tiết) | **chưa** rà từng block |
+| 25 module (mới rà ogate/mlv_lite/xpan_mmu/fsgui/fspost/silent/craw_rec/ogprobe) | **~10/25** |
+| Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
+| Memory allocator + `shoot_malloc_suite`/`exmem` design | **chưa** |
+| `stubs.S` 118 binding | đã rà địa chỉ (sạch); **chưa** rà ngữ nghĩa từng hàm |
+| Design của `ogate` (27 nhóm patch, 28 cờ) | đã rà (xem `R8_ML_PORT_BUG_REVIEW.md` D1-D5) |
+| C-RAW mới thêm (`craw_crx.c`, đường ghi) | đã rà, sửa 4 lỗi |
+
+---
+
+## 10. Tổng hợp phần 1
+
+| # | Mức | Vấn đề |
+|---|---|---|
+| 1 | **A** | Frame sync là timer giả 2 ms, không phải frame cảm biến; giải pháp thật (poll `SensorDriverState` từ task) đã có nhưng bị tắt |
+| 2 | **A** | Comment MMU/SGI nói "BLOCKER, đừng bật" nhưng code đã bật, và lý do nêu ra sai về mặt code |
+| 3 | **A** | 11 hàm EDMAC rỗng trong core — bẫy im lặng cho mọi module |
+| 4 | **B** | Boot bị đốt ~3.5 s bằng `msleep` cố định thay vì chờ điều kiện |
+| 5 | **B** | Hình học `vram_lv` copy từ R5, tự ghi "false" |
+| 6 | **B** | `prop_len_of()` không bao giờ trả quá 4 |
+| 7 | **B** | Property system 3 tầng chặn chồng nhau, khó suy luận |
+| 8 | **B** | `run_test` leak 32 KB mỗi lần bấm (đã ghi nhận trong code) |
+
+**Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
+(2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
+nhất cho recording; (3) bỏ hẳn 11 hàm EDMAC rỗng.
