@@ -223,6 +223,11 @@ completeness:
 - MLV CRX flag: `craw_rec`/`ogprobe`/`tools/crx_pack.py` use `0x10`; the EOS R fork's
   working `crx2mlv.py` expects **`0x1000`**. Files written by this port are rejected by
   that converter.
+- `src/init.c` also carries project-added R8 diagnostics (`r8_diag_log`/`r8_diag_task`
+  at boot, and the assert-message enrichment that dumps `comp/wait/miss`, `row/slot`,
+  `sdrs` and the live `r6` timing words). These are ours, not upstream; they add one
+  small task (`0x1000` stack) and one file write per boot. Worth knowing when bisecting
+  a boot-time file-I/O problem.
 
 ---
 
