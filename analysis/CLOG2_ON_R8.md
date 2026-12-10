@@ -300,3 +300,59 @@ nó nhét curve tone vào lưới 25 điểm nên sai tới ~14–23 code value 
 
 Các file post (`tools/lut/post/*.cube`, 4096 điểm) **vẫn đúng** và vẫn là đường chính xác
 nhất khi hậu kỳ từ RAW.
+
+---
+
+## 10. Đã code tới đâu (vòng này)
+
+### 10.1 Format bảng tone đã **chứng minh** (không còn suy đoán)
+
+Disassemble `0xE08405AC` (hàm mà `0xE0840C5C` gọi mỗi vòng lặp):
+
+```asm
+ldrb r2,[r0,#1] ; ldrb r1,[r0,#0] ; ldrb r3,[r0,#2] ; ldrb r0,[r0,#3]
+orr  r1,r1,r2,lsl #8 ; orr r1,r1,r3,lsl #16 ; orr r0,r1,r0,lsl #24
+bx   lr
+```
+
+⇒ chỉ là **pack 4 byte liên tiếp thành 1 word**. `0xE0840C5C` lặp **512 lần**, mỗi lần
+`ptr + i*4` ⇒ **512 × 4 byte = 2048 byte = 2048 entry 8-bit**, stream vào thanh ghi tone
+(gọi 1 lần cho mỗi kênh, cùng một bảng nguồn).
+
+Đã sửa `scripts/clog2_make.py --tone-lut` để xuất đúng **2048 byte** (trước đó xuất 512×4 là
+sai format). Selftest thêm 2 check: đúng 2048 byte và đơn điệu.
+
+### 10.2 Probe tìm bảng trong ROM/RAM — đã chạy, kết quả âm tính
+
+Thêm vào `ogprobe` menu **"CLog 1D tone table scan"** (read-only, có hook
+`ML/SETTINGS/OGPROBE_TONE.RUN` cho CI).
+
+Đã quét bằng QEMU (cùng ROM `gang100.bin` như máy thật):
+
+| Giả thuyết | Phạm vi quét | Kết quả |
+|---|---|---|
+| 512 × 4 B, cả 3 byte kênh đều ramp mượt | 35 MB ROM + 2 MB low RAM | **0 hit** |
+| 2048 × 1 B, ramp 8-bit mượt | 35 MB ROM + 2 MB low RAM | **0 hit** |
+| 512 × 4 B, chỉ cần byte0 ramp (lọc lỏng) | như trên | 18 hit — **toàn false positive** (kiểm lại offline: `0xE139A45C`, `0xE1AE3938`, `0xE1DEF388` có ramp nhưng không phải curve tone) |
+
+⇒ **Bảng tone 1D không phải bảng tĩnh trong 35 MB ROM đã quét**, cũng không ở low RAM.
+Khả năng cao nhất: được **dựng trong RAM lúc chạy** (từ setting tone/gamma của Canon), nằm ở
+vùng RAM chưa quét (`0x01xxxxxx`, `0x26xxxxxx`, `0x44xxxxxx`).
+
+### 10.3 Việc còn lại để "xong" tính năng CLog2
+
+1. Mở rộng probe quét các vùng RAM lớn (có guard để không fault) → tìm bảng 2048 byte.
+2. Biết địa chỉ rồi thì: nếu bảng được **tính lại mỗi frame** phải hook chỗ tính; nếu chỉ
+   **nạp 1 lần** thì ghi đè 2048 byte bằng bảng CLog2 (module làm được như đã làm với cube).
+3. Test máy: quay A/B (CLog3 stock vs CLog2) và so.
+
+### 10.4 Trạng thái code
+
+| Hạng mục | Trạng thái |
+|---|---|
+| Curve math CLog2/CLog3 | ✅ xong, selftest 13/13 |
+| Curve chính xác cho post (4096 điểm) | ✅ xong, sai số 0.0002 / 0.098 |
+| Option trong `lvlut` (Log curve) | ✅ xong (nhưng đang áp qua cube 3D — sai tầng) |
+| Bảng tone 2048 byte | ✅ sinh được, **chưa có chỗ ghi** (chưa tìm ra bảng đích) |
+| Probe tìm bảng | ✅ có, đã chạy, **âm tính** trên ROM |
+| Áp vào tầng 1D trên máy | ❌ chưa — cần địa chỉ bảng |
