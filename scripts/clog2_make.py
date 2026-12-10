@@ -132,6 +132,38 @@ def export_post(outdir):
     return wrote
 
 
+def write_tone_lut(path, entries=2048):
+    """1D tone table in the layout the engine actually consumes.
+
+    PROVEN by disassembling the packer (analysis/CLOG3_LUT_APPLY.md Round 4 §4,
+    and re-checked this round):
+
+        LesserLucky: 0xE0840C5C(1, ptr, channel)  loops 512 times
+            each iteration: 0xE08405AC(ptr + i*4) packs FOUR BYTES into one word
+            0xE08405AC = ldrb b1,[r0,1]; ldrb b0,[r0,0]; ldrb b2,[r0,2];
+                         ldrb b3,[r0,3]; orr b0,b0,b1<<8; orr b0,b0,b2<<16;
+                         orr r0,b0,b3<<24; bx lr
+
+    512 words x 4 bytes = 2048 bytes = **2048 one-byte LUT entries**, streamed
+    into the hardware tone register (the function is called once per channel
+    with the same source pointer).
+
+    So the file here is 2048 bytes, one 8-bit output code per input code.
+    """
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    out = bytearray()
+    for i in range(entries):
+        v = i / (entries - 1.0)
+        o = clog3_to_clog2(v)
+        o = 0.0 if o < 0.0 else (1.0 if o > 1.0 else o)
+        out.append(int(round(o * 255.0)))
+    with open(path, "wb") as fh:
+        fh.write(bytes(out))
+    return entries
+
+
 def write_cube(path, size=1024):
     """1D .cube: the same tone curve on every channel."""
     d = os.path.dirname(path)
@@ -198,6 +230,25 @@ def selftest():
           ("PASS" if brighter else "FAIL", "18% grey moves up, not down",
            CLOG3_18, clog3_to_clog2(CLOG3_18)))
 
+    # 6. tone table: 512 entries x 4 bytes, one byte per channel, monotonic
+    import tempfile
+    fd, path = tempfile.mkstemp(suffix=".tone")
+    os.close(fd)
+    try:
+        n = write_tone_lut(path)
+        data = open(path, "rb").read()
+        good = (n == 2048 and len(data) == 2048)
+        ok = ok and good
+        print("  [%s] %-38s %d bytes" %
+              ("PASS" if good else "FAIL", "tone table is 2048 x 1 byte", len(data)))
+        mono = all(data[i] <= data[i + 1] for i in range(len(data) - 1))
+        ok = ok and mono
+        print("  [%s] %-38s %d..%d" %
+              ("PASS" if mono else "FAIL", "tone table is monotonic",
+               data[0], data[-1]))
+    finally:
+        os.unlink(path)
+
     print("selftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -208,13 +259,19 @@ def main():
     ap.add_argument("--lut", help="bake ML/LUT-style .lut here (needs lut_make.py)")
     ap.add_argument("--rom", default=os.path.join(HERE, "..", "qemu_model",
                                                   "flash", "gang100.bin"))
+    ap.add_argument("--tone-lut", metavar="PATH",
+                    help="write the 512-entry 1D tone table (4 bytes/entry)")
     ap.add_argument("--export-post", metavar="DIR",
                     help="write exact 1D .cube curves for post tools")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
-    if args.selftest or (not args.cube and not args.lut and not args.export_post):
+    if args.selftest or not any((args.cube, args.lut, args.export_post, args.tone_lut)):
         return selftest()
+
+    if args.tone_lut:
+        n = write_tone_lut(args.tone_lut)
+        print("wrote %s (%d one-byte entries)" % (args.tone_lut, n))
 
     if args.export_post:
         for f in export_post(args.export_post):
