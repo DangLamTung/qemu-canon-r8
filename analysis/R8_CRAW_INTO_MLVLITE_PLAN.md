@@ -85,7 +85,7 @@ Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08
 ### Cái còn phải tìm (Phase 0)
 | # | Cần | Cách tìm |
 |---|---|---|
-| 1 | Offset cờ init encoder trong manager R8 (EOS R: `+0x124`) | đọc struct manager qua `*(u32*)0x12938`; tìm hàm set/clear trong `0xE0A2Cxxx–0xE0A2Exxx`; đối chiếu `PrepareEncode`/`algsmgrEncInit` |
+| 1 | ~~Offset cờ init encoder~~ **ĐÃ TÌM RA: `MEM(0x12938) + 0x1A8 + 4*id`** (mục 3c) | Phase 0 chỉ cần xác nhận `MEM(0x12938) != 0` trong Movie LV và đọc cờ |
 | 2 | Offset "outstanding results" (EOS R: `+0x108`) | như trên, cạnh `FreeEncBuffer` |
 | 3 | `HPCopy` / `HPCopyAsync` R8 (EOS R `0xE0328A33` / `0xE0328AB1`) | grep symbol `System::HPCopy.c`; hoặc dùng `FIO_WriteFileIBus` (đã có) thay thế |
 | 4 | Pack config Mem1Path R8 (`+0x18` width field, `+0x64` pack[5] trên EOS R) | R8 đã có `RAW_LV_IMGC_STATE 0x16078` (+0x54 bpp, +0x58 width) trong `consts.h`; cần dump thêm vùng +0x60..+0x74 để xác định pack words |
@@ -136,6 +136,55 @@ Ba kết luận dùng được ngay:
 Điểm quan trọng nhất: **algsmgr là API mà chính Canon dùng trong movie mode.** Khác hẳn nhánh
 `CRawEncInit/EncSet` (chỉ đường ảnh tĩnh), nên khả năng gọi được từ `mlv_lite` trong movie
 LiveView là **cao**, và cũng giải thích vì sao EOS R fork làm được.
+
+
+### 3c. Cờ "encoder id đã init" trên R8 — **đã tìm ra địa chỉ**
+
+Đây là bí quyết #1 của EOS R (`mgr+0x124+4N`): Canon chỉ init encoder một lần rồi set cờ và
+**không ai clear**, nên muốn encode theo descriptor của mình thì phải clear cờ trước, rồi
+clear lại khi xong.
+
+Trên R8, chuỗi là:
+
+```
+0xE05E2D1A  (method)  ->  0xE05E25B6(chan, obj)  ->  0xE088280C(chan, arg, obj)  = algsmgrEncInit
+```
+
+Disassembly `algsmgrEncInit @0xE088280C`:
+
+```asm
+0xE0882812  ldr  r5, [r2, #20]        ; id = obj[20]
+0xE088281E  ldr  r1, [r4, #28]        ; id (khác) từ obj[28]
+0xE0882820  add.w r0, r8, r1, lsl #2  ; r8 = chan  ⇒  r0 = chan + id*4
+0xE0882824  ldr.w r0, [r0, #0x1A8]    ; ★ ĐỌC CỜ
+0xE0882828  cmp  r0, #0
+0xE088282A  bne  done                 ; cờ != 0 -> KHÔNG init lại, bỏ qua
+   ... build cfg trên stack, rồi:
+0xE0882934  bl   0xE088F4BC           ; EncIni(id, cfg)
+0xE0882938  ldr  r1, [r4, #28]        ; id
+0xE088293A  add.w r0, r8, r1, lsl #2
+0xE088293E  str.w r7, [r0, #0x1A8]    ; ★ SET CỜ = 1  (r7 = 1)
+```
+
+⇒ **Cờ nằm ở `chan + 0x1A8 + id*4`**, và `chan` chính là manager object mà
+`ALGSMGR_StartEncode` kiểm tra qua `MEM(0x12938)` (hàm `0xE088280C` là con của
+`0xE05E25B6`, một method của chính lớp manager đó — cùng dùng `[chan+0x114]`,
+`[chan+0x18c]`, `[chan+0x190]`, `[chan+0x274]`).
+
+**Hệ quả cho kế hoạch:**
+
+| Việc | Cách làm trên R8 |
+|---|---|
+| Ép Canon init lại encoder theo descriptor của mình | ghi `MEM(MEM(0x12938) + 0x1A8 + 4*id) = 0` **trước** `StartEncode` |
+| Trả encoder về cấu hình cho ảnh tĩnh của Canon | ghi lại `0` (hoặc để Canon tự set) khi kết thúc clip |
+| Biết chắc việc init đã xảy ra | đọc cờ đó sau `StartEncode` → phải bằng 1 |
+
+Nghĩa là **Phase 0 không còn phải "tìm" offset này nữa** — chỉ cần xác nhận
+`MEM(0x12938) != 0` trong Movie LV và dump `manager[0x00..0x200]` để tìm nốt offset
+"outstanding results" (tương đương `mgr+0x108` của EOS R).
+
+⚠️ Lưu ý an toàn: nếu cờ bị clear mà `StartEncode` không thành công (timeout), encoder có
+thể ở trạng thái nửa init — phải giữ nguyên tắc timeout 8 s + cảnh báo restart.
 
 
 ## 4. R8 đã có sẵn gì (không phải viết lại)
