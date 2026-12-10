@@ -127,17 +127,21 @@ Ba vấn đề:
 
 Đây là chỗ nguy hiểm nhất để tài liệu sai, vì nó nói về boot.
 
-## 4. 🟡 B — Boot bị đốt ~2.75 s bằng `msleep` cố định
+## 4. 🟡 B — Boot bị đốt ~4.3 s bằng `msleep` cố định
 
-`src/module.c`:
+Đếm đầy đủ mọi chỗ ngủ trong đường boot:
 
-| Dòng | Code | Chi phí |
+| File:line | Code | Chi phí |
 |---|---|---|
-| `:2181` | `msleep(2000);` trước khi scan `.mo` | **2 s mỗi lần boot** |
-| `:674` | `msleep(30);` sau mỗi lần đọc module | 30 ms × N |
-| `:841` | `msleep(30);` sau mỗi module nạp | 30 ms × N |
+| `src/module.c:2181` | `msleep(2000);` trước khi scan `.mo` | **2 s** |
+| `src/module.c:674` | `msleep(30);` sau mỗi lần đọc module | 30 ms × N |
+| `src/module.c:841` | `msleep(30);` sau mỗi module nạp | 30 ms × N |
+| `src/init.c:610` | `msleep(40);` sau mỗi `task_create` của ML | 40 ms × M |
+| `src/init.c:620` | `msleep(500);` sau khi tạo xong task | **0.5 s** |
 
-Với 25 module trên thẻ: 2 s + 0.75 s + 0.75 s ≈ **3.5 s** chỉ để ngủ.
+Với 25 module và ~7 task: 2 + 0.75 + 0.75 + 0.28 + 0.5 ≈ **4.3 s** chỉ để ngủ, chưa tính
+SD I/O. Trên thẻ chậm hoặc máy chậm, các con số cố định này không còn đủ và **vẫn** có thể
+nổ `INT-10h` — tức là đánh đổi độ trễ mà không mua được sự chắc chắn.
 
 Comment nói mục đích: tránh `INT-10h` (`Prima::SensorDriverState.c:2858`) khi quét 24+ file
 `.mo`. Nhưng **ngủ cố định không phải điều kiện**. Cách đúng là chờ **điều kiện** (LV đã
@@ -208,6 +212,42 @@ nhận được.
 
 ---
 
+## 8b. 🔴 A — **251 `ASSERT()` trong codebase này không dừng chương trình**
+
+`src/dryos.h:216`:
+```c
+#define ASSERT(x) { if (!(x)) { ml_assert_handler(#x, __FILE__, __LINE__, __func__); }}
+```
+`src/init.c` `ml_assert_handler()` chỉ: format message → `uart_printf` → `request_crash_log(2)`.
+**Không `while(1)`, không return lỗi, không abort.** (Biến thể `FATAL_ASSERTS` có `while(1)`
+nhưng không được bật cho bản này.)
+
+Đếm được: **154** `ASSERT(` trong `src/` + **97** trong `modules/` = **251 invariant check**
+mà trên R8 chỉ là một dòng log.
+
+Hệ quả kết hợp với §6: các chỗ then chốt như
+```c
+ASSERT((res_x * BPP / 8 * res_y) % 16 == 0);      /* mlv_lite.c:778, ràng buộc EDMAC */
+ASSERT(slots[slot_index].size < max_frame_size);  /* mlv_lite.c:3892 */
+```
+khi sai **vẫn chạy tiếp** với dữ liệu không hợp lệ. Trên các port khác ASSERT halt/ERR70,
+nên đây là **thay đổi ngữ nghĩa toàn cục** do port R8 tạo ra, không phải lỗi riêng lẻ.
+
+Cách đúng: hoặc bật `FATAL_ASSERTS` cho các đường ghi (không cho UI), hoặc đổi những chỗ
+quan trọng thành `return lỗi` thật.
+
+## 8c. 🟡 B — Chẩn đoán boot chạy vĩnh viễn trong bản phát hành
+
+`src/init.c:482-485` tạo task `r8diag` (stack **4 KB lấy từ kernel pool**) ở **mọi lần boot**;
+`r8_diag_task()` ngủ 4 s rồi ghi `ML/LOGS/R8DIAG.LOG`.
+
+`r8_diag_log()` (`:688-712`) mở lại file bằng `FIO_CreateFile` (truncate) và ghi lại **toàn
+bộ** buffer mỗi lần ⇒ mỗi boot có ít nhất **2 lần tạo/ghi/đóng file trên thẻ**.
+
+Điều đáng chú ý: port này đang thiếu chỗ cho kernel stack (đó là lý do có
+`task_create_own_stack`), vậy mà vẫn tiêu 4 KB kernel stack + 4 s + 2 lần SD I/O cho
+chẩn đoán. Hợp lý khi đang debug, nhưng nên có công tắc tắt cho bản dùng thật.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -234,6 +274,8 @@ nhận được.
 | 6 | **B** | `prop_len_of()` không bao giờ trả quá 4 |
 | 7 | **B** | Property system 3 tầng chặn chồng nhau, khó suy luận |
 | 8 | **B** | `run_test` leak 32 KB mỗi lần bấm (đã ghi nhận trong code) |
+| 9 | **A** | **251 `ASSERT()` không halt** — toàn bộ invariant check chỉ là log |
+| 10 | **B** | Task chẩn đoán boot chiếm 4 KB kernel stack + 2 lần SD I/O mỗi boot |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
