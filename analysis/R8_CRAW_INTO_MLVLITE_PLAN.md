@@ -96,6 +96,47 @@ Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08
 
 ---
 
+### 3b. Bằng chứng mạnh: **Canon dùng chính `ALGSMGR_StartEncode` cho movie trên R8**
+
+`0xE0A2D0EC` có **2 caller trong ROM**, cả hai đều thuộc đường encoder:
+
+| Caller | Vùng | Ý nghĩa |
+|---|---|---|
+| `0xE05AF904` | `0xE05Axxxx` = `EncDrvWrapper`/MVR | đường **quay movie** của Canon |
+| `0xE07B50CE` | `0xE07Bxxxx` = Algs/encoder | đường encode ảnh |
+
+Disassembly của caller movie (`0xE05AF8F2..0xE05AF91E`):
+
+```asm
+0xE05AF8F2  movs r0, #0
+0xE05AF8F4  bl   0xE05F35A8        ; chuẩn bị tham số
+0xE05AF8FA  mov  r3, r5            ; ctx  = r5
+0xE05AF8FC  str.w r0, [r4, #0x654]
+0xE05AF900  mov  r1, r7            ; n    = r7
+0xE05AF902  mov  r0, sp            ; desc = buffer trên stack
+0xE05AF904  bl   0xE0A2D0EC        ; ALGSMGR_StartEncode(desc, n, cb, ctx)
+0xE05AF908  lsls r0, r0, #31       ; ★ kiểm bit0
+0xE05AF90A  beq  ok                ; bit0 = 0 -> OK
+0xE05AF90C  ... assert (dòng 432)  ; bit0 = 1 -> FAIL
+```
+
+Ba kết luận dùng được ngay:
+
+1. **`StartEncode` trả `0` = OK, `bit0` = 1 = lỗi** — xác nhận đúng như EOS R dùng
+   (`if (rc & 1) fail`). Không cần đoán.
+2. **Descriptor = `0x58` byte** và Canon ghi field tới **`+0x44`** (các `str` ở
+   `sp+0x64, +0x6C, +0x70, +0x78, +0x80, +0x88, +0x90, +0x98, +0x9C` khi `n = 2`, tức
+   descriptor thứ hai ở `sp+0x58` + offset `0x0C…0x44`). ⇒ cấp **struct 0x58 zeroed** là
+   đúng, và các field ngoài `desc[0..7]` là **tuỳ chọn** (EOS R bỏ trống vẫn chạy).
+3. **`n` có thể > 1** — caller movie truyền `n = r7` (suy ra `n = 2` từ kích thước frame
+   stack `0xB0`). Với CRX Bayer 1 plane thì `n = 1` là điểm khởi đầu hợp lý, nhưng nếu
+   `StartEncode` trả lỗi thì thử `n = 2`.
+
+Điểm quan trọng nhất: **algsmgr là API mà chính Canon dùng trong movie mode.** Khác hẳn nhánh
+`CRawEncInit/EncSet` (chỉ đường ảnh tĩnh), nên khả năng gọi được từ `mlv_lite` trong movie
+LiveView là **cao**, và cũng giải thích vì sao EOS R fork làm được.
+
+
 ## 4. R8 đã có sẵn gì (không phải viết lại)
 
 | Thành phần | Trạng thái trên R8 |
@@ -143,7 +184,7 @@ Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08
 ## 5. Kế hoạch theo phase
 
 ### Phase 0 — Probe (read-only, 1 lượt máy) · ~1 ngày
-**Deliverable:** `ogprobe` có thêm mục `CRX algsmgr probe` in ra:
+Đã biết trước (mục 3b), nên Phase 0 chỉ còn phải tìm **offset trong struct manager**:
 - `MEM(0x12938)` (manager ptr), và nếu khác 0 thì dump `manager[0x00..0x140]` (để tìm
   offset cờ init + outstanding count).
 - `MEM(0x16078)[0x40..0x80]` (pack config + width/bpp/base/addr của Mem1Path).
