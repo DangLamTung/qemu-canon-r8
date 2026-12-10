@@ -718,6 +718,45 @@ round-trip), nhưng nghĩa là `set_afma()` **không kiểm chứng được** k
   trước khi push. Chi phí là một memcpy 17 byte.
 - Hoặc giữ cache nhưng thêm cơ chế phát hiện thay đổi (đọc lại và so sánh trước khi ghi).
 
+## 8u. 🟢 Phần làm TỐT: allocator DRAM3 (`exmem_dram3_alloc`)
+
+Cấp phát DRAM Ch3 (IBus-only) là đường mà `mlv_lite` dùng để ghi RAW. Thiết kế **đúng và
+cẩn thận**:
+
+- Request **bất đồng bộ** cho 12 area (`WorkMem_Alloc` + callback), rồi chờ tối đa
+  `DRAM3_WAIT_MS = 200`.
+- Area không trả lời trong hạn bị đánh `AREA_LATE`; khi callback đến muộn, nó
+  **`WorkMem_Free` ngay** (`dram3_alloc_cbr`) ⇒ **không rò rỉ**.
+- `dram3_free_cbr` đặt `AREA_IDLE` ⇒ area được **dùng lại** ở lần sau (không bị loại vĩnh viễn).
+- `dram3.busy_count` giới hạn bởi `DRAM3_MAX_BUSY = 16` > `DRAM3_AREAS = 12` ⇒ nhánh "quá
+  nhiều area bận" **không bao giờ** chạy, nên không có area nào bị bỏ dấu.
+- Chỉ cho **một** consumer (`if (dram3.count) return NULL;`) — khớp với thực tế `mlv_lite`.
+
+Đây là kiểu code nên có ở những chỗ khác của port.
+
+## 8v. 🟡 B — `shoot_malloc_autodetect*()` dò bộ nhớ theo bước 1–4 MB, có thể mất vài giây
+
+`src/exmem.c`:
+
+| Hàm | Vòng lặp | Chi phí xấu nhất |
+|---|---|---|
+| `shoot_malloc_autodetect()` (`:715`) | 4 MB → 1024 MB, bước 4 MB (**255 lần**) | mỗi lần là 1 alloc bất đồng bộ + `take_semaphore(100 ms)` |
+| `shoot_malloc_autodetect_contig()` (`:750`) | 1 MB → 1024 MB, bước 1 MB (**1023 lần**) | như trên, dừng sớm khi đủ lớn |
+
+Mỗi vòng là một lần cấp phát thật rồi giải phóng. Nếu pool trả lời chậm hoặc fail (timeout
+100 ms), tổng thời gian có thể lên **hàng giây**.
+
+Điểm giảm nhẹ: trên R8, `_shoot_malloc_suite(0)` đi đường **nhanh** trước —
+`rscmgr_pools_malloc_suite()` (multi-pool, `CONFIG_RSCMGR_POOLS`) — chỉ khi fail mới rơi vào
+autodetect. Nhưng `_shoot_malloc_suite_contig(size)` với `size == 0 || size > 1 MB` **luôn**
+gọi autodetect.
+
+Caller: `silent.c:522` gọi `shoot_malloc_suite_contig(max_compressed_size)` — với ảnh full-res
+thì `max_compressed_size` hàng chục MB ⇒ vòng lặp chạy hàng chục lần.
+
+Đề xuất: cache kết quả autodetect (kích thước pool chỉ đổi khi record bắt đầu/kết thúc), hoặc
+dò theo bước lớn dần (4, 8, 16, 32 MB…) thay vì tuyến tính.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -731,7 +770,7 @@ round-trip), nhưng nghĩa là `set_afma()` **không kiểm chứng được** k
 | Rà **ngữ nghĩa** từng module còn lại (17 module staged + module phụ) | **chưa** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
 | Memory budget core (`boot-d678` `fail:` path) | **đã rà** (vòng này) |
-| Memory allocator (`shoot_malloc_suite`/`exmem`) chi tiết | **chưa** |
+| Memory allocator (`shoot_malloc_suite`/`exmem`) | **đã rà** (vòng này — DRAM3 tốt, autodetect chậm) |
 | `stubs.S` 118 binding | đã rà địa chỉ (sạch); **chưa** rà ngữ nghĩa từng hàm |
 | Design của `ogate` (27 nhóm patch, 28 cờ) | đã rà (xem `R8_ML_PORT_BUG_REVIEW.md` D1-D5) |
 | C-RAW mới thêm (`craw_crx.c`, đường ghi) | đã rà, sửa 4 lỗi |
@@ -768,6 +807,7 @@ round-trip), nhưng nghĩa là `set_afma()` **không kiểm chứng được** k
 | 24 | **A** | **Mặc định `prop.mode=1`: ISO/shutter/aperture/WB/drive không ghi được, im lặng** — ETTR/AutoExpo/WB/Drive chết |
 | 25 | **A** | 3 module staged (`img_name`, `lua` reboot, `silent`) dùng property không có trong whitelist ⇒ vô hiệu vĩnh viễn |
 | 26 | **A** | AFMA đọc Canon **một lần** rồi push đè 17 byte ⇒ **xoá AFMA người dùng đặt trong menu Canon** |
+| 27 | **B** | `shoot_malloc_autodetect*` dò 1–4 MB/bước, tới 1023 vòng ⇒ có thể mất vài giây |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
