@@ -2084,6 +2084,84 @@ static void og_crx_mlv_selftest_run(void *priv, int delta)
     NotifyBox(2500, "CRX MLV streaming selftest done\nML/LOGS/CRX_MLV_T.MLV");
 }
 
+/* CRX ctx snapshot — the 3-point measurement that closes step 2 of
+ * analysis/R8_CRAW_VIDEO_PLAN.md (see R8_CRAW_RE_MAP.md section 42.3).
+ * Press it (a) in Movie LiveView before any still photo, (b) right after one still
+ * photo, (c) back in Movie LiveView. The three blocks answer whether Canon's CRaw
+ * context survives a mode switch, i.e. whether the "reuse" bring-up can work.
+ * Completely read-only. */
+static void og_crx_ctx_snapshot(void)
+{
+    uint32_t ctx = RD32(0x0002BEC4u) & ~0x40000000u;
+
+    og("---- crx ctx snapshot ----");
+    og("state: lv=%d movie=%d recording=%d res=%d fps=%d",
+       lv, is_movie_mode(), RECORDING, video_mode_resolution, video_mode_fps);
+    og("*(0x2BEC4) ctx = 0x%08X   *(0x2BED0) ev = 0x%08X   *(0x2BED8) lock = 0x%08X",
+       (unsigned)ctx, (unsigned)RD32(0x0002BED0u), (unsigned)RD32(0x0002BED8u));
+    if (ctx < 0x4000u || ctx >= 0x3F000000u)
+    {
+        og("  ctx ABSENT -> Canon has not built the CRaw context in this state");
+        og("---- end ----");
+        return;
+    }
+    {
+        uint32_t table = RD32(ctx + 0x28u) & ~0x40000000u;
+        int cur = (int)RD8(ctx + 24u);
+        int maxid = (int)RD8(ctx + 26u);
+        og("  ctx[0x28] table = 0x%08X   ctx[24] active_id = %d   ctx[26] max_id = %d",
+           (unsigned)table, cur, maxid);
+        og("  ctx[0x14]=0x%08X ctx[0x1C]=0x%08X ctx[0x30..0x33]=%08X %08X",
+           (unsigned)RD32(ctx + 0x14u), (unsigned)RD32(ctx + 0x1Cu),
+           (unsigned)RD32(ctx + 0x30u), (unsigned)RD32(ctx + 0x34u));
+        /* Full ctx words: these are the values the one-frame encode would need to
+         * fill EncIni's cfg / EncSet's params (RE map sections 19, 20, 37). Dumped
+         * only when the ctx exists, so a hardware session yields everything at once. */
+        {
+            int w;
+            og("  ctx[0x00..0x5C]:");
+            for (w = 0; w < 0x60; w += 16)
+                og("    +0x%02X: %08X %08X %08X %08X", w,
+                   (unsigned)RD32(ctx + (uint32_t)w),
+                   (unsigned)RD32(ctx + (uint32_t)w + 4u),
+                   (unsigned)RD32(ctx + (uint32_t)w + 8u),
+                   (unsigned)RD32(ctx + (uint32_t)w + 12u));
+        }
+        if (table >= 0x4000u && table < 0x3F000000u && cur >= 0 && cur < 30)
+        {
+            uint32_t rec = table + (uint32_t)cur * 488u;
+            uint32_t cb = RD32(rec + 0x18Cu);
+            int w;
+            og("  record(active id %d) @0x%08X  mode=0x%02X tiles=0x%02X tile_w=0x%02X count=0x%08X",
+               cur, (unsigned)rec, (unsigned)RD8(rec + 0x1BFu),
+               (unsigned)RD8(rec + 0x1BAu), (unsigned)RD8(rec + 0x1BCu),
+               (unsigned)RD32(rec + 0x1C4u));
+            og("  record+0x18C start cb = 0x%08X  %s",
+               (unsigned)cb, og_crx_ptr_ok(cb) ? "executable" : "not a pointer");
+            /* Whole 488-byte record: tile geometry, sizes and callbacks all live
+             * here, and it is the only thing the hardware session cannot re-derive. */
+            og("  FULL ACTIVE RECORD:");
+            for (w = 0; w < 488; w += 16)
+                og("    +0x%03X: %08X %08X %08X %08X", w,
+                   (unsigned)RD32(rec + (uint32_t)w),
+                   (unsigned)RD32(rec + (uint32_t)w + 4u),
+                   (unsigned)RD32(rec + (uint32_t)w + 8u),
+                   (unsigned)RD32(rec + (uint32_t)w + 12u));
+        }
+    }
+    og("---- end ----");
+}
+
+static void og_crx_ctx_snapshot_run(void *priv, int delta)
+{
+    (void)priv;
+    (void)delta;
+    og("==== OGPROBE crx ctx snapshot #%d  t=%d ms ====", og_runs + 1, (int)get_ms_clock());
+    og_crx_ctx_snapshot();
+    og_flush();
+    NotifyBox(2500, "CRX ctx snapshot written to\nML/LOGS/OGPROBE.LOG");
+}
+
 static void og_crx_dry_run_run(void *priv, int delta)
 {
     (void)priv;
@@ -2267,7 +2345,251 @@ static void og_menu_run(void *priv, int delta)
     NotifyBox(3000, "OG probe written to\nML/LOGS/OGPROBE.LOG");
 }
 
+/* ================= CRX algsmgr probe — Phase 0 of the C-RAW plan =================
+ *
+ * Spec: analysis/R8_CRAW_INTO_MLVLITE_PLAN.md (appendix A).
+ *
+ * Answers, in ONE run, everything Phase 0 must know before a compressor task can
+ * be written:
+ *   1. is the algsmgr manager object alive (MEM(0x12938) != 0)?
+ *   2. where is the "encoder id N already initialised" flag, and can we clear it?
+ *   3. does ALGSMGR_StartEncode accept a lossless descriptor and call us back <= 8 s?
+ *   4. what do GetMainHeader / GetRingList return (handle, header size, chunks)?
+ *   5. what is the resulting bits/pixel?  (~2..4 = real lossless, ~14 = wrong profile)
+ *
+ * Every address below was read out of ROM gang100.bin by disassembly:
+ *   ALGSMGR_StartEncode  0xE0A2D0EC  asserts MEM(0x12938)!=0 and n<=3, copies n*0x58-byte
+ *                                    descriptors, sets req[0x50]=190 for desc types 0..12,
+ *                                    then posts EVENT 2 to the queue at mgr+0x4.
+ *   GetMainHeader        0xE0A2D656  handle+0x08 -> *addr, +0x0C -> *size
+ *   GetRingList          0xE0A2D59C  handle+0x18 -> *n, +0x1C -> *addrs, +0x20 -> *sizes
+ *   FreeEncBuffer        0xE0A2D6A2  posts EVENT 4
+ *   algsmgrEncInit       0xE088280C  reads mgr+0x1A8+4*id and SKIPS init when it is != 0
+ *
+ * The descriptor is 0x58 bytes (22 words) on R8, NOT the 11 words the EOS R fork
+ * declares: StartEncode copies n*0x58 bytes from the caller's array. Field mapping
+ * follows EOS R: [1]=w [2]=h [5]=bpp [6]=addr [7]=line, [0]=0 means lossless CR3.
+ *
+ * Safety: read-only except (a) one manager flag word that is saved and restored, and
+ * (b) the encode itself, refused while RECORDING and bounded by an 8 s timeout.
+ */
+#define ALG_MGR_GLOBAL      0x00012938u   /* MEM(this) = manager object           */
+#define ALG_FN_START        0xE0A2D0ECu
+#define ALG_FN_HDR          0xE0A2D656u
+#define ALG_FN_RING         0xE0A2D59Cu
+#define ALG_FN_FREE         0xE0A2D6A2u
+#define ALG_INIT_FLAG_OFS   0x1A8u        /* mgr + 0x1A8 + 4*id                   */
+
+/* RAW LiveView state: see platform/R8.150/consts.h:154-175 (measured on hardware). */
+#define RAWL_STATE          0x00016078u
+#define RAWL_OFS_BPP        0x54u
+#define RAWL_OFS_WIDTH      0x58u
+#define RAWL_OFS_STRIDE     0x68u
+#define RAWL_OFS_ADDR       0x88u         /* u64 IBus address of the current frame */
+#define RAWL_OFS_DRAMCH     0xa0u         /* 0x22 = DRAM Ch2                       */
+
+typedef uint32_t (*alg_start_t)(const void *desc, uint32_t n,
+                                void (*cb)(void *, uint32_t *), void *ctx);
+typedef uint32_t (*alg_hdr_t)(uint32_t h, uint32_t *addr, uint32_t *size);
+typedef uint32_t (*alg_ring_t)(uint32_t h, uint32_t *n, uint32_t **addrs, uint32_t **sizes);
+typedef uint32_t (*alg_free_t)(uint32_t h, void *cb, void *ctx);
+
+static struct semaphore *alg_sem;
+static volatile uint32_t alg_handle;
+static volatile uint32_t alg_cb_count;
+
+/* Runs in the algsmgr task, never in ours. give_semaphore() is ISR-safe. */
+static void og_crx_alg_cb(void *ctx, uint32_t *handles)
+{
+    (void)ctx;
+    alg_cb_count = alg_cb_count + 1;
+    alg_handle = handles ? handles[0] : 0;
+    if (alg_sem) give_semaphore(alg_sem);
+}
+
+static void og_crx_algsmgr_probe(void)
+{
+    uint32_t mgr, flag_addr, flag_old;
+    uint32_t w = 0, bpp = 0, stride = 0, line = 0, h = 0;
+    uint32_t addr_lo = 0, addr_hi = 0, ch = 0;
+    uint32_t desc[22];
+    uint32_t hdr_addr = 0, hdr_size = 0, nchunk = 0;
+    uint32_t *chunk_addr = 0, *chunk_size = 0;
+    uint32_t rc, i;
+    uint64_t sum = 0;
+    int wait_rc;
+
+    og("---- CRX algsmgr probe (Phase 0) ----");
+    og("state: lv=%d movie=%d recording=%d", lv, is_movie_mode(), RECORDING);
+
+    if (RECORDING)
+    {
+        og("REFUSED: camera is recording");
+        NotifyBox(3000, "CRX probe: stop recording first");
+        return;
+    }
+
+    /* 1. manager object */
+    mgr = RD32(ALG_MGR_GLOBAL);
+    og("algsmgr manager  MEM(0x%08X) = 0x%08X", (unsigned)ALG_MGR_GLOBAL, (unsigned)mgr);
+    if (!mgr)
+    {
+        og("STOP: manager is NULL — algsmgr not initialised in this mode");
+        NotifyBox(4000, "CRX probe: algsmgr NULL\n(try Movie LV)");
+        return;
+    }
+
+    /* 2. dump enough of the manager to find the outstanding-result counter later */
+    og("manager words 0x000..0x1FF (8 per line):");
+    for (i = 0; i < 0x200u; i += 0x20u)
+    {
+        og("  +0x%03X: %08X %08X %08X %08X %08X %08X %08X %08X",
+           (unsigned)i,
+           (unsigned)RD32(mgr + i + 0x00u), (unsigned)RD32(mgr + i + 0x04u),
+           (unsigned)RD32(mgr + i + 0x08u), (unsigned)RD32(mgr + i + 0x0Cu),
+           (unsigned)RD32(mgr + i + 0x10u), (unsigned)RD32(mgr + i + 0x14u),
+           (unsigned)RD32(mgr + i + 0x18u), (unsigned)RD32(mgr + i + 0x1Cu));
+    }
+
+    /* 3. RAW LiveView source frame */
+    {
+        uint32_t st = RAWL_STATE;
+        bpp     = RD32(st + RAWL_OFS_BPP);
+        w       = RD32(st + RAWL_OFS_WIDTH);
+        stride  = RD32(st + RAWL_OFS_STRIDE);
+        addr_lo = RD32(st + RAWL_OFS_ADDR);
+        addr_hi = RD32(st + RAWL_OFS_ADDR + 4u);
+        ch      = RD32(st + RAWL_OFS_DRAMCH);
+        line    = (bpp && w) ? (w * bpp / 8u) : 0u;
+        /* consts.h documents pitch 3612 / stride 0x25eb40 for 2064x688 @14bpp,
+         * so h = stride / line is derivable and self-checking. */
+        h = (line && (stride % line) == 0u) ? (stride / line) : 0u;
+
+        og("RAW LV state @0x%08X: bpp=%u width=%u stride=0x%X (h=%u) addr=%08X:%08X ch=0x%02X",
+           (unsigned)st, (unsigned)bpp, (unsigned)w, (unsigned)stride, (unsigned)h,
+           (unsigned)addr_hi, (unsigned)addr_lo, (unsigned)ch);
+        og("  (expect 2064x688 @14bpp pitch 3612 stride 0x25EB40 ch=0x22 in movie LV)");
+    }
+
+    if (!w || !bpp || !h || (!addr_lo && !addr_hi))
+    {
+        og("STOP: no usable RAW LV source (need Movie LV with RAW LV enabled)");
+        NotifyBox(4000, "CRX probe: RAW LV source\nnot available");
+        return;
+    }
+
+    /* 4. descriptor (0x58 bytes, zeroed; only the fields we know are set) */
+    memset(desc, 0, sizeof(desc));
+    desc[0] = 0;              /* type 0 = lossless CR3                        */
+    desc[1] = w;
+    desc[2] = h;
+    desc[5] = bpp;
+    desc[6] = addr_lo;        /* EOS R mapping: frame address                 */
+    desc[7] = line;
+    og("desc: type=%u w=%u h=%u bpp=%u addr=0x%08X line=%u",
+       (unsigned)desc[0], (unsigned)desc[1], (unsigned)desc[2],
+       (unsigned)desc[5], (unsigned)desc[6], (unsigned)desc[7]);
+
+    /* 5. clear the "encoder id 0 initialised" flag so Canon re-inits from OUR descriptor */
+    flag_addr = mgr + ALG_INIT_FLAG_OFS;      /* + 4*id, id = 0 */
+    flag_old  = RD32(flag_addr);
+    og("encoder id0 init flag @0x%08X = 0x%08X (saving, then clearing)",
+       (unsigned)flag_addr, (unsigned)flag_old);
+    RD32(flag_addr) = 0u;
+
+    /* 6. fire one lossless encode */
+    if (!alg_sem)
+        alg_sem = create_named_semaphore("crxprobe", SEM_CREATE_LOCKED);
+    if (!alg_sem)
+    {
+        og("STOP: could not create semaphore");
+        RD32(flag_addr) = flag_old;
+        NotifyBox(3000, "CRX probe: no semaphore");
+        return;
+    }
+    while (take_semaphore_now(alg_sem) == 0) { }   /* drain stale signals */
+    alg_handle = 0;
+    alg_cb_count = 0;
+
+    rc = ((alg_start_t)(ALG_FN_START | 1u))(desc, 1u, og_crx_alg_cb, 0);
+    og("StartEncode(desc, n=1) -> rc=0x%08X (bit0=%u = error)", (unsigned)rc, (unsigned)(rc & 1u));
+
+    /* 7. wait, bounded. 8 s is far beyond a normal single-frame encode. */
+    wait_rc = take_semaphore(alg_sem, 8000);
+    og("wait: take_semaphore -> %d, callbacks=%u, handle=0x%08X",
+       wait_rc, (unsigned)alg_cb_count, (unsigned)alg_handle);
+
+    if (!alg_handle)
+    {
+        og("RESULT: NO HANDLE — encoder did not complete.");
+        og("  rc!=0 and bit0 set  -> descriptor rejected (wrong fields / wrong type)");
+        og("  rc==0 but timeout   -> resource manager gave no output buffer: RESTART CAMERA");
+        RD32(flag_addr) = flag_old;
+        og("init flag restored to 0x%08X", (unsigned)RD32(flag_addr));
+        NotifyBox(6000, "CRX probe: NO HANDLE\nsee ML/LOGS/OGPROBE.LOG\nif timeout -> restart");
+        return;
+    }
+
+    /* 8. header + ring list */
+    rc = ((alg_hdr_t)(ALG_FN_HDR | 1u))(alg_handle, &hdr_addr, &hdr_size);
+    og("GetMainHeader(h=0x%08X) -> rc=%u addr=0x%08X size=%u",
+       (unsigned)alg_handle, (unsigned)rc, (unsigned)hdr_addr, (unsigned)hdr_size);
+
+    rc = ((alg_ring_t)(ALG_FN_RING | 1u))(alg_handle, &nchunk, &chunk_addr, &chunk_size);
+    og("GetRingList(h=0x%08X) -> rc=%u n=%u addrs=0x%08X sizes=0x%08X",
+       (unsigned)alg_handle, (unsigned)rc, (unsigned)nchunk,
+       (unsigned)(uintptr_t)chunk_addr, (unsigned)(uintptr_t)chunk_size);
+
+    if (nchunk && chunk_addr && chunk_size)
+    {
+        for (i = 0; i < nchunk && i < 24u; i++)
+        {
+            og("  chunk[%u] addr=0x%08X size=%u", (unsigned)i,
+               (unsigned)chunk_addr[i], (unsigned)chunk_size[i]);
+            sum += chunk_size[i];
+        }
+        if (w && h)
+        {
+            /* integer only: ML's vsnprintf has no %f */
+            uint64_t bits100 = (sum * 8u * 100u) / ((uint64_t)w * (uint64_t)h);
+            og("RESULT: total chunk bytes=%u  raw(%ux%u@%ubpp)=%u",
+               (unsigned)sum, (unsigned)w, (unsigned)h, (unsigned)bpp,
+               (unsigned)((uint64_t)w * h * bpp / 8u));
+            og("RESULT: %u.%02u bits/px   (2.00..4.00 = lossless OK, ~14.00 = wrong profile)",
+               (unsigned)(bits100 / 100u), (unsigned)(bits100 % 100u));
+        }
+    }
+    else
+    {
+        og("RESULT: no chunks returned (n=%u) — GetRingList offset/handle mismatch",
+           (unsigned)nchunk);
+    }
+
+    /* 9. hand the buffer back and restore the flag */
+    rc = ((alg_free_t)(ALG_FN_FREE | 1u))(alg_handle, 0, 0);
+    og("FreeEncBuffer(h=0x%08X) -> rc=0x%08X", (unsigned)alg_handle, (unsigned)rc);
+    RD32(flag_addr) = flag_old;
+    og("init flag restored to 0x%08X", (unsigned)RD32(flag_addr));
+    og("---- end CRX algsmgr probe ----");
+}
+
+static void og_crx_algsmgr_probe_run(void *priv, int delta)
+{
+    (void)priv;
+    (void)delta;
+    og("==== OGPROBE crx algsmgr run #%d  t=%d ms ====", og_runs + 1, (int)get_ms_clock());
+    og_crx_algsmgr_probe();
+    og_flush();
+    NotifyBox(3000, "CRX algsmgr probe written to\nML/LOGS/OGPROBE.LOG");
+}
+
 static struct menu_entry og_menu[] = {
+    {
+        .name   = "CRX algsmgr probe (Phase 0)",
+        .select = og_crx_algsmgr_probe_run,
+        .help   = "Read manager, clear encoder-init flag, encode 1 lossless frame.",
+        .help2  = "Refused while recording; 8 s timeout. See analysis/R8_CRAW_INTO_MLVLITE_PLAN.md.",
+    },
     {
         .name   = "OG probe dump (read only)",
         .select = og_menu_run,
@@ -2298,6 +2620,11 @@ static struct menu_entry og_menu[] = {
         .name   = "CRX MLV writer selftest",
         .select = og_crx_mlv_selftest_run,
         .help   = "Write a real MLV with CRX-class frames; verify with tools/crx_pack.py dump.",
+    },
+    {
+        .name   = "CRX ctx snapshot",
+        .select = og_crx_ctx_snapshot_run,
+        .help   = "3-point test: movie LV / after 1 still photo / back in movie LV.",
     },
     {
         .name   = "CRX encode dry-run",
@@ -2344,6 +2671,8 @@ static unsigned int og_init(void)
         og_dump_dual_iso_run(0, 0);
     if (FIO_GetFileSize("ML/SETTINGS/OGPROBE_CRX.RUN", &sz) == 0)
         og_dump_crx_run(0, 0);
+    if (FIO_GetFileSize("ML/SETTINGS/CRAWCTX.RUN", &sz) == 0)
+        og_crx_ctx_snapshot_run(0, 0);
     if (FIO_GetFileSize("ML/SETTINGS/OGPROBE_CRXDRY.RUN", &sz) == 0)
         og_crx_dry_run_run(0, 0);
     if (FIO_GetFileSize("ML/SETTINGS/OGPROBE_MLV.RUN", &sz) == 0)
