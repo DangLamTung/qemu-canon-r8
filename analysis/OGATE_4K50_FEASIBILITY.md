@@ -185,3 +185,81 @@ mâu thuẫn với 4K60, vì 4K60 không đọc full sensor. Đây cũng chính 
 
 Và nó cho thấy mức độ sát sao của OG 50p: **dư đúng 37 dòng (~1.7 ms)** — mọi overhead
 (blanking, exposure, INT) đều phải nằm trong đó.
+
+---
+
+## 8. Tham chiếu quan trọng: 5D3 Full 4K RAW (có **overclock cảm biến** thật)
+
+Repo: [`pawelzduniak-design/Canon-5d3-MagicLantern-4K`](https://github.com/pawelzduniak-design/Canon-5d3-MagicLantern-4K)
+(README + `docs/TECHNICAL.md`). Đây là dự án đã **chạy thật** 3840×2160 12-bit lossless trên 5D3.
+
+### 8.1 Overclock cảm biến — có thật, và làm được bằng phần mềm
+
+Từ `docs/TECHNICAL.md` §1 (clock block `0xC0400000`):
+
+| | Giá trị |
+|---|---|
+| Bật | ghi `0x1800` vào `0xC0400028`, rồi divider qua GPClk1: `0xC0400088`, `0xC040008C = 1` |
+| Divider Canon | `/16` = `0x0001080F` |
+| **Divider nhanh** | **`/12` = `0x0001060B` (32 MHz)**, chu kỳ × 12/16 |
+| Trả lại | `0x028 = 0xFB`, `0x08C = 0`, `0x088 = 0` |
+| ⛔ Cấm ghi | `0x0001060F`, `0x00010A0F` — **màn hình đen vĩnh viễn tới khi tắt máy** |
+| Giới hạn | không dưới `/12`; **tối đa 3 phút/lần**, clip dừng ở **160 s hoặc 60 °C** |
+| Tác dụng phụ | 8 kênh readout trôi lệch ±4.6 % ⇒ **sọc dọc**, phải sửa trên PC |
+
+⇒ Tăng tốc readout **1.333×**, và đó là thứ khiến 5D3 quay được 4K (ở /16 thì không kịp).
+
+### 8.2 Nhưng mode 4K của họ **là crop 1:1**, không phải open gate
+
+`crop_rec` preset 15 "UHD 1:1 x5 (clock /12)": đọc **1:1 pixel** trong chế độ zoom x5,
+raw frame **4000×2220**, ghi ra 3840×2160 từ (cột 152, dòng 60).
+
+⇒ Họ **tránh** readout full-sensor bằng cách crop cửa sổ. Không có gì mâu thuẫn với phân tích
+18.28 ms ở §7: full-sensor 3:2 vẫn là 2068 dòng, chậm hơn nhiều so với cửa sổ 2220 dòng 1:1.
+
+### 8.3 Bài học lớn nhất cho R8: **encoder** mới là nút cổ chai tiếp theo
+
+Họ đo được encoder lossless của Canon (chính engine `silent`/`mlv_lite` dùng):
+
+```
+5.038 ns/pixel + 0.231 µs/dòng + 128 µs/frame
+= 42.42 ms cho 3840×2160  (frame period 23.976p = 41.71 ms)  ->  chậm 2 %
+```
+
+⇒ Phải **chia frame**: encoder nén 2096 dòng trên, capture channel ghi thô 64 dòng dưới
+(tag `ROW2`), PC ghép lại (`row2conv`).
+
+**Áp vào R8 OG 50p:**
+
+| | Pixel/frame | Tải @fps | So với 4K60 (đã chứng minh được) |
+|---|---|---|---|
+| 4K UHD @60p | 8 294 400 | **497.7 Mpix/s** | 100 % (đây là mức R8 đã làm được) |
+| **OG 3:2 @50p** | 9 830 400 | **491.5 Mpix/s** | **98.8 %** ⚠️ |
+| OG 3:2 @60p | 9 830 400 | 589.8 Mpix/s | 118.5 % ❌ |
+
+⇒ Nếu R8 nén lossless **nhanh hơn 5D3 khoảng 2.1×** thì OG 50p vừa đúng ngưỡng (98.8 % tải đã
+chứng minh). Nếu không, **cần đúng trick chia frame như dự án 5D3** (nén phần lớn, ghi thô
+phần còn lại). Đây là **giới hạn mới, độc lập với readout**.
+
+### 8.4 Ngân sách mới cho OG 50p trên R8 (nếu tìm được clock divider của DIGIC X)
+
+| Nút thắt | Trước | Sau khi overclock 1.333× |
+|---|---|---|
+| Readout full-sensor 3:2 | 18.28 ms (91 % của 20 ms) | **13.71 ms (69 %)** ✅ thoải mái |
+| **Encoder** | ~? | **98.8 % tải 4K60** ⚠️ sát |
+| Nhiệt | — | **60 °C / 3 phút** như 5D3 (thân R8 còn nhỏ hơn) |
+| Sọc dọc | — | có, phải sửa trên PC |
+
+⇒ **Kết luận điều chỉnh:** overclock cảm biến **làm readout hết thành vấn đề**, nhưng đẩy
+encoder thành nút cổ chai (98.8 %) và nhiệt thành giới hạn cứng.
+
+### 8.5 Việc phải làm nếu muốn đi hướng này trên R8
+
+1. **Tìm clock block của DIGIC X** — R8 không dùng `0xC0400000` như DIGIC 5. Cần quét ROM tìm
+   các write vào vùng clock (giống cách 5D3 tìm ra `0xC0400028` + GPClk1).
+2. Xác định word divider tương ứng (cấu trúc `0x00010X0Y` của DIGIC 5 chưa chắc giống DIGIC X).
+3. **Đo nhiệt** trước: R8 thân nhỏ, Canon giới hạn 4K60 ở crop có lý do nhiệt.
+4. Chỉ sau đó mới bàn tới 50p.
+
+> Rủi ro: đây là mức hack sâu nhất (đổi clock phần cứng). Dự án 5D3 ghi rõ có thể **treo máy
+> phải tháo pin**, và một số word divider làm **hỏng hình vĩnh viễn tới khi tắt máy**.
