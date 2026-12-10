@@ -226,6 +226,25 @@ completeness:
 
 ---
 
+
+## S4-3. Exposure shims — correctly degraded, worth knowing
+
+`src/lens.c:3100-3124` replaces the DIGIC 4/5 exposure path for R8:
+
+- `expo_override_active()` returns `0`, so Auto ETTR falls back to
+  `lens_set_raw*` + `hdr_set_raw*` and clamps movie shutter to `1/30`. Documented as
+  intentional, and it is the safe route while `LVAE_STRUCT` is unmapped (S3-4).
+- `bv_toggle()` does **not** fail silently — it shows
+  *"BV override is not available on R8; ETTR uses property writes."*
+- Exposure lock is `#undef FEATURE_EXPO_LOCK` (`features.h:81`) and has no menu entry,
+  so the empty `expo_lock_update_value()` is never user-reachable. Correctly disabled,
+  not a bug.
+
+These three are examples of the port doing the right thing: either warn the user or make
+the feature unreachable. That is the standard S1-1 and S1-2 should be brought to.
+
+---
+
 ## What is *not* a bug (checked and clean)
 
 - **`CONFIG_R8` is defined.** `platform/Makefile:52` passes `-DCONFIG_$(MODEL)=1`, so all
@@ -255,19 +274,3 @@ completeness:
    headers.
 5. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
 6. **S4-1** — make `modules.included` match the set that is actually tested.
-
-## S4-3. Exposure shims — correctly degraded, worth knowing
-
-`src/lens.c:3100-3124` replaces the DIGIC 4/5 exposure path for R8:
-
-- `expo_override_active()` returns `0`, so Auto ETTR falls back to
-  `lens_set_raw*` + `hdr_set_raw*` and clamps movie shutter to `1/30`. Documented as
-  intentional, and it is the safe route while `LVAE_STRUCT` is unmapped (S3-4).
-- `bv_toggle()` does **not** fail silently — it shows
-  *"BV override is not available on R8; ETTR uses property writes."*
-- Exposure lock is `#undef FEATURE_EXPO_LOCK` (`features.h:81`) and has no menu entry,
-  so the empty `expo_lock_update_value()` is never user-reachable. Correctly disabled,
-  not a bug.
-
-These three are examples of the port doing the right thing: either warn the user or make
-the feature unreachable. That is the standard S1-1 and S1-2 should be brought to.
