@@ -108,3 +108,64 @@ RESULT: PASS - encoder is producing real lossless data
 7. Không có `CRASH*.LOG` mới.
 
 Đạt 7/7 ⇒ chuyển Phase 2 (ghi chunk ra thẻ + verify DNG bit-identical).
+
+---
+
+## 6. CRAW_TEST.LOG v3 — đọc và chẩn đoán (bản build 2025-12-10)
+
+Từ bản này log tự mô tả đủ để chẩn đoán **không cần chạy lại**. Định dạng:
+
+```
+CRAW_TEST 3
+clip w=1920 h=1080 line=3360 bpp=14 enc_bpp=10 fps=23.976 direct=0
+mgr=0x0129xxxx flag_old=1 flag_final=0
+source lo=0x00000000 hi=0x00000000 region=0x00
+frames total=25 ok=25 fail=0 timeout=0 takenover=0
+encode_ms min=31 max=58 avg=39 (frame budget at this fps: 41 ms)
+first_hdr raw=0xBB990000 fio=0x02000000BB990000
+first_chunk0 raw=0xBB9A0000 fio=0x02000000BB9A0000 size=48213
+per_frame 25
+frame 0 rc=0 ms=45 hs=1536 n=3 chunk=48213,47120,46002 total=198119
+...
+```
+
+### 6.1 Bảng chẩn đoán — đọc dòng nào trước
+
+| Dòng | Giá trị | Ý nghĩa | Bước tiếp |
+|---|---|---|---|
+| `mgr=` | **0x00000000** | algsmgr chưa up (không phải Movie LV?) | phải vào **Movie mode** rồi mới quay |
+| `mgr=` | khác 0 | manager OK | tiếp |
+| `flag_old` | **0** | Canon đã init encoder trước đó | bình thường |
+| `flag_old` | **2, 3…** | offset cờ **sai** ⇒ code từ chối (`rc=-3`) | báo lại, đổi offset |
+| `flag_final` | **1** | Canon đã init lại trong clip ⇒ ta bị đá ra | xem `takenover` |
+| `source region` | 0x22 | Canon RAW LV = DRAM Ch2 (khớp consts.h) | — |
+| `frames ok=0 fail=N` | — | `StartEncode` từ chối descriptor | descriptor sai (ẩn số #1) |
+| `timeout=N` | >0 | callback không về ⇒ encoder treo | nguy hiểm, giảm clip ngắn lại |
+| `takenover=N` | >0 | Canon dùng encoder song song | tắt proxy / không bấm chụp |
+| `encode_ms avg` | **> frame budget** | encode không kịp | giảm resolution hoặc bật `craw.direct=1` |
+| `hs=0` | — | `GetMainHeader` trả rỗng ⇒ sai offset/handle | ẩn số #2 |
+| `n=0` | — | `GetRingList` trả rỗng | ẩn số #2 |
+| `first_hdr fio=` | **0x02000000…** | kênh DRAM đoán = Ch2 | kiểm bằng decode |
+| `first_hdr fio=` | 0x00…, 0x03… | kênh khác ⇒ **đoán sai** | sửa `CRX_DEFAULT_DRAM_CH` |
+
+### 6.2 Chỉ số quyết định: bits/px
+
+```bash
+python3 scripts/analyze_craw_test.py ML/LOGS/CRAW_TEST.LOG
+```
+
+| bits/px | Kết luận |
+|---|---|
+| **2.0 – 4.0** | ✅ Encoder chạy đúng profile lossless ⇒ sang bước decode file |
+| **≈ 14** | ❌ Encoder trả raw thô ⇒ cờ init/descriptor chưa đúng |
+| **< 1.0** | ❌ Bitstream rỗng/lỗi ⇒ sai handle hoặc sai kênh DRAM |
+| **> 20** | ❌ Đọc sai vùng nhớ ⇒ sai address conversion |
+
+### 6.3 Bật thử direct source (lượt 2, sau khi lượt 1 sạch)
+
+Sửa `ML/SETTINGS/mlv_lite.cfg`:
+```
+craw.direct = 1
+```
+Rồi so `encode_ms` với lượt 1. Nếu `avg` giảm rõ ⇒ direct có lợi. Nếu encode > 60 % frame
+budget 2 lần liên tiếp, code **tự lùi** về slot path và log `direct source too slow`.

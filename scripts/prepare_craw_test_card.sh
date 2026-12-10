@@ -79,6 +79,9 @@ raw.res_x = 4
 raw.res_x_fine = 0
 raw.aspect.ratio = 10
 raw.use.dram3.memory = 1
+# C-RAW: encode from Canon's RAW LV surface (1) or from the mlv_lite DRAM3 slot
+# (0, default, the known-good addresses). Leave 0 for the first test run.
+craw.direct = ${CRAW_DIRECT:-0}
 EOF
 
 echo "removing any previous experiment output ..."
