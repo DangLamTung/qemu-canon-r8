@@ -960,7 +960,7 @@ CONFIG_MMU_REMAP is defined for the core build, which is not the case for module
 trong khi `features.h:45` **đang** define `CONFIG_MMU_REMAP`. Một điểm lệch tài liệu nữa cùng
 loại với §3.
 
-## 9. Còn phải review (các vòng sau)
+## 10. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
 |---|---|
@@ -981,7 +981,7 @@ loại với §3.
 
 ---
 
-## 10. Tổng hợp (cập nhật đến vòng 3)
+## 11. Tổng hợp (cập nhật đến vòng 7)
 
 | # | Mức | Vấn đề |
 |---|---|---|
