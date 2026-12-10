@@ -836,14 +836,18 @@ lý do vì sao port vẫn dùng được ở mức cơ bản dù core có nhiề
 
 ### Bảng tổng hợp 25 module staged
 
+25 module staged: `adv_int audiose autoexpo batt_v bench bulb_nd craw_rec deflick dot_tune
+ettr file_man fsgui fspost img_name lua lvlut mlv_lite mlv_play mmutest mvtest ogate ogprobe
+pic_view silent xpan_mmu`
+
 | Trạng thái | Module |
 |---|---|
-| Hoạt động bình thường | `xpan_mmu`, `ogate`, `ogprobe`, `mlv_lite` (RAW không nén), `batt_v`, `bench`, `mmutest`, `mvtest`, `pic_view`, `lvlut`, `bulb_nd`, `audiose` |
-| Cần `prop.mode = 2` mới chạy | **`autoexpo`, `adv_int`, `ettr`** |
-| Bị chặn bởi whitelist (vĩnh viễn) | **`img_name`** (đổi số file), `lua` (reboot), `silent` (GUI state) |
-| Bị lỗi AFMA (§8t) | **`dot_tune`** |
+| Hoạt động bình thường (đã kiểm) | `xpan_mmu`, `ogate`, `ogprobe`, `mlv_lite` (RAW không nén), `batt_v`, `bench`, `mvtest`, `pic_view`, `lvlut`, `bulb_nd`, `audiose`, `craw_rec`, `deflick` |
+| Cần `prop.mode = 2` mới chạy | **`autoexpo`** (9 chỗ), **`adv_int`** (3), **`ettr`** (2) |
+| Bị whitelist chặn **vĩnh viễn** | **`img_name`** (đổi số file/folder), `lua` (reboot), `silent` (GUI state) |
+| Bị lỗi AFMA (§8t) | **`dot_tune`** (12 × `set_afma`) |
 | Bị §6 (EDMAC rỗng) | **`silent`** (lossless DNG) |
-| Không staged / không đánh giá | `file_man`, `fsgui`, `fspost`, `mlv_play`, `lua`, `mmutest` (một phần) |
+| Chỉ rà cơ học, chưa rà ngữ nghĩa sâu | `file_man`, `fsgui`, `fspost`, `mlv_play`, `mmutest`, `lua` |
 
 ## 9. Còn phải review (các vòng sau)
 
