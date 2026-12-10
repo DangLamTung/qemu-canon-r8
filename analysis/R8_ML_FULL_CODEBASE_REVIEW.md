@@ -1,14 +1,19 @@
-# Review toàn bộ codebase ML R8 — phần 1: kiến trúc & design choice
+# Review toàn bộ codebase ML R8 — kiến trúc & design choice
 
-Phạm vi: toàn bộ cây `ml_build_r8_150` (ML port cho Canon EOS R8 1.5.0), **trừ QEMU**.
-Bản này là **phần 1** của review liên tục; phần chưa làm được liệt kê ở §9 để các vòng sau
-đi tiếp, không tuyên bố "đã review hết" khi chưa xong.
+Phạm vi: **toàn bộ phần R8-specific** của cây `ml_build_r8_150` (ML port cho Canon EOS R8
+1.5.0), **trừ QEMU**. Phạm vi chi tiết và phần không rà sâu: §10 và §11.5.
 
-Mọi kết luận dưới đây đều kèm `file:line` hoặc trích code. Không có nhận định nào dựa
-vào cảm giác về code.
+**36 phát hiện**, trong đó **15 mức A** (sai/nguy hiểm có thật), **13 mức B** (design choice
+đáng chất vấn), **3 mức C** (chi tiết nhỏ), cộng **8 mục đã kiểm và xác nhận đúng**.
+
+Mọi kết luận đều kèm `file:line` hoặc trích code. Không có nhận định nào dựa vào cảm giác
+về code.
 
 Quy ước mức độ: **A** = sai/nguy hiểm có thật · **B** = design choice đáng chất vấn ·
-**C** = chi tiết nhỏ / tài liệu lệch.
+**C** = chi tiết nhỏ / tài liệu lệch · **🟢** = đã kiểm và đúng (ghi lại để người sau khỏi
+kiểm lại).
+
+Đọc nhanh: **§11** là tổng hợp + 3 lỗi gốc + thứ tự sửa đề xuất.
 
 ---
 
