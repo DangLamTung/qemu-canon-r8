@@ -450,3 +450,46 @@ fast-reject (RAM toàn số 0 vẫn "monotonic" nên trước đó quét rất c
 ⇒ Bảng tone 1D **không tồn tại như một bảng ramp tĩnh** trong các vùng đã quét. Nó được
 **tính/dựng lúc chạy**. Đây là điểm chặn thật sự: muốn đi tiếp phải có **máy thật** để dump
 `*(*(param+24)+8)` (xem mục 12).
+
+---
+
+## 14. Code đã xong tới mức có thể (không cần máy)
+
+### Đã implement tầng đúng: 1D tone, địa chỉ là config
+
+`lvlut` giờ có:
+
+| Menu | Chức năng |
+|---|---|
+| **Log curve** | `CLog3 (look.lut)` / `CLog2 (clog2.lut)` — cho tầng **cube 3D** (dùng khi quay video H.264) |
+| **Apply CLog2 tone curve** | Ghi `ML/LUT/clog2_tone.bin` (2048 byte) vào địa chỉ `lvlut.tone.addr`, có backup 2 KB |
+| **Revert tone curve** | Trả lại đúng 2048 byte đã backup |
+
+Đây là **tầng đúng** cho curve log (1D tone), sai số < 1 code value (so với 14–23 khi nhét
+vào cube 25³).
+
+Guard an toàn: địa chỉ phải 4-byte aligned, không nằm trong ROM, không nằm vùng vector thấp,
+và **từ chối khi đang RECORDING**.
+
+### Vì sao địa chỉ là config chứ không phải hằng số
+Địa chỉ bảng tone là `*(*(param+24)+8)` — dữ liệu runtime (mục 12). Quét 54 MB ROM+RAM không
+thấy bảng (mục 13) ⇒ nó được dựng lúc chạy. Vì vậy code nhận địa chỉ từ config; chỉ cần một
+lần đo trên máy.
+
+### Việc duy nhất còn lại (cần máy thật)
+1. Bật `ogprobe`, tạo `ML/SETTINGS/OGPROBE_TONE.RUN`, vào LiveView, đợi ~15 s.
+2. Đọc `ML/LOGS/OGPROBE.LOG` → lấy địa chỉ bảng 2048 byte (mục `RESULT ... HIT`).
+3. Đặt `lvlut.tone.addr = 0x...` trong `ML/SETTINGS/lvlut.cfg`.
+4. Bấm **Apply CLog2 tone curve**, quay clip, so với clip CLog3.
+
+### Trạng thái cuối
+
+| Hạng mục | Trạng thái |
+|---|---|
+| Curve math | ✅ xong, selftest 15/15 |
+| Bảng tone 2048 byte | ✅ sinh được (`--tone-lut`) |
+| Tầng cube 3D (cho video) | ✅ xong |
+| Tầng 1D tone (đúng) | ✅ **code xong**, chờ địa chỉ từ máy |
+| Probe tìm bảng | ✅ xong (arm qua .RUN + CBR 12 s) |
+| Review Claude | ✅ 2 vòng, đã sửa hết phát hiện |
+| Test trên máy | ❌ chưa (không có máy trong phiên này) |
