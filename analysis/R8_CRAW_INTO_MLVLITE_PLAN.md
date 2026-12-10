@@ -86,8 +86,8 @@ Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08
 | # | Cần | Cách tìm |
 |---|---|---|
 | 1 | ~~Offset cờ init encoder~~ **ĐÃ TÌM RA: `MEM(0x12938) + 0x1A8 + 4*id`** (mục 3c) | Phase 0 chỉ cần xác nhận `MEM(0x12938) != 0` trong Movie LV và đọc cờ |
-| 2 | Offset "outstanding results" (EOS R: `+0x108`) | như trên, cạnh `FreeEncBuffer` |
-| 3 | `HPCopy` / `HPCopyAsync` R8 (EOS R `0xE0328A33` / `0xE0328AB1`) | grep symbol `System::HPCopy.c`; hoặc dùng `FIO_WriteFileIBus` (đã có) thay thế |
+| 2 | Offset "outstanding results" (EOS R: `+0x108`) — **chỉ cần nếu muốn tự biết khi nào free xong**; cách chắc chắn hơn là dùng chính **callback** (mục 3d) | dump `manager[0x00..0x200]`, hoặc đơn giản: chờ callback rồi mới `StartEncode` frame kế |
+| 3 | ~~HPCopy~~ **ĐÃ TÌM: 7 overload ở `0xE02BEB2A..0xE02BEDDE`, helper `0xE02BEAEE`** — nhưng **không bắt buộc**, `FIO_WriteFileIBus` đủ | (mục 3g) |
 | 4 | Pack config Mem1Path R8 (`+0x18` width field, `+0x64` pack[5] trên EOS R) | R8 đã có `RAW_LV_IMGC_STATE 0x16078` (+0x54 bpp, +0x58 width) trong `consts.h`; cần dump thêm vùng +0x60..+0x74 để xác định pack words |
 | 5 | ~~`ALGSMGR_Initialize` có chạy lúc boot?~~ **ĐÃ XÁC NHẬN: có** — đăng ký subsystem id `100 (0x64)` ở bảng `0xE0A2D288` (mục 3d), nên manager tồn tại sau boot | chỉ cần đọc `MEM(0x12938)` trong probe để chắc chắn |
 | 6 | Alias đọc được của main header trên R8 | thử `addr & 0x3FFFFFFF` + `0x40000000` (như EOS R) và `addr + 0x80000000` |
@@ -249,6 +249,61 @@ Phase 0 bằng cách gọi trực tiếp.
 
 **⇒ 0 patch, 0 MMU page, 0 đụng code Canon** — giảm hẳn cả lớp rủi ro mà `ogate` đang mang.
 Đây là lý do nên ưu tiên CRX cho phần RAW lossless, và để `ogate` lo phần khung hình.
+
+
+### 3f. `StartEncode` là **IPC**: post event 2 vào queue `mgr+0x4` — và bảng type của `desc[0]`
+
+Phần cuối của `ALGSMGR_StartEncode @0xE0A2D0EC` (đọc trực tiếp từ ROM) cho biết toàn bộ đường đi:
+
+```asm
+; r5 = request 0x70 byte vừa cấp; đã set:
+;   [r5+0x08] = bản copy descriptor, [r5+0x0C] = cb, [r5+0x10] = ctx,
+;   [r5+0x14] = 0, [r5+0x18] = n, [r5+0x20] = 0
+0xE0A2D1BE  ldr r0,[r5,#8]        ; desc copy
+0xE0A2D1C0  ldr r1,[r0,#0]        ; r1 = desc[0] = ENCODE TYPE
+0xE0A2D1C2  movs r0,#190          ; 0xBE
+0xE0A2D1C4  cmp  r1,#23
+0xE0A2D1C6  bcs  (type >= 23)
+0xE0A2D38C  tbb  [pc, r1]         ; ★ bảng nhảy theo TYPE (23 entry, mỗi entry 1 byte)
+   ; type 0..12  -> 0x0C -> 0xE0A2D390 + 2*0x0C = 0xE0A2D3A8   (giữ r0 = 190)
+   ; type 13..   -> 0x34 -> 0xE0A2D3F8: movs r0,#100 ; b 0xE0A2D3A8
+0xE0A2D3A8  str  r0,[r5,#0x50]    ; request[0x50] = 190 (hoặc 100)
+0xE0A2D3AE  movs r2,#2            ; ★ EVENT ID = 2
+0xE0A2D3B0  ldr  r1,[r9]          ; r1 = MEM(0x12938)
+0xE0A2D3B8  ldr  r0,[r1,#4]       ; r0 = mgr+0x4  = queue
+0xE0A2D3BA  bl   0xE0845720       ; post event 2, arg = request r5
+   ; nếu lỗi (bit0): free request + desc copy, rồi assert
+```
+
+**Kết luận:**
+
+1. `ALGSMGR_StartEncode` **không encode** — nó dựng một request `0x70` byte rồi **post event 2**
+   vào queue `mgr+0x4`; task của algsmgr làm việc thật. Vì vậy hàm trả về **rất nhanh** và
+   mọi việc nặng (kể cả gọi callback) xảy ra trong task đó.
+2. **`desc[0]` là encode type**, hợp lệ `0..22`. `tbb` chia 2 nhóm: **0..12** (nhóm của chúng
+   ta, `request[0x50] = 190`) và **≥13** (`request[0x50] = 100`). `type = 0` (lossless CR3 theo
+   EOS R) nằm an toàn trong nhóm đầu.
+3. Request layout (để debug/verify): `+0x08` desc copy, `+0x0C` cb, `+0x10` ctx, `+0x14` 0,
+   `+0x18` n, `+0x20` 0, `+0x50` 190.
+
+**Bảng event đầy đủ trên R8** (đều trên queue `mgr+0x4`):
+
+| Event | Nghĩa | Nguồn |
+|---|---|---|
+| **2** | StartEncode | `0xE0A2D3AE` |
+| **4** | FreeEncBuffer | `0xE0A2D6FA` |
+| **7** | FreeAllEncBuffer | `0xE0A2D762` |
+| **10** | NotifyEndEncode | `0xE0A2D7B4` |
+
+### 3g. `HPCopy` trên R8 — có, nhưng **không bắt buộc** cho CRX
+
+`"System::HPCopy.c"` @ `0xE02BEEE4`; có **7 hàm** tham chiếu: `0xE02BEB2A`, `0xE02BEBAC`,
+`0xE02BEC0E`, `0xE02BEC7E`, `0xE02BECEC`, `0xE02BED68`, `0xE02BEDDE` (các overload
+copy đồng bộ/async/khối), tất cả gọi helper chung `0xE02BEAEE`.
+
+Với CRX **không cần** HPCopy nếu dùng `FIO_WriteFileIBus` (đã có trên R8) để ghi chunk thẳng
+ra thẻ — đây là đường EOS R cũng chọn. HPCopy chỉ cần nếu muốn copy chunk vào slot DRAM3 của
+`mlv_lite` (cách A ở Phase 2).
 
 
 ## 4. R8 đã có sẵn gì (không phải viết lại)
