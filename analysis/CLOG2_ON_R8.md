@@ -356,3 +356,35 @@ vùng RAM chưa quét (`0x01xxxxxx`, `0x26xxxxxx`, `0x44xxxxxx`).
 | Bảng tone 2048 byte | ✅ sinh được, **chưa có chỗ ghi** (chưa tìm ra bảng đích) |
 | Probe tìm bảng | ✅ có, đã chạy, **âm tính** trên ROM |
 | Áp vào tầng 1D trên máy | ❌ chưa — cần địa chỉ bảng |
+
+---
+
+## 11. Kết quả review bằng Claude
+
+Bridge Claude chạy được ở lần thử thứ 4 (3 lần đầu timeout). Nhận xét chính:
+
+### Đúng / không lỗi
+- `clog3_to_clog2()` **đúng**: `clog3_decode()` là nghịch đảo chính xác của cả 3 nhánh
+  `clog3_encode()`; hai điểm graft liên tục tại `y = 0.097465` và `0.152779`;
+  `clog2_encode()` khớp Canon Log 2 v1.2 kể cả nhánh âm; anchor 18 % = 0.34339 / 0.39825.
+- `write_tone_lut()` **đúng format**: 2048 byte phẳng khớp đúng packer
+  `b0 | b1<<8 | b2<<16 | b3<<24` đọc từ `ptr + i*4`.
+
+### Lỗi / thiếu — **đã sửa hết**
+| # | Vấn đề | Đã sửa |
+|---|---|---|
+| 1 | Help text vẫn ghi "512-entry (4 bytes/entry)" | ✅ sửa thành "2048-byte" |
+| 2 | Comment selftest vẫn ghi "512 entries x 4 bytes, one byte per channel" | ✅ sửa |
+| 3 | Selftest **không test graft trên** (`L3_HI_Y`) | ✅ thêm check, delta 6.5e-09 |
+| 4 | Check `n == 2048` luôn đúng (hàm trả default) | ✅ thay bằng so từng entry với curve (max 0.50 LSB) |
+| 5 | Check "monotonic" sẽ pass cả bảng hằng | ✅ thêm check "không phải hằng" + anchor 18 % = 102 |
+| 6 | Không đóng file trong selftest | ✅ dùng `with open(...)` |
+| 7 | Chưa nêu giả định legal-range vs full-range | ✅ ghi rõ trong docstring + mục 12 |
+
+### Rủi ro còn mở (reviewer nêu, **chưa giải được**)
+- Curve Canon v1.2 cho **legal range** (black 64 / white 940 trên 10-bit). Nếu thanh ghi tone
+  của máy index **full range** (0..1023) thì bảng cần rescale cả input lẫn output.
+  **Chỉ biết được khi dump được bảng runtime** — xem mục 10.2.
+- Chưa chứng minh output là 8-bit, và index `i/2047` so với `i/2048`.
+- Vùng input thấp (CLog3 code < ~187) bị clamp về 0 — đúng theo toán, nhưng cần biết hardware
+  có chấp nhận 0 ở đầu bảng không.

@@ -68,6 +68,10 @@ CLOG3_18 = 0.343389373    # y for an 18 % grey card
 CLOG2_18 = 0.39825469
 
 
+def clamp01(x):
+    return 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
+
+
 def clog3_decode(y):
     """CLog3 code value -> relative exposure (can be negative)."""
     if y < L3_LO_Y:
@@ -149,6 +153,13 @@ def write_tone_lut(path, entries=2048):
     with the same source pointer).
 
     So the file here is 2048 bytes, one 8-bit output code per input code.
+
+    OPEN QUESTION (raised in review, not resolvable without the camera): the
+    Canon v1.2 formulas above produce LEGAL-range code values (black 64, white
+    940 in 10-bit). If the hardware tone register indexes FULL-range codes
+    instead (0..1023), this table needs a legal<->full rescale on both the input
+    index and the output byte. Which one it wants is only knowable once the
+    runtime table is dumped - see analysis/CLOG2_ON_R8.md section 10.
     """
     d = os.path.dirname(path)
     if d:
@@ -230,24 +241,56 @@ def selftest():
           ("PASS" if brighter else "FAIL", "18% grey moves up, not down",
            CLOG3_18, clog3_to_clog2(CLOG3_18)))
 
-    # 6. tone table: 512 entries x 4 bytes, one byte per channel, monotonic
+    # 6. tone table: 2048 one-byte entries; content checked against the curve,
+    #    not just "monotonic" (a constant table is monotonic too - review finding).
     import tempfile
     fd, path = tempfile.mkstemp(suffix=".tone")
     os.close(fd)
     try:
         n = write_tone_lut(path)
-        data = open(path, "rb").read()
+        with open(path, "rb") as fh:
+            data = fh.read()
         good = (n == 2048 and len(data) == 2048)
         ok = ok and good
         print("  [%s] %-38s %d bytes" %
               ("PASS" if good else "FAIL", "tone table is 2048 x 1 byte", len(data)))
-        mono = all(data[i] <= data[i + 1] for i in range(len(data) - 1))
-        ok = ok and mono
-        print("  [%s] %-38s %d..%d" %
-              ("PASS" if mono else "FAIL", "tone table is monotonic",
-               data[0], data[-1]))
+
+        # every entry must equal the curve at the matching input
+        worst = 0
+        for i in range(len(data)):
+            want = clamp01(clog3_to_clog2(i / (len(data) - 1.0))) * 255.0
+            worst = max(worst, abs(data[i] - want))
+        good = worst <= 0.5
+        ok = ok and good
+        print("  [%s] %-38s max|err|=%.2f LSB" %
+              ("PASS" if good else "FAIL", "tone table matches the curve", worst))
+
+        # a table of all zeros / all 255 must be rejected
+        bad = all(b == 0 for b in data) or all(b == 255 for b in data)
+        ok = ok and not bad
+        print("  [%s] %-38s" % ("PASS" if not bad else "FAIL",
+                                "tone table is not a constant"))
+
+        # anchor: CLog3 18 % grey must land on round(CLog2 18 % * 255) = 102
+        idx = int(round(CLOG3_18 * (len(data) - 1)))
+        got = data[idx]
+        want = int(round(CLOG2_18 * 255.0))
+        good = got == want
+        ok = ok and good
+        print("  [%s] %-38s got=%d want=%d" %
+              ("PASS" if good else "FAIL", "18% grey entry in the table", got, want))
     finally:
         os.unlink(path)
+
+    # 7. the upper graft point must be continuous too (review finding: only the
+    #    lower one was tested)
+    hi_lo = clog3_encode(clog3_decode(L3_HI_Y) - 1e-9)
+    hi_hi = clog3_encode(clog3_decode(L3_HI_Y) + 1e-9)
+    good = abs(hi_hi - hi_lo) < 1e-6
+    ok = ok and good
+    print("  [%s] %-38s delta=%.2e" %
+          ("PASS" if good else "FAIL", "Log3 continuous at upper graft",
+           hi_hi - hi_lo))
 
     print("selftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
@@ -260,7 +303,7 @@ def main():
     ap.add_argument("--rom", default=os.path.join(HERE, "..", "qemu_model",
                                                   "flash", "gang100.bin"))
     ap.add_argument("--tone-lut", metavar="PATH",
-                    help="write the 512-entry 1D tone table (4 bytes/entry)")
+                    help="write the 2048-byte 1D tone table (one 8-bit entry per input)")
     ap.add_argument("--export-post", metavar="DIR",
                     help="write exact 1D .cube curves for post tools")
     ap.add_argument("--selftest", action="store_true")
