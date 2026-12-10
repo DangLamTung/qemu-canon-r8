@@ -350,6 +350,28 @@ if [ -f "$HERE/scripts/prepare_craw_test_card.sh" ]; then
         || fail "prepare_craw_test_card.sh writes the wrong config file"
     ok "prepare_craw_test_card.sh is valid and writes ML/SETTINGS/mlv_lite.cfg"
 fi
+# CLog2 tooling: the curve maths must reproduce Canon's published anchor points,
+# and the generated .lut must exist with the size lvlut accepts.
+if [ -f "$HERE/scripts/clog2_make.py" ]; then
+    python3 "$HERE/scripts/clog2_make.py" --selftest > /tmp/r8_clog2_st.out 2>&1 \
+        || fail "clog2_make.py --selftest failed (see /tmp/r8_clog2_st.out)"
+    ok "CLog2 curve reproduces Canon's anchor points and maps CLog3->CLog2"
+
+    C2="$HERE/sd_card/ML/LUT/clog2.lut"
+    if [ -f "$C2" ]; then
+        sz=$(wc -c < "$C2" | tr -d ' ')
+        [ "$sz" = "62500" ] || [ "$sz" = "187500" ] \
+            || fail "clog2.lut has size $sz; lvlut accepts 62500 or 187500"
+        ok "clog2.lut present and sized for lvlut ($sz bytes)"
+    fi
+    # the option must exist in the module, not just the file
+    if [ -f "$HERE/sd_card/ML/MODULES/lvlut.mo" ]; then
+        strings -a "$HERE/sd_card/ML/MODULES/lvlut.mo" | grep -q "clog2.lut" \
+            || fail "staged lvlut.mo has no CLog2 option (stale build?)"
+        ok "staged lvlut.mo offers the CLog2 LUT option"
+    fi
+fi
+
 # the C-RAW data-collection strings must be in the staged module, else the
 # experiment produces no log at all
 if [ -f "$HERE/sd_card/ML/MODULES/mlv_lite.mo" ]; then
