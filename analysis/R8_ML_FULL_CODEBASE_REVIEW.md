@@ -272,13 +272,94 @@ Hai chi tiết nhỏ (mức C), không phải lỗi chức năng:
    làm tròn **xuống** về 0 thay vì làm tròn gần nhất ⇒ sai tối đa 1/8 stop. Chấp nhận được,
    nhưng nên ghi chú.
 
+## 8e. 🔴 A — Toàn bộ overlay LiveView của R8 chạy ở **~4.7 Hz**
+
+Đây là phát hiện ảnh hưởng người dùng rõ nhất của vòng này.
+
+Task overlay chính `livev_lopriority_task` (`zebra.c`), mỗi vòng lặp làm: `_lv_vsync()`,
+magic zoom, `redraw()` (cropmarks), `display_filter_step()` (zebra / histogram / waveform /
+false color), rồi ngủ.
+
+Hai chỗ ngủ cộng lại:
+
+1. `src/vsync-lite.c:16-24` — `_lv_vsync()`:
+   ```c
+   #if defined(CONFIG_DIGIC_V) || defined(CONFIG_60D)
+       msg_queue_receive(vsync_msg_queue, ..., 100);   /* chờ tín hiệu thật */
+   #else
+       static int k = 0; k++;
+       msleep(mz ? (k % 50 == 0 ? MIN_MSLEEP : 10) : MIN_MSLEEP);
+   #endif
+   ```
+   R8 **không** thuộc nhánh DIGIC_V/60D ⇒ đi nhánh `msleep`, và `MIN_MSLEEP = 11`
+   (`platform/R8.150/consts.h:231`).
+
+2. `src/zebra.c:4182-4187` — khối R8 thêm một lần ngủ nữa:
+   ```c
+   #ifdef CONFIG_R8
+       /* 5 Hz is enough for static cropmarks and keeps Canon's LiveView fed. */
+       msleep(200);
+   #else
+       msleep(10);
+   #endif
+   ```
+
+⇒ chu kỳ vòng lặp ≈ **11 + 200 = 211 ms ≈ 4.7 Hz** (các port khác ~11–21 ms).
+
+**Vì sao đây là lỗi thiết kế, không chỉ là chậm:** comment biện minh cho *"static
+cropmarks"*, nhưng cùng một vòng lặp đó điều khiển **mọi** display filter. Zebra, histogram,
+waveform, false color, focus peaking đều cập nhật ~5 lần/giây — với cảnh động thì gần như
+không dùng được. Người dùng thấy "zebra giật", không phải "zebra sai".
+
+Cách đúng: tách nhịp — `redraw()` cropmarks có thể 5 Hz, nhưng `display_filter_step()` nên
+giữ ~30 Hz; hoặc đưa hệ số này thành config thay vì hằng số biên dịch.
+
+## 8f. 🟡 C — `vsync-lite.c` tạo message queue nhưng R8 **không bao giờ đọc**
+
+`vsync_init()` tạo `vsync_msg_queue`; `_lv_vsync_signal()` post vào đó. Nhưng
+`msg_queue_receive` chỉ tồn tại trong nhánh `CONFIG_DIGIC_V || CONFIG_60D`
+(`vsync-lite.c:18`). Trên R8 queue được tạo, được post (nếu spy được bật), và **không ai
+đọc** — `_lv_vsync` tự `msleep` thay vì chờ. Đây là code chết + một object OS thừa.
+
+## 8g. 🟡 B — `menu.c` tắt **toàn bộ** điều kiện tự đóng ML Menu trên R8
+
+Hai chỗ:
+
+`src/menu.c:4906-4911`:
+```c
+#ifdef CONFIG_R8
+    /* R8 ... does not require a Canon overlay dialog (0xC053) to keep ML Menu open */
+    return 1;
+#endif
+```
+`src/menu.c:5853-5860`: chỉ tự đóng menu khi `sensor_cleaning`; bỏ hết
+`initial_mode != shooting_mode`, `gui_state == GUISTATE_MENUDISP`, v.v.
+
+Đây là workaround hợp lý cho việc Canon LV trên R8 toggle state và đá người dùng ra khỏi
+menu sau ~0.5–1 s. Nhưng đánh đổi: khi Canon **thật sự** đổi mode (xoay dial, đổi
+photo/movie), ML Menu vẫn mở và vẫn hiển thị/cho sửa setting theo giả định cũ ⇒ nguy cơ
+hiển thị sai trạng thái. Chưa thấy guard nào bù lại (ví dụ kiểm `is_movie_mode()` mỗi lần
+redraw).
+
+## 8h. 🟢 Phần làm ĐÚNG: chặn event và cờ `ml_ui_capture_inputs`
+
+`src/gui.c:88-96`: khi ML Menu **hoặc** full-screen module đang mở, nuốt event
+`0 <= param < BGMT_PRESS_HALFSHUTTER (0x9F)`, giữ lại shutter `0x9F..0xA2`, event nền LV
+`0xAA/0xAB`, và system event `>= 0xB0` (card door, lock/power). Đây là thiết kế đúng và có
+chủ đích.
+
+Cờ `ml_ui_capture_inputs` (chỉ `fsgui` dùng) được **set** khi mở (`fsgui.c:1378`) và
+**clear** ở cả đường đóng UI (`:1274`) lẫn `fsgui_deinit()` (`:1816`) — đúng yêu cầu
+"release on EVERY exit path".
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
 |---|---|
 | `src/init.c` (11 block) | **đã rà** (vòng này) |
 | `src/lens.c` exposure path (11 block) | **đã rà** (vòng này) |
-| `src/lens.c` các block còn lại, `src/gui.c`, `src/menu.c`, `src/zebra.c`, `src/afma.c`, `src/raw.c` (chi tiết) | **chưa** |
+| `src/gui.c`, `src/menu.c`, `src/zebra.c` | **đã rà** (vòng này) |
+| `src/lens.c` các block còn lại, `src/afma.c`, `src/raw.c` (chi tiết) | **chưa** |
 | 25 module (mới rà ogate/mlv_lite/xpan_mmu/fsgui/fspost/silent/craw_rec/ogprobe) | **~10/25** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
 | Memory allocator + `shoot_malloc_suite`/`exmem` design | **chưa** |
@@ -302,6 +383,9 @@ Hai chi tiết nhỏ (mức C), không phải lỗi chức năng:
 | 8 | **B** | `run_test` leak 32 KB mỗi lần bấm (đã ghi nhận trong code) |
 | 9 | **A** | **251 `ASSERT()` không halt** — toàn bộ invariant check chỉ là log |
 | 10 | **B** | Task chẩn đoán boot chiếm 4 KB kernel stack + 2 lần SD I/O mỗi boot |
+| 11 | **A** | **Toàn bộ overlay LV chạy ~4.7 Hz** (11+200 ms mỗi vòng) — zebra/histogram/waveform/falsecolor |
+| 12 | **C** | `vsync-lite` tạo message queue nhưng R8 không bao giờ đọc |
+| 13 | **B** | `menu.c` tắt hết điều kiện tự đóng ML Menu trên R8 |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
