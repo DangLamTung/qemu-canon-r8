@@ -284,3 +284,58 @@ source), **B3** (pitch/packing/geometry giả định), **B8** (không gọi `al
 | 🟠 Trung bình (hỏng im lặng) | 5 (B4–B8) | Đều sửa được ngay |
 | 🟡 Thấp | 2 (B9, B10) | Sửa được, cần cân nhắc |
 | 🟢 Cosmetic | 2 (B11, B12) | Tuỳ |
+
+---
+
+## 9. Nhóm A hoàn tất + nhóm C đã code xong (lượt tiếp theo)
+
+### 9.1 Nhóm A — **đủ 7/7**
+B1, B4, B5, B6, B7, B9, B11 đã sửa ở lượt trước; lượt này thêm **B12**:
+`crx_write_vidf()` flush `ML/LOGS/CRAW_TEST.LOG` **ngay lần đầu encode lỗi**, vì nếu lỗi đó là
+triệu chứng đầu của encoder treo thì clip sẽ chết trước `stop()` và mất log.
+
+### 9.2 Nhóm C — Direct source + 4K + HFR
+
+**C1. Direct source** (`craw.direct`, mặc định **0 = tắt**)
+
+Encode thẳng từ frame RAW LiveView của Canon thay vì slot DRAM3 của mlv_lite:
+
+| Field | Nguồn |
+|---|---|
+| địa chỉ frame | `*(u64 *)(RAW_LV_IMGC_STATE + 0x88)` (consts.h:163) |
+| kênh/region | `*(u32 *)(RAW_LV_IMGC_STATE + 0xa0)`, lấy `& 0x0F` (0x22 ⇒ Ch2) |
+
+Mỗi frame log `C-RAW direct src=0x<hi><lo> region=0x<rr>` để lượt máy sau đối chiếu được ngay
+mà không cần thêm probe.
+
+**Tự động lùi về slot path** (theo tiêu chí Phase 3 của plan: encode > 60 % chu kỳ frame):
+
+```
+nếu ms*10 > frame_ms*6 hai lần liên tiếp  →  crx_direct_fallback = 1
+   log "direct source too slow (%d ms of %d ms frame) - falling back"
+```
+`frame_ms` lấy từ `fps_get_current_x1000()` nên tự đúng cho 23.98 / 25 / 29.97 / 50 / 59.94 / HFR.
+
+**C2. 4K** — không còn chặn cứng; thêm log/kiểm tra để lỗi hiện ra thay vì im lặng:
+- log `C-RAW geometry: WxH line=… bpp=14 enc=..-bit fps=.. direct=.. surface=..` mỗi đầu clip
+- **cảnh báo B3**: nếu `surface width != res_x` thì pitch encoder chắc chắn lệch → in WARNING
+- **cảnh báo slot không phải IBus**: nếu `dram_ch == 0` (DRAM3 alloc thất bại, ví dụ 4K cần
+  ~38 MB) thì nguồn là địa chỉ CPU mà encoder không đọc được → in WARNING một lần
+
+**C3. HFR / Open Gate** — không có guard nào chặn CRX theo fps hay crop; đường này dùng chung
+`res_x/res_y` và `video_mode_fps`. Việc còn lại là **đo trên máy** (bits/px, MB/s, có tụt frame
+không) — log đã có sẵn `frame N rc= ms= hs= n= chunk= total=`, cộng thêm fps + geometry ở trên.
+
+### 9.3 Kiểm chứng
+- build `-Werror`: **0 error, 0 warning**; `mlv_lite.mo` 83 856 byte
+- harness **PASS** (C-RAW CRX MLV test + tất cả check khác)
+- strings trong module đã staged có đủ 5 thông điệp mới + key config `craw.direct`
+
+### 9.4 Còn lại sau nhóm C
+| Việc | Vì sao chưa |
+|---|---|
+| **B2** (descriptor mất kênh DRAM của source) | cần biết layout descriptor — nhóm B |
+| **B3** pitch/packing | giờ đã **phát hiện** được nếu lệch (warning), nhưng chưa **sửa** được vì chưa biết encoder cần gì |
+| **B8** gọi `algsmgrEncInit` | cần đo trên máy xem cờ có được Canon set lại không |
+| **B10** crop offset | cần đo |
+| C1/C2/C3 **giá trị thật** (encode bao nhiêu ms, direct có nhanh hơn không, 4K có tụt frame không, HFR có chạy không) | **chỉ có máy mới trả lời** — code đã sẵn sàng ghi lại hết |
