@@ -248,11 +248,37 @@ bộ** buffer mỗi lần ⇒ mỗi boot có ít nhất **2 lần tạo/ghi/đó
 `task_create_own_stack`), vậy mà vẫn tiêu 4 KB kernel stack + 4 s + 2 lần SD I/O cho
 chẩn đoán. Hợp lý khi đang debug, nhưng nên có công tắc tắt cho bản dùng thật.
 
+## 8d. 🟢 Phần làm TỐT: đường exposure DIGIC X (`src/lens.c`)
+
+Không phải chỗ nào cũng có vấn đề. Đường exposure của R8 là phần được làm cẩn thận nhất:
+
+- `lens_raw_to_dx()` / `lens_dx_to_raw()` (`lens.c:1599-1640`) chuyển giữa đơn vị ML
+  (1/8 EV) và đơn vị "dx" của Canon (0x300 mỗi stop). **Có verify bằng giá trị thật**:
+  ISO 100 `raw 72 → 0x0F00`, ISO 200 `raw 80 → 0x1200`, aperture `raw 32 → 0x0900 = 2304`.
+- Comment ghi rõ đơn vị từng property (ISO 4 byte, SHUTTER/APERTURE 2 byte trên R8) và
+  ngày đo (2026-12-09).
+- Đường shutter **từ chối ghi** khi `dx <= 0` (`:2558-2560`) — đúng, vì giá trị âm không
+  có biểu diễn.
+
+Hai chi tiết nhỏ (mức C), không phải lỗi chức năng:
+
+1. Bảng `steps[][2]` có entry `{0x300, 8}` nhưng `frac = raw % 8` chỉ ∈ 0..7 ⇒ entry đó
+   **không bao giờ khớp (dead)**.
+2. `prop_set_rawaperture()` (`:2505`) gọi `prop_write_int(PROP_APERTURE, lens_raw_to_dx(...))`
+   **không kiểm `dx > 0`**, trong khi đường shutter thì có. Nếu `lens_raw_to_dx` trả 0 (giá
+   trị dưới gốc scale) thì aperture sẽ ghi dx=0. Read-back loop sẽ phát hiện sai và trả
+   false, nên không hỏng nặng — nhưng hai đường nên xử lý giống nhau.
+3. Với `frac` ∈ {1,2,6,7} (bước 1/8 EV không biểu diễn được bằng 1/3 hay 1/2 stop), hàm
+   làm tròn **xuống** về 0 thay vì làm tròn gần nhất ⇒ sai tối đa 1/8 stop. Chấp nhận được,
+   nhưng nên ghi chú.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
 |---|---|
-| `src/lens.c` (11 block R8), `src/init.c` (11 block), `src/gui.c`, `src/menu.c`, `src/zebra.c`, `src/afma.c`, `src/raw.c` (chi tiết) | **chưa** rà từng block |
+| `src/init.c` (11 block) | **đã rà** (vòng này) |
+| `src/lens.c` exposure path (11 block) | **đã rà** (vòng này) |
+| `src/lens.c` các block còn lại, `src/gui.c`, `src/menu.c`, `src/zebra.c`, `src/afma.c`, `src/raw.c` (chi tiết) | **chưa** |
 | 25 module (mới rà ogate/mlv_lite/xpan_mmu/fsgui/fspost/silent/craw_rec/ogprobe) | **~10/25** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
 | Memory allocator + `shoot_malloc_suite`/`exmem` design | **chưa** |
