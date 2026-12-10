@@ -274,6 +274,49 @@ It is harmless today because a full-tree grep finds **no use** of `LVAE_ISO_MIN`
 `src/` or `modules/`. It is listed so the first user does not inherit a wrong ISO floor
 silently.
 
+## S3-9. The button map is an unverified R5 copy, and six codes its own header calls non-existent are live triggers
+
+`platform/R8.150/gui.h` says so on line 4:
+
+```c
+/* Copied from R5, no idea if it correct */
+```
+and again further down:
+
+```c
+// Copied from R5, doesn't exist on R8
+#define BGMT_UNPRESS_UDLR            0x76
+#define BGMT_PRESS_UP_RIGHT          0x78
+#define BGMT_PRESS_UP_LEFT           0x79
+#define BGMT_PRESS_DOWN_RIGHT        0x7C
+#define BGMT_PRESS_DOWN_LEFT         0x7D
+...
+#define GMT_OLC_INFO_CHANGED         0xBB // not sure
+```
+
+They are not leftovers — they are used as **live event triggers**:
+
+| Code | Uses in `src/` | Where |
+|---|---|---|
+| `BGMT_UNPRESS_UDLR` | 24 | `menu.c:5136,6253,6265` - including `.short_btn_unpress = BGMT_UNPRESS_UDLR` (with an upstream `/* fixme: still needed? */`) |
+| `BGMT_PRESS_UP_LEFT` | 17 | `menu.c:5126,5264,6461` - diagonal-combo shortcuts |
+| `BGMT_PRESS_UP_RIGHT` | 12 | same `case` labels |
+| `BGMT_PRESS_DOWN_RIGHT` | 11 | diagonal-combo shortcuts |
+| `BGMT_PRESS_DOWN_LEFT` | 11 | diagonal-combo shortcuts |
+| `GMT_OLC_INFO_CHANGED` | 8 | OLC info change handling |
+
+So exactly one of these must be true: either R8 **does** emit these codes (in which case the
+header comment is wrong and should be deleted), or it does not (in which case every
+diagonal shortcut is dead and `short_btn_unpress` waits for an event that never arrives).
+Nothing in the tree decides which. This is verifiable in one QEMU/hardware session by
+logging `event->param` while pressing UP+LEFT etc.; until then the menu button state
+machine on R8 is unverified at the trigger level.
+
+`BGMT_LV -0xF3` (marked *"Codes below are WRONG: DNE in R5"*) is **not** in this group:
+it is only ever posted by `fake_simple_button(BGMT_LV)` (`movtweaks.c:235,266,270`) and
+consumed by `menu.c:5278 case BGMT_LV:`, so producer and consumer agree and the negative
+value is safe.
+
 ## S4-1. Packaging list does not match what is staged
 
 `platform/R8.150/modules.included` lists only `bench`, `file_man`, `mlv_lite`, while
@@ -364,6 +407,14 @@ regression when free memory drops after debugging.
   all three declared getters are defined, and `FPS_REGISTER_A 0xD2408198` /
   `+4 = 0xD240819C` match the sensor line-time registers the Open Gate work already
   touches, so the fps-override backend reads the right words.
+- **`platform/R8.150/afma.h` + `afma-dx.c` are accurate.** I re-disassembled the two
+  claimed entry points and the literal pool: `0xE0826776` really is
+  `push {r4,lr}; cbz r0; ldr r4,=0x15130; movs r2,#17; ldr r0,[r4,#4]; adds r0,#0x98;
+  blx memcpy; movs r0,#2; strb.w r0,[r1,#0xA8]; ldr r0,=0x8004001B; adds r0,#12;
+  b.w 0xE085AFDE`, and `0xE08267AE` is the 17-byte copy back out. The literals at
+  `0xE0826914`/`0xE0826918` are `0x00015130` and `0x8004001B`, so `+12 = 0x80040027` is
+  the right property id. The header's 17-byte map matches what the code writes. This is
+  the best-verified piece of the port and the model the rest should follow.
 - **`get_mlu()` returning 0 is correct, not a stub:** R8 is mirrorless, so there is no
   mirror lock-up; the only users (`lightsensor.c`, `flexinfo.c`) treat 0 as "no MLU",
   which is the right answer.
@@ -394,4 +445,7 @@ regression when free memory drops after debugging.
 6. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
    version headers and guard comments.
 7. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
-8. **S4-1** — make `modules.included` match the set that is actually tested.
+8. **S3-9** — log `event->param` for the diagonal presses once, then either delete the
+   "doesn't exist on R8" comment or `#undef` those six codes so the dead `case` labels go
+   away with the compiler's help.
+9. **S4-1** — make `modules.included` match the set that is actually tested.
