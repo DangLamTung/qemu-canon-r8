@@ -1,0 +1,257 @@
+# R8 `1.5.0` Magic Lantern port — bug review
+
+Review of the `magic-lantern-r8_build150` port (HEAD `998c037`, 115 commits, clean tree).
+Scope: the ML port only. QEMU emulation is out of scope.
+
+Every finding below was checked against the source, the ROM dump
+(`qemu_model/flash/gang100.bin`), or the built core's symbol table
+(`sd_card/ML/MODULES/R8_150.sym`). Nothing here is inferred from a comment alone;
+where a comment is wrong, that is stated with the code that contradicts it.
+
+Severity: **S1** = wrong behaviour or silent failure reachable by a user,
+**S2** = misleading/wrong documentation that will lead the next maintainer astray,
+**S3** = fragility / latent, **S4** = cosmetic or packaging.
+
+---
+
+## S1-1. EDMAC API is a set of **no-op stubs**, and `silent.mo` is built against them
+
+`platform/R8.150/function_overrides.c` (from `/** WRONG: temporary overrides to get
+CONFIG_HELLO_WORLD working **/`) defines eleven EDMAC entry points as empty functions:
+
+```c
+void SetEDmac(unsigned int channel, void *address, struct edmac_info *ptr, int flags) { return; }
+void ConnectWriteEDmac(unsigned int channel, unsigned int where) { return; }
+void ConnectReadEDmac(unsigned int channel, unsigned int where) { return; }
+void StartEDmac(unsigned int channel, int flags) { return; }
+void AbortEDmac(unsigned int channel) { return; }
+void RegisterEDmacCompleteCBR(...) { return; }
+void UnregisterEDmacCompleteCBR(...) { return; }
+void RegisterEDmacAbortCBR(...) { return; }
+void UnregisterEDmacAbortCBR(...) { return; }
+void RegisterEDmacPopCBR(...) { return; }
+void UnregisterEDmacPopCBR(...) { return; }
+```
+
+**Verified in the built core:** `SetEDmac` @ `0x001b78bd`, `ConnectWriteEDmac`
+@ `0x001b78bf`, `StartEDmac` @ `0x001b78c3`, `RegisterEDmacCompleteCBR` @ `0x001b78c7`
+(all in `R8_150.sym`).
+
+**Why this is a live bug:** `modules/silent/Makefile` links `silent.o` **and**
+`lossless.o`, and `sd_card/ML/MODULES/silent.mo` (31504 B) is staged on the card.
+`silent.mo`'s dependency file lists `SetEDmac`, and the module strings include
+`save_lossless_dng` / `Lossless DNG` / `DecodeLossless_ReadCBR`, i.e. the lossless DNG
+path is compiled in. `lossless.c:390` calls
+`SetEDmac(TTL_Args.RD1_Channel, ...)` — on R8 that is the empty function. The DNG
+lossless path therefore never sets up its DMA: it returns without moving any data and
+without a clear error, instead of failing loudly.
+
+`CONFIG_EDMAC_RAW_SLURP` is deliberately **not** defined on R8
+(`platform/R8.150/include/platform/state-object.h:42`), and R8 uses
+`CONFIG_EDMAC_MEMCPY_DX` → `src/edmac-memcpy-dx.c`. So the legacy API should either be
+removed (link error is better than a silent no-op) or implemented to return an error.
+
+Same class, smaller blast radius: `modules/raw_twk` and `modules/lv_rec` call
+`SetEDmac`/`StartEDmac` too, but neither is built for R8.
+
+## S1-2. Guessed "MVR" pointers are dereferenced in the movie-recording path
+
+`platform/R8.150/consts.h:262-272` marks the block itself:
+
+```
+#define MVR_190_STRUCT (*(void**)0x1ed8) // look in MVR_Initialize for AllocateMemory call;
+                                         // decompile it and see where ret_AllocateMemory is stored.
+#define MVR_BUFFER_USAGE 70 /* obviously wrong, don't try and record video
+#define MVR_FRAME_NUMBER (*(int*)(220 + MVR_190_STRUCT))
+#define MVR_BYTES_WRITTEN MEM((212 + MVR_190_STRUCT))
+```
+
+`0x1ed8` is the **190D** offset; the R8 address was never found (the comment is a TODO).
+These macros are nevertheless used by compiled R8 code:
+
+| File | Use |
+|---|---|
+| `src/bitrate.c:399` | `uint32_t bytes_written = MVR_BYTES_WRITTEN;` inside `measure_bitrate()`, called once per second while recording |
+| `src/bitrate.c:467,481` | `MVR_BUFFER_USAGE` compared with the configured warning level and printed as `%3d%%` |
+| `src/shoot.c:5388` | `RECORDING && MVR_FRAME_NUMBER < 10` |
+| `src/fps-engio.c:1920,1948` | `MVR_FRAME_NUMBER < 1`, and a `while (RECORDING && MVR_FRAME_NUMBER < video_mode_fps)` loop |
+| `src/zebra.c:3228` | `MVR_FRAME_NUMBER > 10` on a GUI event |
+| `src/audio-ak.c:637` | `MVR_FRAME_NUMBER < 30` selects a semaphore timeout |
+
+`is_mvr_buffer_almost_full` @ `0x001b42d1` and `show_mvr_buffer_status` @ `0x001b4305`
+are in the built core, so this code is live.
+
+Consequences on R8:
+- `MVR_BYTES_WRITTEN` / `MVR_FRAME_NUMBER` read from `*(0x1ed8) + const`. Whatever
+  `0x1ed8` holds on R8 is unrelated to the movie recorder, so these return meaningless
+  values. They land in mapped memory in practice (no fault observed in the movie tests
+  already run on this port), so the failure is **silent, not a crash**.
+- `MVR_BUFFER_USAGE` is the literal `70`, so the H.264 buffer percentage indicator
+  always shows `70%`, and `is_mvr_buffer_almost_full()` compares a constant against the
+  user's `buffer.warning.level` (default also 70, so it only misbehaves when the user
+  lowers the level).
+- `platform/R8.150/property_whitelist.h:32` blacklists `PROP_MVR_REC_START` with the
+  note *"probably related to MVR stubs being all wrong"* — the port already knows.
+
+This is the single most user-visible correctness issue in the port after S1-1.
+
+## S2-1. `features.h` states the opposite of what the code does (SGI / MMU remap)
+
+`platform/R8.150/features.h:36-45`:
+
+> *"src/sgi.c is compiled only for CONFIG_DIGIC_678X, but R8 defines CONFIG_DIGIC_X, so
+> register_wake_handler()/the SGI sleep-wake pair is not actually implemented on R8 …
+> Port sgi.c to DIGIC X (real GIC SGI …) before enabling these again."*
+
+That is **not true for this tree**:
+
+- `src/internals-common.h:32` derives the family automatically:
+  ```c
+  #if defined(CONFIG_DIGIC_VI) || ... || defined(CONFIG_DIGIC_VIII) || defined(CONFIG_DIGIC_X)
+    #define CONFIG_DIGIC_678X
+  #endif
+  ```
+  so `CONFIG_DIGIC_X` **implies** `CONFIG_DIGIC_678X`.
+- `src/sgi.c:14` guard is `#if defined(CONFIG_DIGIC_678X) && defined(CONFIG_SGI_HANDLERS)`
+  → both true → `sgi.c` **is** compiled.
+- The built core proves it: `R8_150.sym` contains `register_wake_handler` @ `0x00196d13`,
+  `sgi_wake_pending` @ `0x001d4f50`, `sgi_wake_handler_index` @ `0x001d4f54`.
+- Consequently the fallback stub in `src/patch_mmu.c:17`
+  (`#if !defined(CONFIG_SGI_HANDLERS)`) is **not** used, and the comment at
+  `src/patch_mmu.c:286` — *"because CONFIG_SGI_HANDLERS is off and CPU1 is never
+  TLB/cache synced"* — states the wrong reason, because `CONFIG_SGI_HANDLERS` is **on**.
+
+Risk: the next maintainer will either (a) spend time "porting sgi.c to DIGIC X" that is
+already done, or (b) misdiagnose a future boot hang as SGI-related. The actual current
+state is: SGI handlers exist; MMU remap runs with **one boot page**
+(`CONFIG_MMU_REMAP_PAGES 1`) and **zero** runtime pages
+(`CONFIG_MMU_RUNTIME_PAGES 0`) — which is what "stays inactive" was trying to say.
+
+## S2-2. Stale firmware-version references
+
+- `platform/R8.150/internals.h:2` — *"Camera internals for EOS R8 **1.4.0**"*, while
+  `platform/R8.150/Makefile` sets `FW_VERSION = 150`.
+- `platform/R8.150/function_overrides.c:2` — *"Function overrides needed for R8 **1.4.0**"*.
+- `platform/R8.150/consts.h` has 3 blocks explicitly *"Measured on R8 1.4.0"*
+  (RscMgr pools at :195, DRAM3 WorkMem areas at :209) and 6 marked 1.5.0.
+  The 1.4.0 tables are used to size real allocations (`shoot_malloc_suite`,
+  `exmem_dram3_alloc`), so they carry risk if 1.5.0 moved the pools.
+
+## S3-1. Placeholder stub address `0xe9999999`
+
+`platform/R8.150/stubs.S:209`:
+```c
+THUMB_FN(0xe9999999,  PlayMovieGuideApp_handler)   // PlayMovieGuideApp DNE on R8
+```
+R8 has no such app, so there is nothing to bind. It is currently harmless **only**
+because the single user compares the address instead of calling it
+(`src/gui-common.c:847`). Any future caller jumps into unmapped memory. A dedicated
+`#define ... 0` with a documented "do not call" would be safer than a magic address.
+
+## S3-2. Hard-coded RAM-module addresses with no validation
+
+`platform/R8.150/stubs.S:90-91`:
+```c
+/* RPC: RAM code (module at 0xdffc5000). */
+THUMB_FN(0xdffc750e, _request_RPC)
+THUMB_FN(0xdffc752e, clear_RPC_request)
+```
+These are addresses inside a **Canon RAM module**, not ROM. They are used by
+`src/dryos_rpc.c` (inter-core RPC, also referenced from `patch_mmu.c`). If Canon loads
+or relocates that module differently in another mode (or in a future firmware), the call
+goes to whatever happens to be mapped there. There is no runtime sanity check.
+
+## S3-3. Constants copied from the 50D, explicitly marked wrong
+
+`platform/R8.150/consts.h:235-262` groups them under
+*"Definitely wrong / hacks / no testing at all"* and *"this block all copied from 50D,
+and probably wrong, though likely safe"*:
+
+`IMGPLAY_ZOOM_LEVEL_ADDR (0x2CBC)` (marked `//wrong`), `FOCUS_CONFIRMATION 0`
+(*"wrong, but safe, no focus lock"*), `LV_BOTTOM_BAR_DISPLAYED 0x0` (*"wrong, fake
+bool"*), `FASTEST_SHUTTER_SPEED_RAW 160`, `MAX_AE_EV 2`, `FLASH_MAX_EV 3`,
+`FLASH_MIN_EV -10`, `COLOR_FG_NONLV 80`, `AF_BTN_HALFSHUTTER 0`, `AF_BTN_STAR 2`,
+`GUIMODE_WB 5`, `GUIMODE_FOCUS_MODE 9`, `GUIMODE_DRIVE_MODE 8`,
+`GUIMODE_PICTURE_STYLE 4`, `GUIMODE_Q_UNAVI 0x18`, `GUIMODE_FLASH_AE 0x22`,
+`GUIMODE_PICQ 6`.
+
+These feed menu/GUI logic; because they are guesses, any ML UI that depends on Canon's
+GUIMODE identity is unreliable on R8. `FOCUS_CONFIRMATION 0` also means ML cannot report
+focus confirmation.
+
+## S3-4. LVAE fields unknown
+
+`platform/R8.150/consts.h:96-97`:
+```c
+//#define LVAE_ISO_HIS    (*(uint8_t* )(LVAE_STRUCT+0xXX)) // no idea, not referenced in ./src?!
+//#define LVAE_ISO_SPEED  (*(uint8_t* )(LVAE_STRUCT+0xXX)) //WRONG, not sure how to follow
+```
+Consequence is already documented in `features.h`: `FEATURE_EXPO_OVERRIDE` stays off
+because it would rely on an unverified `CONTROL_BV` offset (`LVAE_STRUCT+0x28` vs
+`+0x40`). Exposure override / display gain are therefore unavailable.
+
+## S3-5. Faked GUI internals
+
+`platform/R8.150/function_overrides.c`:
+- `gui_init_end()` — empty.
+- `GUI_Control()` — reimplemented on `gui_enqueue_message(0, bgmt_code, obj, arg)`.
+- `winsys_bmp_dirty_bit_neg` — a plain `int` in ML's own `.bss`
+  (`consts.h:240` calls it *"faked via function_overrides.c"*).
+
+These are honest workarounds, but they mean ML's redraw bookkeeping does not track
+Canon's real dirty bit. Symptom class: stale or torn overlay regions.
+
+## S4-1. Packaging list does not match what is staged
+
+`platform/R8.150/modules.included` lists only `bench`, `file_man`, `mlv_lite`, while
+`sd_card/ML/MODULES/` holds 25 `.mo` files (including `ogate.mo`, `ogprobe.mo`,
+`craw_rec.mo`, `silent.mo`, `lua.mo`). A `magiclantern.zip` built from this tree would
+ship 3 modules; the card the port is actually tested from has 25. Not a runtime bug, but
+it makes "what is part of this port" ambiguous.
+
+## S4-2. Our own modules (added in this project, not upstream)
+
+Not part of the port proper, but they ship on the same card and were reviewed here for
+completeness:
+
+- `modules/craw_rec/craw_rec.c` — log line uses `%p` (`snprintf(..., "obj=%p ...")`),
+  which ML's `vsnprintf` does not support: it prints `obj=p`. Should be `0x%x`.
+- `modules/craw_rec/craw_rec.c` — the `craw_arm == 2` path dereferences
+  `*(volatile uint32_t *)ctx` and then `ctx + 0x28` **without** the range check that
+  `ogprobe.c` uses (`ctx >= 0x4000 && ctx < 0x3F000000`). A garbage `*(0x2BEC4)` would
+  fault.
+- MLV CRX flag: `craw_rec`/`ogprobe`/`tools/crx_pack.py` use `0x10`; the EOS R fork's
+  working `crx2mlv.py` expects **`0x1000`**. Files written by this port are rejected by
+  that converter.
+
+---
+
+## What is *not* a bug (checked and clean)
+
+- **`CONFIG_R8` is defined.** `platform/Makefile:52` passes `-DCONFIG_$(MODEL)=1`, so all
+  56 `#ifdef CONFIG_R8` blocks in `src/` are live (the R8 LiveView readout table in
+  `src/raw.c:933` is compiled).
+- **No duplicate or out-of-ROM stubs.** All 118 `THUMB_FN` entries have unique addresses
+  and names; the only two outside the ROM range are the documented RAM-module RPC pair,
+  and the only odd address is the documented `0xe9999999` placeholder.
+- **`apply_patches()` size guard** works on R8 via the family macro: `CONFIG_DIGIC_X`
+  implies `CONFIG_DIGIC_678X`, so the `size < 4` rejection at `src/patch.c:103` applies.
+- **Property writes are gated correctly**: `is_prop_allowed()` is checked before any
+  length/assert work, and the whitelist holds exactly two properties, each with a
+  read-back story.
+
+---
+
+## Suggested order of work
+
+1. **S1-1** — make the EDMAC stubs return an error (or `#undef` them and let the link
+   fail). Today a user can enable `silent` and get a silent failure.
+2. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
+   comment says) or compile the MVR-dependent blocks out for R8; at minimum stop
+   printing a hard-coded `70%` and stop dereferencing `*(0x1ed8)`.
+3. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
+   `CONFIG_SGI_HANDLERS` if SGI is genuinely unwanted).
+4. **S2-2** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale version
+   headers.
+5. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
+6. **S4-1** — make `modules.included` match the set that is actually tested.
