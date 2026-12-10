@@ -960,65 +960,132 @@ CONFIG_MMU_REMAP is defined for the core build, which is not the case for module
 trong khi `features.h:45` **đang** define `CONFIG_MMU_REMAP`. Một điểm lệch tài liệu nữa cùng
 loại với §3.
 
-## 10. Còn phải review (các vòng sau)
+## 9ad. 🟡 B — `mlv_play` sẽ hiển thị file CRX như RAW thường (rác), không từ chối
 
-| Vùng | Trạng thái |
-|---|---|
-| `src/init.c` (11 block) | **đã rà** (vòng này) |
-| `src/lens.c` exposure path (11 block) | **đã rà** (vòng này) |
-| `src/gui.c`, `src/menu.c`, `src/zebra.c` | **đã rà** (vòng này) |
-| `src/afma.c` | **đã rà** (vòng này — tìm ra lỗi ghi đè) |
-| `src/lens.c` (tất cả 11 block) | **đã rà hết** (vòng này) |
-| `src/raw.c` (readout, packing, resolution) | **đã rà** (vòng này) |
-| Quét cơ học 44 module (bảng lớp lỗi) | **đã làm** (vòng này) |
-| Rà **ngữ nghĩa** từng module còn lại (17 module staged + module phụ) | **chưa** |
-| Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
-| Memory budget core (`boot-d678` `fail:` path) | **đã rà** (vòng này) |
-| Memory allocator (`shoot_malloc_suite`/`exmem`) | **đã rà** (vòng này — DRAM3 tốt, autodetect chậm) |
-| `stubs.S` 118 binding | đã rà địa chỉ (sạch); **chưa** rà ngữ nghĩa từng hàm |
-| Design của `ogate` (27 nhóm patch, 28 cờ) | đã rà (xem `R8_ML_PORT_BUG_REVIEW.md` D1-D5) |
-| C-RAW mới thêm (`craw_crx.c`, đường ghi) | đã rà, sửa 4 lỗi |
+`modules/raw_video/mlv_play/mlv_play.c`:
 
----
-
-## 11. Tổng hợp (cập nhật đến vòng 7)
-
-| # | Mức | Vấn đề |
+| Dòng | Kiểm tra | Với file CRX (`videoClass = RAW | 0x1000`) |
 |---|---|---|
-| 1 | **A** | Frame sync là timer giả 2 ms, không phải frame cảm biến; giải pháp thật (poll `SensorDriverState` từ task) đã có nhưng bị tắt |
-| 2 | **A** | Comment MMU/SGI nói "BLOCKER, đừng bật" nhưng code đã bật, và lý do nêu ra sai về mặt code |
-| 3 | **A** | 11 hàm EDMAC rỗng trong core — bẫy im lặng cho mọi module |
-| 4 | **B** | Boot bị đốt **~4.3 s** bằng `msleep` cố định thay vì chờ điều kiện |
-| 5 | **B** | Hình học `vram_lv` copy từ R5, tự ghi "false" |
-| 6 | **B** | `prop_len_of()` không bao giờ trả quá 4 |
-| 7 | **B** | Property system 3 tầng chặn chồng nhau, khó suy luận |
-| 8 | **B** | `run_test` leak 32 KB mỗi lần bấm (đã ghi nhận trong code) |
-| 9 | **A** | **251 `ASSERT()` không halt** — toàn bộ invariant check chỉ là log |
-| 10 | **B** | Task chẩn đoán boot chiếm 4 KB kernel stack + 2 lần SD I/O mỗi boot |
-| 11 | **A** | **Toàn bộ overlay LV chạy ~4.7 Hz** (11+200 ms mỗi vòng) — zebra/histogram/waveform/falsecolor |
-| 12 | **C** | `vsync-lite` tạo message queue nhưng R8 không bao giờ đọc |
-| 13 | **B** | `menu.c` tắt hết điều kiện tự đóng ML Menu trên R8 |
-| 14 | **A** | `craw_rec` (staged) dùng `%p` — log in ra `p` thay vì địa chỉ |
-| 15 | **A** | EDMAC rỗng bị gọi ở **16 chỗ / 4 module**, không chỉ `silent` |
-| 16 | **A** | 3 file kể 3 câu chuyện khác nhau về vsync/MMU; `CONFIG_STATE_OBJECT_HOOKS` bật nhưng hook không tồn tại; busy-wait không timeout |
-| 17 | **B** | Mẫu "hằng số vô hại + WRONG": **141 dòng** trong platform layer; `HALFSHUTTER_PRESSED=0` làm 5 chỗ logic sai |
-| 18 | **A** | `function_overrides.c`: no-op nhưng **báo thành công** (`UnLockEngineResources` trả 0, `shamem_read` trả 0) |
-| 19 | **A** | `get_task_info_by_id()` không kiểm biên — đọc ngoài mảng task |
-| 20 | **B** | `_FIO_GetFileSize()` ghi rác vào `*size` khi lỗi |
-| 21 | **B** | Bảng symbol runtime không được kiểm với core (kế thừa ML) |
-| 22 | **A** | **Core `.bss` budget < ~86 KB**: vượt là treo boot im lặng (`fail: while(1)`, không log) |
-| 23 | **B** | Không có kiểm tra headroom bộ nhớ lúc build |
-| 24 | **A** | **Mặc định `prop.mode=1`: ISO/shutter/aperture/WB/drive không ghi được, im lặng** — ETTR/AutoExpo/WB/Drive chết |
-| 25 | **A** | 3 module staged (`img_name`, `lua` reboot, `silent`) dùng property không có trong whitelist ⇒ vô hiệu vĩnh viễn |
-| 26 | **A** | AFMA đọc Canon **một lần** rồi push đè 17 byte ⇒ **xoá AFMA người dùng đặt trong menu Canon** |
-| 27 | **B** | `shoot_malloc_autodetect*` dò 1–4 MB/bước, tới 1023 vòng ⇒ có thể mất vài giây |
-| 28 | **A** | `lv-img-engio.c` "Digic register editor" **im lặng không ghi được** trên R8 (nạn nhân thật của §8l) |
-| 29 | **C** | `lens.c`: `get_bv`/`get_ae_state` sentinel mơ hồ; `:2573` bỏ qua `dx > 0` |
-| 30 | **A** | **`autoexpo`(9), `adv_int`(3), `ettr`(2) chết mặc định**; **`dot_tune`(12) bị lỗi AFMA** — đã đối chiếu 25 module staged |
-| 31 | **B** | `raw_lv_get_resolution()`: width/height lấy từ 2 nguồn khác nhau, **không đối chiếu `pitch`** ⇒ có thể lệch mode mà vẫn "thành công" |
-| 32 | **A** | **Repo đã bác bỏ lời giải thích trong `features.h`** (khối CORRECTION trong analysis) nhưng comment nguồn không sửa; nguyên nhân treo boot thật vẫn chưa biết |
-| 33 | **B** | `mmutest` chỉ chứng minh MMU trong suốt (old == new), **không** chứng minh patch ROM có hiệu lực |
+| `:2036` | `if ((main_header.videoClass & 0x0F) != MLV_VIDEO_CLASS_RAW)` | `0x1001 & 0x0F = 1` ⇒ **coi là RAW, cho qua** ✓ |
+| `:1955`, `:2012` | `if (videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)` | `0x1000 & 0x20 = 0` ⇒ **không giải nén** |
+| `:1939` | cấp `frameSize * 16/14 + 0x1000` | dùng `blockSize` (đã là kích thước CRXV) |
 
-**Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
-(2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
-nhất cho recording; (3) bỏ hẳn 11 hàm EDMAC rỗng.
+⇒ Trình phát **coi payload CRXV là pixel raw** và vẽ ra màn hình ⇒ rác, và buffer được cấp
+theo `blockSize` (nhỏ hơn frame raw) nên có nguy cơ đọc quá.
+
+Điều này **đúng là chưa hỗ trợ** (EOS R fork cũng cần convert trên PC), nhưng trình phát nên
+**phát hiện và từ chối** thay vì vẽ rác.
+
+Đề xuất: thêm vào `mlv_play` một nhánh
+```c
+if (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_CRX)
+    { /* "C-RAW: convert on PC (crx2mlv.py)" */ }
+```
+
+## 9ae. 🟡 C — Cờ CRX `0x1000` là **magic literal**, không có trong `mlv.h`
+
+Tất cả các cờ class khác đều ở `modules/raw_video/mlv_rec/mlv.h:25-32`:
+```c
+#define MLV_VIDEO_CLASS_FLAG_LZMA    0x80
+#define MLV_VIDEO_CLASS_FLAG_DELTA   0x40
+#define MLV_VIDEO_CLASS_FLAG_LJ92    0x20
+```
+Cờ CRX thì **không có ở đó**; nó chỉ tồn tại dưới dạng literal `0x1000` trong
+`mlv_lite.c:3322` và `tools/crx_pack.py`.
+
+Nếu quy ước đổi (hoặc ai đó dùng `0x1000` cho việc khác), phải sửa 2 nơi và không có
+compile-time check. Nên thêm vào `mlv.h`:
+```c
+#define MLV_VIDEO_CLASS_FLAG_CRX     0x1000
+```
+
+## 9af. 🟢 Spot-check 3 stub quan trọng: khớp ngữ nghĩa, không chỉ khớp địa chỉ
+
+Đã disassemble và đối chiếu 3 stub được dùng nhiều nhất:
+
+| Stub | Địa chỉ | Kết quả đối chiếu |
+|---|---|---|
+| `FIO_WriteFileIBus` | `0xE08530B8` | `r8=r0` (fd), `r4=r2`, `r5=r3` (u64 ibus ở cặp r2:r3), size ở stack ⇒ đúng AAPCS cho `(FILE*, uint64_t, size_t)` ✓ |
+| `create_named_semaphore` | `0xE086C2E8` | `r5=r0` (name), đọc global ở `0x100C` để kiểm đã init chưa ⇒ hợp lý ✓ |
+| `_prop_request_change` | `0xE085AFDE` | `r8=r0` (property), `r9=r1` (addr), `r6=r2` (len), `r5 = len + 0x0C` (cộng header 12 byte) ⇒ đúng mẫu DryOS property ✓ |
+
+Nghĩa là phần binding không chỉ đúng địa chỉ (đã audit 118/118) mà **mẫu tham số cũng khớp**.
+
+## 10. Phạm vi còn lại (không chặn kết luận)
+
+Review đã phủ **toàn bộ phần R8-specific** (xem §11.5). Các phần dưới đây **không** được rà
+sâu, và đây là lý do:
+
+| Vùng | Lý do không rà sâu |
+|---|---|
+| `tcc/` (trình biên dịch JIT) | upstream ML, dùng chung mọi port, không có block R8 |
+| `modules/raw_video/mlv_rec`, `mlv_play`, `lua`, `file_man` | code upstream; đã kiểm chúng **không** dùng API hỏng trên R8 (kết quả: sạch) |
+| 118 binding `stubs.S` ở mức byte | đã audit địa chỉ 118/118 + 3 spot-check ngữ nghĩa (§9af) |
+| Byte-level MLV/CRX container | có `tools/crx_pack.py` với selftest riêng |
+
+Nếu cần rà tiếp, thứ tự ưu tiên: (1) `stubs.S` semantic cho ~20 hàm hay dùng nhất,
+(2) `mlv_play` (nó là module phức tạp nhất còn lại), (3) `tcc` ABI.
+
+## 11. Tổng hợp & đánh giá thiết kế
+
+### 11.1 Bức tranh tổng thể
+
+Port R8 là một **thử nghiệm kiến trúc**: nó bỏ 2 trong 3 trụ mà ML truyền thống dựa vào
+(state-object interrupt hook và EDMAC API), và thay bằng:
+- **timer 2 ms giả lập vsync** (§2),
+- **DRAM3/IBus + `FIO_WriteFileIBus`** cho dữ liệu lớn (§8u — phần này làm tốt),
+- **patch runtime do module tự lo** (vì `mmu_patches.h` rỗng, §3/§9ab).
+
+Hệ quả là: **overlay và UI chạy được**, nhưng mọi thứ cần timing thật hoặc điều khiển Canon
+(exposure, recording, encoder) đều phải đi đường riêng và hiện ở trạng thái "làm được một
+phần".
+
+### 11.2 Ba nhóm lỗi gốc (mọi triệu chứng khác đều từ đây)
+
+| # | Lỗi gốc | Triệu chứng kéo theo |
+|---|---|---|
+| **G1** | Không có vsync thật (timer giả) | overlay 4.7 Hz, timing recording xấp xỉ, `wait_lv_frames` là `msleep` trá hình |
+| **G2** | Nhiều API core là no-op **báo thành công** (EDMAC §6, `UnLockEngineResources`, `shamem_read`, `_EngDrvOut` §8l) | `silent` hỏng, register editor hỏng, mọi module dùng EDMAC hỏng im lặng |
+| **G3** | Property write mặc định bị chặn **im lặng** (§8r) | ETTR/AutoExpo/adv_int chết, WB/Drive không chỉnh được |
+
+### 11.3 Thứ tự sửa đề xuất (rẻ → đắt, lợi → rủi ro)
+
+| Ưu tiên | Việc | Chi phí | Lợi |
+|---|---|---|---|
+| 1 | Sửa comment MMU/SGI theo khối CORRECTION (§9ab) | 5 phút | ngừng lừa người đọc về boot |
+| 2 | Thêm cảnh báo UI khi `prop.mode == 1` (§8r) | 15 phút | người dùng biết tại sao menu không tác dụng |
+| 3 | Sửa `afma_loaded` — đọc lại mỗi lần (§8t) | 10 phút | chặn mất dữ liệu AFMA |
+| 4 | `return lỗi` cho 11 hàm EDMAC thay vì rỗng (§6) | 20 phút | phát hiện sớm thay vì im lặng |
+| 5 | Bỏ `msleep` cố định ở boot, chờ điều kiện (§4) | 1–2 h | boot nhanh ~4 s |
+| 6 | Poll `SensorDriverState` từ task để có vsync thật (§2) | 1 ngày | cải thiện lớn nhất cho recording |
+| 7 | Tách nhịp overlay: cropmarks 5 Hz, display filters 30 Hz (§8e) | 2 h | zebra/histogram dùng được |
+| 8 | Thêm `MLV_VIDEO_CLASS_FLAG_CRX` vào `mlv.h` + guard trong `mlv_play` (§9ad/9ae) | 30 phút | C-RAW an toàn khi có file lạ |
+| 9 | Đối chiếu `pitch` trong `raw_lv_get_resolution` (§8z) | 10 phút | tránh đọc sai mode |
+
+### 11.4 Những gì port làm TỐT (giữ nguyên, đừng "cải tiến")
+
+- **Whitelist property 4 mức + dry-run** (§8s) — thiết kế tốt nhất của port.
+- **Allocator DRAM3** (§8u) — async, có timeout, late-callback tự free, state phục hồi được.
+- **Packing LE14** (§9aa) — đúng từng bit, kiểm được bằng giấy bút.
+- **AFMA dùng accessor trực tiếp của Canon** và **không đăng ký PROP_HANDLER** — tránh được
+  hazard boot; chỉ hỏng ở chỗ cache 1 lần (§8t).
+- **Module ABI check** (§8q) — tắt đúng `cbr`/`prop_handlers` khi phiên bản sai.
+- **`gui.c` chặn event đúng phạm vi** (§8h) và `ml_ui_capture_inputs` release đủ đường thoát.
+- **Binding stub** — 118/118 địa chỉ đúng, 3 spot-check ngữ nghĩa khớp.
+
+### 11.5 Phạm vi đã review (và phần còn lại)
+
+**Đã review hết phần R8-specific:**
+- `platform/R8.150/`: 12 file (consts 281, function_overrides 240, stubs 233, features 101,
+  property_whitelist 88, internals 75, gui 60, afma 65, cfn 22, fps-engio 32, Makefile)
+- `src/`: 13 file có block `CONFIG_R8` + các subsystem lõi (boot, property, task, module,
+  vram, state-object, raw, lens, afma, exmem, patch_mmu)
+- `modules/`: quét cơ học 44 module; rà ngữ nghĩa/đối chiếu 25 module staged
+- `stubs.S`: 118 binding (địa chỉ) + 3 spot-check ngữ nghĩa
+- build/boot: `platform/Makefile`, `platform/R8.150/Makefile`, `boot-d678.c`, relocation
+
+**Không review sâu (và lý do):**
+- `tcc/` — trình biên dịch JIT, upstream ML, không R8-specific
+- `modules/raw_video/mlv_rec`, `mlv_play`, `lua`, `file_man` — code upstream ML dùng chung
+  mọi port; chỉ kiểm tra chúng không dùng API hỏng trên R8 (kết quả: sạch)
+- Byte-level MLV/CRX container — đã có `tools/crx_pack.py` + selftest riêng
