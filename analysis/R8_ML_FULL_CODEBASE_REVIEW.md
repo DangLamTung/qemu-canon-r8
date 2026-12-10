@@ -757,6 +757,47 @@ thì `max_compressed_size` hàng chục MB ⇒ vòng lặp chạy hàng chục l
 Đề xuất: cache kết quả autodetect (kích thước pool chỉ đổi khi record bắt đầu/kết thúc), hoặc
 dò theo bước lớn dần (4, 8, 16, 32 MB…) thay vì tuyến tính.
 
+## 8w. 🔴 A — "Digic register editor" trên R8 **im lặng không làm gì**
+
+Đây là ví dụ cụ thể của mẫu no-op ở §8l nên đáng ghi riêng.
+
+`src/lv-img-engio.c:344-352` (menu debug "Digic register editor"):
+```c
+digic_show();
+_EngDrvOut(digic_register, digic_value);
+_EngDrvOut(0xC0F06000, 1);        // apply the change
+```
+Trên R8, `_EngDrvOut` (`function_overrides.c:197`) chỉ ghi khi `reg >> 28 == 0xD`:
+- `0xC0F06000 >> 28 = 0xC` ⇒ **bị bỏ im lặng** (đây là register DIGIC 4 "apply")
+- `digic_register` do người dùng chọn: nếu không phải `0xD...` cũng bị bỏ
+
+⇒ Tính năng **hiển thị giá trị register và cho sửa**, nhưng mọi thao tác ghi đều mất. Không
+có thông báo. (Mức ảnh hưởng người dùng thấp vì là menu debug, nhưng nó chứng minh lớp lỗi
+ở §8l đã có nạn nhân thật, không chỉ trên lý thuyết.)
+
+Ngoài ra `src/` chỉ có **đúng 1** chỗ gọi `_EngDrvOut` với register literal — nghĩa là phần
+lớn code ML đã tránh được API này; rủi ro tập trung ở §6 (EDMAC) chứ không rải khắp nơi.
+
+## 8x. 🟡 C — `src/lens.c`: các block R8 còn lại (đã rà hết)
+
+Ngoài đường exposure chính (§8d), các block còn lại đều có comment nêu rõ nguồn:
+- `prop_set_rawshutter` (`:2554-2568`) — refuse khi `dx <= 0` ✓
+- `prop_set_rawiso` (`:2624`) — kiểm `prop_write_int` trả về, chờ readback 150 ms ✓
+- `iso_toggle` (`:2910`) — `+= 8` = 1 stop trên thang 1/8 EV ✓
+- `get_bv()` (`:3072`) — derive `BV = TV + AV − SV + EC` khi không có `AE_VALUE`; công thức
+  APEX đúng, comment nêu ngày đo
+- `get_ae_state()` (`:3090`) — trả 1 khi `lv && shutter && aperture`
+- `expo_override_active()` — trả 0 để ETTR đi đường an toàn ✓
+
+Ba chi tiết nhỏ:
+1. `get_bv()` trả **0** cho cả "không biết" lẫn "BV = 0" — sentinel mơ hồ (giống
+   `lens_raw_to_dx` trả 0).
+2. `get_ae_state()` **không kiểm ISO** — nếu ISO đang Auto thì "AE usable" = 1 dù tam giác
+   phơi sáng chưa đủ.
+3. `:2573` — `(void)prop_write_int(PROP_SHUTTER, lens_raw_to_dx(sx, 7));` **bỏ qua giá trị
+   trả về và không kiểm `dx > 0`**, trong khi đường chính ngay trên đó thì có. Nếu `sx` nằm
+   dưới gốc scale, hàm ghi dx = 0 vào PROP_SHUTTER.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -765,7 +806,8 @@ dò theo bước lớn dần (4, 8, 16, 32 MB…) thay vì tuyến tính.
 | `src/lens.c` exposure path (11 block) | **đã rà** (vòng này) |
 | `src/gui.c`, `src/menu.c`, `src/zebra.c` | **đã rà** (vòng này) |
 | `src/afma.c` | **đã rà** (vòng này — tìm ra lỗi ghi đè) |
-| `src/lens.c` các block còn lại, `src/raw.c` (chi tiết) | **chưa** |
+| `src/lens.c` (tất cả 11 block) | **đã rà hết** (vòng này) |
+| `src/raw.c` (chi tiết) | **chưa** |
 | Quét cơ học 44 module (bảng lớp lỗi) | **đã làm** (vòng này) |
 | Rà **ngữ nghĩa** từng module còn lại (17 module staged + module phụ) | **chưa** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
@@ -808,6 +850,8 @@ dò theo bước lớn dần (4, 8, 16, 32 MB…) thay vì tuyến tính.
 | 25 | **A** | 3 module staged (`img_name`, `lua` reboot, `silent`) dùng property không có trong whitelist ⇒ vô hiệu vĩnh viễn |
 | 26 | **A** | AFMA đọc Canon **một lần** rồi push đè 17 byte ⇒ **xoá AFMA người dùng đặt trong menu Canon** |
 | 27 | **B** | `shoot_malloc_autodetect*` dò 1–4 MB/bước, tới 1023 vòng ⇒ có thể mất vài giây |
+| 28 | **A** | `lv-img-engio.c` "Digic register editor" **im lặng không ghi được** trên R8 (nạn nhân thật của §8l) |
+| 29 | **C** | `lens.c`: `get_bv`/`get_ae_state` sentinel mơ hồ; `:2573` bỏ qua `dx > 0` |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
