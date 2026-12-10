@@ -474,7 +474,9 @@ Ràng buộc bắt buộc:
 #define R8_FN_GET_RING_LIST     0xE0A2D59Cu
 #define R8_FN_FREE_ENC_BUFFER   0xE0A2D6A2u
 #define R8_FN_FREE_ALL_ENC_BUF  0xE0A2D730u
-#define R8_MGR_INIT_FLAG(id)    (MEM(MEM(R8_ALGSMGR_PTR_GLOBAL)) + 0x1A8u + 4u * (id))
+/* MEM(0x12938) IS the manager object (StartEncode does `ldr r9,=0x12938; ldr r0,[r9]`),
+ * so this is ONE dereference, not two. */
+#define R8_MGR_INIT_FLAG(id)    (MEM(R8_ALGSMGR_PTR_GLOBAL) + 0x1A8u + 4u * (id))
 #define R8_RAWLV_STATE          0x00016078u   /* +0x54 bpp, +0x58 width, +0x80 base, +0x88 addr, +0xa0 DRAM ch */
 
 typedef uint32_t (*start_encode_fn)(const void *desc, uint32_t n,
@@ -559,3 +561,22 @@ typedef uint32_t (*free_enc_buffer_fn)(uint32_t handle, void *cb, void *ctx);
 | 7 | `FreeEncBuffer` không assert, log không có `ASSERT` của Canon |
 
 Đạt 7/7 ⇒ sang Phase 1. Trượt bất kỳ mục nào ⇒ dừng, gửi log `ML/LOGS/CRXPROBE.LOG`.
+
+---
+
+## 10. Trạng thái triển khai
+
+**Phase 0 probe: ĐÃ IMPLEMENT** — `modules/ogprobe/ogprobe.c`, mục menu
+**Debug → "CRX algsmgr probe (Phase 0)"**.
+
+- Biên dịch sạch với `-Werror` (0 warning), module 46 388 B.
+- 4 symbol mới (`create_named_semaphore`, `give_semaphore`, `take_semaphore`,
+  `take_semaphore_now`) đều có trong `R8_150.sym`.
+- `scripts/test_og_modules.sh` **PASS** toàn bộ (bao gồm "no ASSERT/CRASH in the QEMU log"
+  và "staged SD pairs a matching autoexec.bin + R8_150.sym").
+- Chạy **menu-only** (không có hook `MODULE_INIT`) vì đây là một lần encode thật: chỉ chạy
+  khi người dùng chủ động bấm, và bị từ chối nếu `RECORDING`.
+
+**Đã sửa một lỗi trong chính kế hoạch:** macro trong Phụ lục A viết
+`MEM(MEM(0x12938))` (dereference 2 lần) — sai. `MEM(0x12938)` **chính là** manager object
+(`StartEncode` làm `ldr r9,=0x12938; ldr r0,[r9]`), nên chỉ 1 lần. Code đã implement đúng.
