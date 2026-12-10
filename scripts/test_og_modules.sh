@@ -369,7 +369,16 @@ if [ -f "$HERE/scripts/clog2_make.py" ]; then
         strings -a "$HERE/sd_card/ML/MODULES/lvlut.mo" | grep -q "clog2.lut" \
             || fail "staged lvlut.mo has no CLog2 option (stale build?)"
         ok "staged lvlut.mo offers the CLog2 LUT option"
+        strings -a "$HERE/sd_card/ML/MODULES/lvlut.mo" | grep -q "clog2_tone.bin" \
+            || fail "staged lvlut.mo has no 1D tone-curve path (stale build?)"
+        ok "staged lvlut.mo has the 1D tone-curve apply/revert path"
     fi
+    # the 1D tone table must exist and be exactly the size the engine consumes
+    TONE="$HERE/sd_card/ML/LUT/clog2_tone.bin"
+    [ -f "$TONE" ] || fail "missing $TONE"
+    tsz=$(wc -c < "$TONE" | tr -d ' ')
+    [ "$tsz" = "2048" ] || fail "clog2_tone.bin is $tsz bytes, expected 2048"
+    ok "clog2_tone.bin is the 2048-byte 1D tone table"
 fi
 
 # the C-RAW data-collection strings must be in the staged module, else the
