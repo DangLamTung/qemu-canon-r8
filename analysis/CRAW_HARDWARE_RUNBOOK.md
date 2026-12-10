@@ -85,3 +85,31 @@ mình nạp bản đã sửa (đã build xong, chờ cắm thẻ lại để cop
 ## Nếu muốn quay raw bình thường lại
 
 `ML/SETTINGS/mlv_lite.cfg` → `raw.output_format = 0` (raw 14-bit không nén).
+
+
+---
+
+## ĐÍNH CHÍNH sau crash 22:03 (CRASH01.LOG) — **50p là nguyên nhân**
+
+`CRASH01.LOG`:
+```
+ASSERT: nullptr
+at Prima::SensorDriverState.c:2841, ImgSche
+lv:1 mode:3   isp: comp=2000005 wait=56 miss=52
+r8diag: row=6 slot=6 mv=1 res=0 fps=50 crop=0
+```
+- `row=6 slot=6` = **họ readout 4K 50/60p** (map `0xE1393C9C`: row 6 = 4K 50/60p, row 13 = 4K crop/HI_FPS)
+- `fps=50` → camera đang ở **50p movie**
+- `miss=52` → rất nhiều frame/interrupt bị nhỡ
+
+⇒ **Bật RAW (hoặc CRX) khi đang ở 50p sẽ assert Canon's image scheduler** (`ImgSche`).
+`CRASH00.LOG` trước đó là cùng bản chất ở `:2858` (INT-10h) với `row=9 slot=9`, cũng `fps=50`.
+
+**Đã sửa trong code (bản trên thẻ):**
+1. `raw_main_update()`: nếu bật RAW khi `video_mode_fps > 30` → tự tắt lại, hiện
+   `OFF (need 24/25/30p)` thay vì để raw path chạy.
+2. Đầu clip: từ chối bằng NotifyBox nếu `video_mode_fps > 30`.
+
+⇒ **Bắt buộc đặt 24 / 25 / 29.97 / 30p** trước khi bật RAW video hoặc quay C-RAW.
+Đây không phải hạn chế tạm của code — port này chưa hỗ trợ raw tap ở 50p; 50p là
+readout nhanh khác hẳn (row 6) và Canon's image schedule không chấp nhận.
