@@ -676,6 +676,48 @@ Nói công bằng: cơ chế này được làm cẩn thận hơn hầu hết ph
 
 Vấn đề duy nhất là **default + thiếu thông báo** (§8r), không phải bản thân cơ chế.
 
+## 8t. 🔴 A — AFMA trên R8: đọc Canon **một lần duy nhất** rồi ghi đè bằng dữ liệu cũ
+
+`src/afma.c:34-43`:
+```c
+static int afma_loaded = 0;
+
+static void afma_sync_from_canon()
+{
+    if (afma_loaded) return;                 /* ← đọc đúng 1 lần trong cả phiên */
+    R8_GUI_GetAfMicroAdjustment(afma_buf);
+    afma_loaded = 1;
+}
+```
+`afma_loaded` **không bao giờ được reset** (grep chỉ ra 3 chỗ: khai báo, đọc, gán 1).
+
+Đường ghi (`set_afma`, `:86-126`):
+```c
+afma_sync_from_canon();          /* lần 2 trở đi: KHÔNG đọc lại */
+... AFMA_PER_LENS_WIDE = value;  /* sửa 1 byte trong bản mirror */
+afma_push_to_canon();            /* R8_GUI_SetAFMicroAdjustment(afma_buf) — ghi CẢ 17 byte */
+```
+
+### Hệ quả: ghi đè cấu hình của Canon bằng dữ liệu cũ
+
+1. ML đọc block AFMA 17 byte của Canon ở lần dùng đầu.
+2. Người dùng đổi AFMA **trong menu của Canon** (hoặc lắp lens khác có giá trị per-lens riêng).
+3. Người dùng vào menu AFMA của ML, sửa **một** giá trị.
+4. ML push **toàn bộ 17 byte** từ mirror cũ ⇒ **xoá thay đổi của Canon**, kể cả các field không
+   liên quan (per-lens của lens khác, adjustment-shift group A/B).
+
+Đây là mất dữ liệu thật, im lặng, trên một tính năng menu.
+
+### Phụ: cơ chế ack là giả
+`afma_push_to_canon()` đặt `afma_ack = 1` **vô điều kiện**, nên `afma_wait_ack()` trả về ngay.
+Không có cách nào biết Canon đã nhận. Hợp lý khi dùng setter trực tiếp (không có property
+round-trip), nhưng nghĩa là `set_afma()` **không kiểm chứng được** kết quả.
+
+### Đề xuất
+- Bỏ hẳn `afma_loaded`: gọi `R8_GUI_GetAfMicroAdjustment()` **mỗi lần** trước khi sửa và
+  trước khi push. Chi phí là một memcpy 17 byte.
+- Hoặc giữ cache nhưng thêm cơ chế phát hiện thay đổi (đọc lại và so sánh trước khi ghi).
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -683,7 +725,8 @@ Vấn đề duy nhất là **default + thiếu thông báo** (§8r), không ph�
 | `src/init.c` (11 block) | **đã rà** (vòng này) |
 | `src/lens.c` exposure path (11 block) | **đã rà** (vòng này) |
 | `src/gui.c`, `src/menu.c`, `src/zebra.c` | **đã rà** (vòng này) |
-| `src/lens.c` các block còn lại, `src/afma.c`, `src/raw.c` (chi tiết) | **chưa** |
+| `src/afma.c` | **đã rà** (vòng này — tìm ra lỗi ghi đè) |
+| `src/lens.c` các block còn lại, `src/raw.c` (chi tiết) | **chưa** |
 | Quét cơ học 44 module (bảng lớp lỗi) | **đã làm** (vòng này) |
 | Rà **ngữ nghĩa** từng module còn lại (17 module staged + module phụ) | **chưa** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
@@ -724,6 +767,7 @@ Vấn đề duy nhất là **default + thiếu thông báo** (§8r), không ph�
 | 23 | **B** | Không có kiểm tra headroom bộ nhớ lúc build |
 | 24 | **A** | **Mặc định `prop.mode=1`: ISO/shutter/aperture/WB/drive không ghi được, im lặng** — ETTR/AutoExpo/WB/Drive chết |
 | 25 | **A** | 3 module staged (`img_name`, `lua` reboot, `silent`) dùng property không có trong whitelist ⇒ vô hiệu vĩnh viễn |
+| 26 | **A** | AFMA đọc Canon **một lần** rồi push đè 17 byte ⇒ **xoá AFMA người dùng đặt trong menu Canon** |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
