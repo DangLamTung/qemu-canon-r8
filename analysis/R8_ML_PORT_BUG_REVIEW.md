@@ -14,6 +14,52 @@ Severity: **S1** = wrong behaviour or silent failure reachable by a user,
 
 ---
 
+## Summary
+
+**3 real defects (S1), 2 documents that contradict the code (S2), 9 fragilities (S3),
+5 cosmetic/packaging items (S4), and 9 things verified clean.**
+
+The three that actually change what the camera does:
+
+| # | Finding | Who it hits |
+|---|---|---|
+| **S1-1** | The eleven EDMAC entry points are **empty functions**, and `silent.mo` is linked against them (`lossless.c:390` calls `SetEDmac`) | users of the `silent` module: the lossless-DNG path fails without an error |
+| **S1-2** | `MVR_190_STRUCT` is a **guessed pointer** (`*(void**)0x1ed8`, a 190D offset) but `MVR_BYTES_WRITTEN` / `MVR_FRAME_NUMBER` dereference it, and `MVR_BUFFER_USAGE` is the literal `70` | everyone: the H.264 buffer indicator always reads 70 % and movie-path frame-number checks are meaningless |
+| **S1-3** | `cfn_get_af_button_assignment()` returns `0`, which equals `AF_BTN_HALFSHUTTER`, so AF-button-dependent menu items always resolve to the "back button" branch and `lens.c`'s AF-button override is inert while reporting success | everyone who uses the ML menu's AF-button dependencies |
+
+The two documentation contradictions (S2) are worth fixing early because they actively
+mislead: `features.h` claims `sgi.c` is not compiled for R8 and that MMU remap is
+inactive for that reason, but `CONFIG_DIGIC_X` derives `CONFIG_DIGIC_678X`
+(`internals-common.h:32`), so `sgi.c` **is** compiled and `register_wake_handler` is in
+the built core.
+
+## Coverage and method
+
+Reviewed:
+
+- every file in `platform/R8.150/` (`internals.h`, `features.h`, `consts.h`,
+  `function_overrides.c`, `cfn.c`, `afma.h`, `afma-dx.c`, `gui.h`,
+  `fps-engio_per_cam.{c,h}`, `property_whitelist.h`, `modules.{included,hidden}`,
+  `include/platform/{state-object,mmu_patches,lens,mvr}.h`);
+- all 118 `THUMB_FN` entries in `stubs.S` (address audit, see the clean list);
+- the R8-conditional blocks in `src/` that change behaviour
+  (`init.c`, `gui.c`, `lens.c`, `menu.c`, `raw.c`, `bitrate.c`, `shoot.c`,
+  `fps-engio.c`, `zebra.c`, `audio-ak.c`, `patch.c`, `patch_mmu.c`, `cpu.c`,
+  `dryos_rpc.c`, `gui-common.c`, `sgi.c`, `internals-common.h`);
+- all 25 `.mo` staged on the card, cross-referenced against the symbols behind
+  S1-1/S1-2/S1-3/S3-9 (see the blast-radius table).
+
+Every claim was checked against one of: the source itself, the ROM dump
+`qemu_model/flash/gang100.bin`, or the built core's `sd_card/ML/MODULES/R8_150.sym`.
+Where a comment is wrong, the contradicting code is quoted. Nothing is inferred from a
+comment alone.
+
+Not reviewed (out of scope / not R8-specific): upstream ML modules that do not touch any
+of the broken paths, and QEMU emulation.
+
+
+---
+
 ## S1-1. EDMAC API is a set of **no-op stubs**, and `silent.mo` is built against them
 
 `platform/R8.150/function_overrides.c` (from `/** WRONG: temporary overrides to get
