@@ -6,7 +6,7 @@ Kết luận ngắn:
 
 | Mục tiêu | Khả năng | Vì sao |
 |---|---|---|
-| **4K 50p Open Gate 3:2** (`3840×2560`) | **THẤP — ~10–20 %** | readout 3:2 đã tốn **18.28 / 20 ms** ⇒ còn **1.7 ms** cho develop+encode; và **không có** timing 50p cho readout 3:2 trong ROM |
+| **4K 50p Open Gate 3:2** (`3840×2560`) | **THẤP — ~20–30 %** | readout 3:2 đã tốn **18.28 / 20 ms** ⇒ còn **1.7 ms** cho develop+encode; và **không có** timing 50p cho readout 3:2 trong ROM |
 | **4K 50p HFR crop** (không phải OG) | **CAO — đã có hạ tầng** | `ogate` đã có timing row 6 cho 50/60p + record encoder 50p; chỉ cần bật `ogate.hfr` và test |
 | **4K 60p Open Gate** | **KHÔNG** | readout 3:2 = 18.28 ms **> 16.67 ms** frame 60p ⇒ không bao giờ kịp |
 
@@ -54,11 +54,17 @@ readout HFR crop (row6, T6) = 13000 µs
    → 50p: còn 7000 µs                                (thoải mái)
 ```
 
-Điểm mấu chốt: **18281 µs không phải "readout thuần"** — đó là con số `ogate` phải **nâng lên**
-để pipeline (`RawProPath 0x02` + `ShadingItgPath 0x10`) kịp chạy mà không bắn INT-10h
-(xem comment `ogate.c:2741`). Tức **toàn bộ pipeline** đang cần ~18.3 ms/frame.
-Ở 50p chỉ có 20 ms ⇒ còn 1.7 ms cho develop 3840×2560 + H.264 encode + ghi thẻ.
-**Không khả thi trên thực tế** trừ khi pipeline được tối ưu mạnh (không có kế hoạch nào như vậy).
+Điểm mấu chốt — **đọc đúng nguồn của 18281 µs:** đó là timing **Photo 3:2 LV của Canon**,
+`ogate` **copy nguyên** (comment `ogate.c:2741`: "copy Canon factory row 12 (Photo 3:2 LV,
+Slot #0) timing verbatim ... T6=18281 us"). Nó **không phải** do `ogate` thổi lên.
+
+⇒ 18.28 ms chính là **thời gian readout gốc của cảm biến ở chế độ 3:2 full-sensor**.
+Nghĩa là cảm biến đọc 3:2 được **~54.7 fps** (1000/18.28) — đây là **trần thật của sensor**,
+không phải giới hạn do firmware.
+
+Ở 50p (20 000 µs) ⇒ cảm biến bận **91.4 %** thời gian, còn 1 719 µs cho blanking/exposure
+overhead. Sát nhưng **nằm trong khả năng đã được chứng minh của sensor** (photo LV 3:2 vẫn
+chạy được ở ~50 fps).
 
 ---
 
@@ -97,13 +103,17 @@ Bitrate 230–340 Mbps đủ (25p đã đạt 118–137 Mbps thực tế).
 
 ## 5. Ba đường, xếp theo khả năng
 
-### Đường A — 4K 50p HFR **crop** (khuyến nghị thử trước) · khả năng **cao**
-Đã có sẵn cả hai mảng:
-- timing row 6 cho 50/60p: `0xE138D518` (T2), `0xE138DE28` (T6) — `ogate.c:2765`
-- encoder record 50p L6.1: `og_r8_enc_hfr_cells`
+### Đường A — 4K 50p **crop** · KHÔNG phải Open Gate
+Nói rõ để khỏi nhầm: crop 50p **không phải** Open Gate. Open Gate = đọc **toàn bộ** cảm biến
+(3:2, 6000×4000 → 3840×2560). Crop = Canon chỉ đọc một cửa sổ (row 6, 4120 dòng), bỏ phần
+trên/dưới ⇒ **góc nhìn hẹp hơn, không phải 3:2**.
 
-Việc cần: bật `ogate.hfr`, chọn 4K 50p trong menu Canon, quay thử. Đây là **mode Canon
-có sẵn**, không phải OG ⇒ rủi ro thấp nhất.
+Nên đường này **không thể tính là "đi đến OG 50p"**. Giá trị duy nhất của nó:
+- đo xem thân máy có chịu được 50p ở quy mô 4K không (encoder L6.1, thẻ, nhiệt)
+- xác nhận record 230/340 Mbps + L6.1 patch hoạt động
+
+Hạ tầng đã có (timing row 6 cho 50/60p + `og_r8_enc_hfr_cells`), nên chạy được ngay — nhưng
+kết quả **không** chứng minh OG 50p khả thi, vì readout khác hẳn (13.0 ms so với 18.28 ms).
 
 ### Đường B — 4K 50p Open Gate (**đúng câu hỏi**) · khả năng **thấp**
 Cần làm **tất cả** những việc sau, mỗi cái đều chưa có cơ sở:
@@ -120,16 +130,18 @@ Readout 3:2 = 18.28 ms > 16.67 ms. Không có cách nào bù.
 
 ## 6. Kết luận
 
-- **4K 50p OG: khả năng ~10–20 %.** Không phải vì encoder (đủ sức) mà vì **thời gian readout
-  + pipeline** chỉ còn 1.7 ms biên, và **không có timing 50p cho readout 3:2**.
-- **4K 50p crop (HFR): khả năng cao**, hạ tầng đã có, nên thử trước để lấy số đo thật
-  (T6 thực tế, nhiệt, có tụt frame không).
+- **4K 50p OG: khả năng ~20–30 %.** Sensor **về lý thuyết đủ** (readout 3:2 = 18.28 ms
+  ⇒ trần ~54.7 fps, photo LV đã chứng minh), encoder đủ (491 Mpix/s ≈ 4K60). Cái thiếu là:
+  (a) **không có timing 50p cho col13** phải tự chế, (b) biên chỉ 1.7 ms, (c) nhiệt.
+- **4K 50p crop (HFR): khả năng cao**, nhưng **không phải Open Gate** — chỉ là phép đo
+  khả năng phần cứng ở 50p, không chứng minh OG 50p khả thi.
 - **4K 60p OG: không thể.**
 
-### Thứ tự đề xuất
-1. Test **4K 50p crop** (đường A) — rẻ, chứng minh sensor + encoder + thẻ chịu được 50p
-2. Fix **400 dòng rác** ở 25p OG — bug đang chặn chính Open Gate
-3. Chỉ khi (1) và (2) sạch mới thử chế timing 50p cho col13 (đường B)
+### Thứ tự đề xuất (đã sửa sau khi bỏ nhầm lẫn crop = OG)
+1. **Fix bug 400 dòng rác ở 25p OG** — Open Gate hiện **chưa sạch ở 25p**; 50p vô nghĩa khi 25p còn hỏng
+2. Đo **T2/T6 thật** khi quay 25p OG sạch ⇒ biết còn bao nhiêu dư địa cho 50p
+3. Chế timing col13 fps0/1 (T0..T6) cho 50p, thử 1 clip 3 giây, đọc INT-10h
+4. (tuỳ chọn) 4K 50p crop chỉ để kiểm tra nhiệt/thẻ, **không** dùng làm bằng chứng cho OG
 
 > Mọi con số ở trên lấy từ ROM (`gang100.bin`) và code `ogate.c`; **chưa có lượt máy nào**
 > cho 50p. Các kết luận về "khả năng" là suy luận từ ngân sách thời gian, không phải quan sát.
