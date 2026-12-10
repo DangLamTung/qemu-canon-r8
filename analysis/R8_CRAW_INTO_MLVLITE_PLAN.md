@@ -187,6 +187,70 @@ Nghĩa là **Phase 0 không còn phải "tìm" offset này nữa** — chỉ c�
 thể ở trạng thái nửa init — phải giữ nguyên tắc timeout 8 s + cảnh báo restart.
 
 
+### 3d. Cơ chế hoàn tất & free trên R8 — và vì sao CRX **không cần patch ROM**
+
+Disassembly `FreeEncBuffer @0xE0A2D6A2` và `FreeAllEncBuffer @0xE0A2D730`:
+
+```asm
+; FreeEncBuffer(handle, cb, ctx)
+0xE0A2D6A8  ldr r6,=0xE0A2D7E4   ; r6 = &MEM(0x12938)
+0xE0A2D6AE  ldr r0,[r6]; cbnz r0 ; assert manager != 0 (dòng 428)
+0xE0A2D6C4  ldr r0,[r6]; ldrb r0,[r0,#20]   ; log level ở mgr+0x14
+0xE0A2D6E4  malloc(12)           ; request {handle, cb, ctx}
+0xE0A2D6F8  ldr r1,[r6]; ldr r0,[r1,#4]     ; r0 = mgr+0x4  = QUEUE
+0xE0A2D6FA  bl  0xE0845720       ; post event id = 4  → task algsmgr xử lý
+```
+
+```asm
+; FreeAllEncBuffer()
+0xE0A2D75C  movs r2,#7          ; post event id = 7
+0xE0A2D760  ldr r0,[r1,#4]      ; cùng queue mgr+0x4
+```
+
+`NotifyEndEncode @0xE0A2D78E` post **event 10** trên cùng queue.
+
+⇒ **Giao thức đầy đủ trên R8:**
+
+| Bước | Cơ chế |
+|---|---|
+| Gọi encode | `ALGSMGR_StartEncode(desc,1,cb,ctx)` — trả ngay, `bit0`=lỗi |
+| Callback hoàn tất | `cb(ctx, handle)` chạy **trong task algsmgr** (không phải context của mình) |
+| Đọc header/ring | `GetMainHeader(handle,&addr,&size)` / `GetRingList(handle,&n,&addrs,&sizes)` — **chỉ hợp lệ trong/sau callback** |
+| Trả buffer | `FreeEncBuffer(handle,0,0)` → post **event 4**; `FreeAllEncBuffer()` → post **event 7** |
+| Queue giao tiếp | **`mgr+0x4`** |
+
+**algsmgr được đăng ký lúc boot** — bảng đăng ký subsystem ở `0xE0A2D288`:
+
+```
+0xE0A2D28C: 0x00000064   ; id = 100 (0x64)
+0xE0A2D290: 0xE134987C
+0xE0A2D294: 0xE0A2CE59   ; ALGSMGR_Initialize | 1
+0xE0A2D298: 0xE0A2CDE1   ; algsmgrDecEventDispatch | 1
+0xE0A2D29C: "AlgsMgrNotify"
+0xE0A2D2AC: "ALGSMGR_Initialize: ..."
+```
+
+⇒ **manager tồn tại sau boot**, không cần ML khởi tạo gì.
+
+Sửa lại caller map (theo rule 23 của skill: phải quét cả `B.W`, không chỉ `BL`):
+`StartEncode` **3** refs (`0xE05AF904` BL, `0xE07B50CE` BL, `0xE0C7AB9A` B.W), `GetMainHeader` **4**,
+`FreeEncBuffer` **8**, `FreeAllEncBuffer` **5**. `ALGSMGR_Initialize` và `GetRingList` **0 refs
+trực tiếp** — `Initialize` đến từ bảng đăng ký ở trên, còn `GetRingList` sẽ được xác nhận ở
+Phase 0 bằng cách gọi trực tiếp.
+
+### 3e. Ưu thế lớn so với `ogate`: **CRX không cần patch ROM, không cần MMU**
+
+`ogate` phải patch ROM/RAM và do đó bị chặn bởi `MAX_PATCHES = 32`
+(`src/patch.h`; rule 22 của skill: hết budget thì **cả batch bị từ chối** với
+`E_PATCH_TOO_MANY_PATCHES`), cộng thêm rủi ro MMU remap.
+
+Đường CRX thì **chỉ gọi API**: `StartEncode` → callback → `GetMainHeader/GetRingList` →
+`FreeEncBuffer`, cộng với clear cờ init trong RAM `MEM(0x12938)`.
+
+**⇒ 0 patch, 0 MMU page, 0 đụng code Canon** — giảm hẳn cả lớp rủi ro mà `ogate` đang mang.
+Đây là lý do nên ưu tiên CRX cho phần RAW lossless, và để `ogate` lo phần khung hình.
+
+
 ## 4. R8 đã có sẵn gì (không phải viết lại)
 
 | Thành phần | Trạng thái trên R8 |
