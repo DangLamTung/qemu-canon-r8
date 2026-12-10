@@ -2827,6 +2827,12 @@ static unsigned int og_init(void)
     uint32_t sz = 0;
     /* ZERO task_create() in MODULE_INIT. */
     menu_add("Debug", og_menu, COUNT(og_menu));
+    /* NOTE: these .RUN hooks stay at load time because the QEMU regression suite
+     * drives ogprobe through them (neither CBR_SECONDS_CLOCK nor CBR_VSYNC ticks
+     * early enough in the headless harness). They only fire when the
+     * corresponding ML/SETTINGS/NAME.RUN file exists, i.e. never on a normal card -
+     * keep it that way, because FIO inside MODULE_INIT is what triggers the
+     * INT-10h assert (Prima::SensorDriverState.c:2858) during sensor init. */
     if (FIO_GetFileSize("ML/SETTINGS/OGPROBE.RUN", &sz) == 0)
         og_probe();
     if (FIO_GetFileSize("ML/SETTINGS/DUALISO_PROBE.RUN", &sz) == 0)
