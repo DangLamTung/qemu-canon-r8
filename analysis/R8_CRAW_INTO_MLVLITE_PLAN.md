@@ -91,7 +91,7 @@ Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08
 | 4 | Pack config Mem1Path R8 (`+0x18` width field, `+0x64` pack[5] trên EOS R) | R8 đã có `RAW_LV_IMGC_STATE 0x16078` (+0x54 bpp, +0x58 width) trong `consts.h`; cần dump thêm vùng +0x60..+0x74 để xác định pack words |
 | 5 | ~~`ALGSMGR_Initialize` có chạy lúc boot?~~ **ĐÃ XÁC NHẬN: có** — đăng ký subsystem id `100 (0x64)` ở bảng `0xE0A2D288` (mục 3d), nên manager tồn tại sau boot | chỉ cần đọc `MEM(0x12938)` trong probe để chắc chắn |
 | 6 | Alias đọc được của main header trên R8 | thử `addr & 0x3FFFFFFF` + `0x40000000` (như EOS R) và `addr + 0x80000000` |
-| 7 | **DRAM channel** của chunk encoder (để dùng `FIO_WriteFileIBus` trực tiếp) | suy từ địa chỉ `physical+0x80000000` (bit 30/29 của physical) và đối chiếu `exmem_dram3_alloc()`'s `range[].ibus`; hoặc thử ghi rồi so SHA-256 với bản copy |
+| 7 | **DRAM channel** của chunk encoder | **đã có khuôn mẫu**: `consts.h:154-175` ghi `state[0xa0]` = DRAM channel (`0x22` = Ch2) cho buffer RAW LV, và địa chỉ IBus dạng `ch:addr` (`2:10080000`). Phase 0 đọc `state[0xa0]` cho frame nguồn; cho chunk encoder thì đọc cùng field trên object tương ứng, hoặc fallback: ghi thử rồi so SHA-256 với bản copy |
 
 ⇒ **Phase 0 chính là một probe read-only**, không gọi encode.
 
@@ -451,3 +451,111 @@ sang cờ `0x1000`; viết `docs/eos-r8/raw-video.md`.
 
 **Không làm:** nhánh `CRawEncInit/EncSet` (đã chứng minh kẹt ở `DengenApi.c:643`), và không
 tự dựng object CRaw (đã chứng minh `CRaw.c:256`).
+
+
+---
+
+## 9. Phụ lục A — Đặc tả probe Phase 0 (để implement là máy móc)
+
+Đặt trong `modules/ogprobe/ogprobe.c` như một mục menu riêng: **"CRX probe (read-only)"**.
+Ràng buộc bắt buộc:
+
+- **Không chạy khi `RECORDING`** (return sớm + NotifyBox).
+- **Timeout 8 s** cho mỗi lần chờ callback; quá hạn thì log + cảnh báo restart, **không** chờ tiếp.
+- Chỉ đọc/ghi **đúng 1 word RAM**: cờ init `MEM(0x12938)+0x1A8+4*id` (và khôi phục giá trị cũ).
+- Không ghi file trong `MODULE_INIT` (rule 20 của skill) — chạy theo menu.
+
+### A.1 Các hằng số (đã xác minh, mục 3)
+
+```c
+#define R8_ALGSMGR_PTR_GLOBAL   0x00012938u   /* MEM() = manager object */
+#define R8_FN_START_ENCODE      0xE0A2D0ECu
+#define R8_FN_GET_MAIN_HEADER   0xE0A2D656u
+#define R8_FN_GET_RING_LIST     0xE0A2D59Cu
+#define R8_FN_FREE_ENC_BUFFER   0xE0A2D6A2u
+#define R8_FN_FREE_ALL_ENC_BUF  0xE0A2D730u
+#define R8_MGR_INIT_FLAG(id)    (MEM(MEM(R8_ALGSMGR_PTR_GLOBAL)) + 0x1A8u + 4u * (id))
+#define R8_RAWLV_STATE          0x00016078u   /* +0x54 bpp, +0x58 width, +0x80 base, +0x88 addr, +0xa0 DRAM ch */
+
+typedef uint32_t (*start_encode_fn)(const void *desc, uint32_t n,
+                                    void (*cb)(void *, uint32_t *), void *ctx);
+typedef uint32_t (*get_main_header_fn)(uint32_t handle, uint32_t *addr, uint32_t *size);
+typedef uint32_t (*get_ring_list_fn)(uint32_t handle, uint32_t *n,
+                                     uint32_t **addrs, uint32_t **sizes);
+typedef uint32_t (*free_enc_buffer_fn)(uint32_t handle, void *cb, void *ctx);
+```
+
+### A.2 Trình tự
+
+1. **Gate**: `if (RECORDING) { NotifyBox(3000,"CRX probe: stop recording"); return; }`
+2. **Manager**: `uint32_t mgr = MEM(MEM(0x12938));` → log `mgr`. Nếu `mgr == 0`:
+   log `"manager NULL"` và **dừng** (không thử StartEncode).
+3. **Dump**: `manager[0x00..0x200]` (128 word) + `MEM(0x16078)[0x40..0x80]` vào
+   `ML/LOGS/CRXPROBE.LOG` — đây là dữ liệu để tìm offset "outstanding".
+4. **RAW LV source**: đọc `state[0x54]` (bpp), `state[0x58]` (width), `state[0x88]` u64
+   (IBus address frame hiện tại), `state[0xa0]` (DRAM channel). Nếu không có địa chỉ →
+   `call("imgc_save_raw", 1)` để bật stream, chờ 1 frame rồi đọc lại.
+5. **Descriptor**: `uint32_t desc[22] = {0};`
+   ```c
+   desc[0] = 0;                 /* type = lossless CR3 */
+   desc[2] = width;             /* w  */
+   /* desc[5]/desc[6]/desc[7]: thử mapping của EOS R trước (bpp / addr / line) */
+   desc[5] = bpp;
+   desc[6] = (uint32_t)ibus_addr;   /* low 32 bit */
+   desc[7] = width * bpp / 8;       /* line stride */
+   ```
+6. **Semaphore + callback**:
+   ```c
+   static volatile uint32_t probe_handle;
+   static struct semaphore *probe_sem;
+   static void probe_cb(void *ctx, uint32_t *handles) {
+       probe_handle = handles ? handles[0] : 0;
+       give_semaphore(probe_sem);
+   }
+   ```
+7. **Clear cờ init** (giữ giá trị cũ để khôi phục):
+   ```c
+   uint32_t *flag = (uint32_t *)R8_MGR_INIT_FLAG(0);
+   uint32_t old_flag = *flag;
+   *flag = 0;
+   ```
+8. **Gọi**: `rc = ((start_encode_fn)R8_FN_START_ENCODE)(desc, 1, probe_cb, 0);`
+   log `rc` (bit0 = lỗi).
+9. **Chờ** `take_semaphore(probe_sem, timeout)` — dùng timeout tổng ≤ 8 s.
+   - Nếu hết hạn: log `"TIMEOUT"`, **khôi phục `*flag = old_flag`**, NotifyBox cảnh báo
+     restart camera, dừng.
+10. **Đọc kết quả** (trong/sau callback):
+    ```c
+    uint32_t hdr_addr = 0, hdr_size = 0, n = 0, *addrs = 0, *sizes = 0;
+    ((get_main_header_fn)R8_FN_GET_MAIN_HEADER)(probe_handle, &hdr_addr, &hdr_size);
+    ((get_ring_list_fn)R8_FN_GET_RING_LIST)(probe_handle, &n, &addrs, &sizes);
+    ```
+    log `handle`, `hdr_addr`, `hdr_size`, `n`, `addrs[0..n]`, `sizes[0..n]`,
+    `sum(sizes)`, và **`bits_per_px = sum(sizes) * 8 / (w*h)`**.
+11. **Giải phóng**: `((free_enc_buffer_fn)R8_FN_FREE_ENC_BUFFER)(probe_handle, 0, 0);`
+12. **Khôi phục**: `*flag = old_flag;`
+13. **Phán đoán tự động** (ghi vào log như kết luận):
+    - `bits_per_px` trong `2.0..4.0` ⇒ encoder chạy đúng lossless ✅
+    - `bits_per_px` ≈ 14 ⇒ cờ init/descriptor chưa đúng (đang 14-bit thô) ❌
+    - `n == 0` hoặc `hdr_size == 0` ⇒ `GetRingList`/`GetMainHeader` sai handle/offset ❌
+    - timeout ⇒ treo resource manager ⛔ (restart)
+
+### A.3 Điều probe này **cố tình không làm**
+
+- Không ghi chunk ra thẻ (Phase 1 mới làm) — giảm rủi ro.
+- Không patch ROM/patch table.
+- Không đụng `ogate` state (log `ogate` đang applied hay không để dữ liệu sạch).
+
+### A.4 Tiêu chí ĐẠT của Phase 0
+
+| # | Điều kiện |
+|---|---|
+| 1 | `MEM(0x12938) != 0` trong Movie LV |
+| 2 | Cờ init đọc được, clear/set/toggle được (log 2 giá trị) |
+| 3 | `StartEncode` trả `bit0 == 0` |
+| 4 | Callback chạy trong ≤ 8 s, `handles[0] != 0` |
+| 5 | `GetMainHeader` + `GetRingList` trả số hợp lý (`hdr_size > 0`, `n >= 1`) |
+| 6 | `bits_per_px` ∈ `[2.0, 4.0]` |
+| 7 | `FreeEncBuffer` không assert, log không có `ASSERT` của Canon |
+
+Đạt 7/7 ⇒ sang Phase 1. Trượt bất kỳ mục nào ⇒ dừng, gửi log `ML/LOGS/CRXPROBE.LOG`.
