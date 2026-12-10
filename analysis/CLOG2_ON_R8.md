@@ -410,3 +410,43 @@ Từ `[ctx+0xAC]` truy ngược:
 
 Bước tiếp theo rẻ nhất: tìm ai gọi `0xE0D86FB0` và `param` có phải global không. Nếu là
 global → đọc được bảng tĩnh từ ROM/RAM mà không cần hook.
+
+---
+
+## 13. Review vòng 2 (Claude) — tìm ra **1 bug thật trong code cũ của lvlut**
+
+### Bug nghiêm trọng: `lut_chunk_count` không bao giờ được gán
+
+`lvlut.c` đặt `lut_chunk_count = 0` trước vòng patch nhưng **không gán lại `n`** sau khi
+`apply_patches` thành công. Hệ quả:
+
+1. **"Revert to stock cube" không unpatch gì cả** (`for (i = lut_chunk_count-1; i>=0; i--)`
+   với `lut_chunk_count == 0` → vòng lặp rỗng) nhưng vẫn báo *"LUT reverted"* → **nói dối**.
+2. Nguy hiểm hơn: lần Apply sau gọi `lut_alloc()` **free** `lut_old`/`lut_new` trong khi các
+   patch cũ vẫn trỏ vào đó → **corrupt bộ nhớ**.
+
+Đã sửa: `lut_chunk_count = (int)n;` ngay khi `rc == E_PATCH_OK`.
+
+### Các điểm khác từ review → đã sửa
+| Vấn đề | Sửa |
+|---|---|
+| Apply giữa lúc đang quay → 1–2 frame bị trộn look | thêm guard `if (RECORDING) refuse` |
+| Comment `lut_expected_size()` nói "for this configuration" — sai, hàm cố ý không phụ thuộc `lut_file_sel` | sửa comment |
+| `lut_deinit` không free buffer | ghi nhận, chưa sửa (nhỏ) |
+
+### Các điểm review xác nhận **không có lỗi**
+- `CONFIG_INT("lvlut.file", lut_file_sel, 0)` + `MODULE_CONFIG(lut_file_sel)`: đúng ABI;
+  config cũ không có key → mặc định 0 → vẫn dùng `look.lut` như trước (**tương thích ngược OK**).
+- Menu `.priv/.min/.max/.choices` không `.select`: dùng default toggle của ML, giống
+  `audiose.c:675`; mảng choices ở file scope nên không bị stale.
+- Thiếu file `clog2.lut`: `FIO_GetFileSize` fail → báo "LUT file missing" và return, không
+  patch gì, **không fallback nhầm sang look.lut**.
+
+### Probe quét thêm RAM — vẫn âm tính
+Mở rộng cửa sổ quét thêm DDL/DRAM (`0x01000000`, `0x26000000`, `0x44000000`) + thêm
+fast-reject (RAM toàn số 0 vẫn "monotonic" nên trước đó quét rất chậm). Tổng **~54 MB**
+(35 MB ROM + 2 MB low RAM + 16 MB DDL + 1 MB DRAM) → **0 hit** cho cả hai giả thuyết.
+
+⇒ Bảng tone 1D **không tồn tại như một bảng ramp tĩnh** trong các vùng đã quét. Nó được
+**tính/dựng lúc chạy**. Đây là điểm chặn thật sự: muốn đi tiếp phải có **máy thật** để dump
+`*(*(param+24)+8)` (xem mục 12).
