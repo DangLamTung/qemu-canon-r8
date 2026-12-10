@@ -110,6 +110,14 @@ done
 echo "=== [3/5] Installing artefacts (single synchronized set) ==="
 mkdir -p "$HERE/build_R8_150_menu" "$HERE/sd_card/ML/MODULES"
 cp -f "$CORE_BIN" "$HERE/build_R8_150_menu/autoexec.bin"
+# The QEMU harness boots build_R8_150_menu/autoexec.bin with the .sym next to it
+# (scripts/test_og_modules.sh copies it). Keeping only the sd_card copy up to date
+# silently desynced the pair, and every module then failed to load with no assert.
+cp -f "$CORE_SYM" "$HERE/build_R8_150_menu/R8_150.sym"
+# sd_card/autoexec.bin is what the card-preparation scripts copy to the camera;
+# it was left stale by earlier script versions, which made prepare_craw_card.sh
+# refuse a card that was actually fine (and would have shipped an old core).
+cp -f "$CORE_BIN" "$HERE/sd_card/autoexec.bin"
 cp -f "$CORE_SYM" "$HERE/sd_card/ML/MODULES/R8_150.sym"
 for entry in "${MODULES[@]}"; do
     src="${entry%%:*}"
@@ -133,6 +141,17 @@ if ! python3 "$(dirname "$0")/lint_prop_ids.py"; then
     echo "[FAIL] property_whitelist.h uses an id that is not valid on R8" >&2
     exit 1
 fi
+
+echo "=== [4b/5] Verify staged pairs ==="
+cmp -s "$HERE/build_R8_150_menu/autoexec.bin" "$CORE_BIN" \
+    || { echo "[FAIL] build_R8_150_menu/autoexec.bin is not the current build" >&2; exit 1; }
+cmp -s "$HERE/build_R8_150_menu/R8_150.sym" "$CORE_SYM" \
+    || { echo "[FAIL] build_R8_150_menu/R8_150.sym does not match the staged autoexec" >&2; exit 1; }
+cmp -s "$HERE/sd_card/ML/MODULES/R8_150.sym" "$CORE_SYM" \
+    || { echo "[FAIL] sd_card R8_150.sym does not match the staged autoexec" >&2; exit 1; }
+cmp -s "$HERE/sd_card/autoexec.bin" "$CORE_BIN" \
+    || { echo "[FAIL] sd_card/autoexec.bin is not the current build" >&2; exit 1; }
+echo "[ok] autoexec.bin + R8_150.sym are the same build in both locations"
 
 echo "=== [5/5] ROM boot audit (must stay 24/24) ==="
 AUDIT_LOG="/tmp/r8_build_ml_audit.log"
