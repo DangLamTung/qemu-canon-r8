@@ -1,0 +1,233 @@
+# Kế hoạch: C-RAW (lossless CRX) recording cho R8 `1.5.0` — tích hợp vào `mlv_lite`
+
+Mục tiêu: `mlv_lite` ghi **RAW lossless bằng encoder CR3 của Canon** (như EOS R fork đã
+làm), thay vì chỉ ghi RAW không nén. Tham chiếu: repo `rizmarino/magiclantern-eosr`
+(firmware EOS R 1.8.0, camera-verified), đối chiếu với ROM R8 `gang100.bin`.
+
+---
+
+## 1. Vì sao đường này khả thi (bằng chứng từ EOS R fork)
+
+EOS R fork đã chứng minh trên máy thật (doc `docs/eos-r/raw-video.md`):
+
+| Nội dung | Số đo của họ |
+|---|---|
+| Lossless 4K Full frame `4104x2168` 10-bit 23.98p | clean (99/99, 244/245 frame) |
+| Lossless `3840x2160` 10-bit 23.98p / 29.97p | clean (29.97p: rớt 3/483 frame) |
+| Lossless `3840x2160` 12-bit 23.98p | clean (373/374) |
+| 4K tall/wide **kể cả Open Gate 3:2** 10-bit 23.98p | clean |
+| Tỷ lệ nén | **2.6–3.9 bits/px** (25–38 % của raw) |
+| Tốc độ thẻ đo được | V90 ~170–180 MiB/s; Lexar 1667x ~110 MiB/s |
+
+Điểm mấu chốt: họ **không** gọi `CRawEncInit/EncSet` như nhánh CRaw-internals mà mình từng
+thử (đã kẹt ở `CRaw.c:256` → `KerRLock.c:205` → `DengenApi.c:643`). Họ gọi **algsmgr** —
+encoder manager đã chạy sẵn — nên toàn bộ ngữ cảnh task/lock/power do Canon lo.
+
+---
+
+## 2. Hợp đồng API của EOS R (để đối chiếu)
+
+```c
+uint32_t desc[11] = { 0, w, h, 0, 0, bpp, addr, line, 0, 0, 0 };  /* desc[0]=0: lossless CR3 */
+ALGSMGR_StartEncode(desc, 1, cb, 0);   /* 0xE066B032 */
+/* cb(ctx, handles): handles[0] = encoder handle, chạy trên task algsmgr */
+GetMainHeader(h, &addr, &size);        /* 0xE066B4E4 */
+GetRingList(h, &n, &addrs, &sizes);    /* 0xE066B49C */
+FreeEncBuffer(h, 0, 0);                /* 0xE066B522 */
+```
+Kèm 3 bí quyết bắt buộc (nếu thiếu là treo/hỏng):
+
+1. **`mgr+0x124` = cờ "encoder id 0 đã init"**. Canon chỉ init 1 lần rồi set cờ và không ai
+   clear ⇒ phải **clear trước khi encode** để Canon init lại theo descriptor của mình
+   (sai depth ⇒ 10-bit treo máy), và **clear lại khi xong** để ảnh tĩnh của Canon init lại.
+2. **Output buffer là `physical + 0x80000000`** (vd `0xBB990000`), CPU đọc vùng
+   `0x8…–0xB…` = open bus (`0xFF`). Chỉ main header đọc được qua alias `|0x40000000`;
+   **chunk phải copy bằng HPCopy/XDMAC** hoặc ghi thẳng ra thẻ bằng FIO IBus.
+3. **Free bất đồng bộ** (event 4) + codec dùng ring 8 slot ⇒ sau `FreeEncBuffer` phải
+   chờ `mgr+0x108` (số result đang chờ) về 0 rồi mới `StartEncode` tiếp, nếu không sẽ treo
+   khi encode back-to-back.
+
+---
+
+## 3. Bản đồ R8 `1.5.0` — cái đã tìm được (từ `gang100.bin`)
+
+Đã xác định bằng disassembly trong phiên này:
+
+| Vai trò | EOS R | **R8 `1.5.0`** | Bằng chứng |
+|---|---|---|---|
+| `ALGSMGR_StartEncode(desc,n,cb,ctx)` | `0xE066B032` | **`0xE0A2D0EC`** | kiểm `MEM(0x12938)!=0` (assert dòng 178), `n<=3` (dòng 179), `malloc(0x70)` request + copy `n*0x58` descriptor từ `desc` |
+| algsmgr manager pointer | RAM `0x5A80` | **RAM `0x00012938`** | literal `0xE0A2D1CC → 0x00012938`, dùng bởi cả 22 hàm API |
+| `GetRingList(h,&n,&addrs,&sizes)` | `0xE066B49C` | **`0xE0A2D59C`** | 4 tham số; ghi `h+0x18 → *n`, `h+0x1C → *addrs`, `h+0x20 → *sizes`; trả `0` ok / `7` handle sai |
+| `GetMainHeader(h,&addr,&size)` | `0xE066B4E4` | **`0xE0A2D656`** | 3 tham số; ghi `h+0x08 → *addr`, `h+0x0C → *size`; `0` ok / `7` |
+| `FreeEncBuffer(h,cb,ctx)` | `0xE066B522` | **`0xE0A2D6A2`** | log `FreeEncBuffer : %#x` + `TryPostEvent` |
+| `FreeAllEncBuffer()` | `0xE066B592` | **`0xE0A2D730`** | log `FreeAllEncBuffer` |
+| `SubEncBuffer` | — | `0xE0A2DB28` | log `SubEncBuffer : %#x` |
+| `NotifyEndEncode` | — | `0xE0A2D78E` | log `NotifyEndEncode : TryPostEvent` |
+| `PrepareEncode` | — | `0xE0A2D946` | log `PrepareEncode : TryPostEvent` |
+| `EncodeEnd` / `EndEncodeInterrupt` | — | `0xE0A2D9B0` / `0xE0A2DA24` | |
+| `ALGSMGR_Initialize` / `Terminate` | — | `0xE0A2CE58` / `0xE0A2CFBC` | |
+| `Regist` / `Unregist` (CBR) | — | `0xE0A2D02E` / `0xE0A2D08E` | |
+
+**Khác biệt quan trọng so với EOS R:** trên R8, `StartEncode @0xE0A2D0EC` copy
+**`n * 0x58` byte** cho mỗi descriptor (`mul.w r0, r7, #0x58`) và **assert `n <= 3`**, còn
+`desc[0]`/`desc[1..]` được đọc theo nhiều offset tới `+0x44`. Code EOS R chỉ khai báo
+`uint32_t desc[11]` (44 byte) rồi truyền `n = 1`, nên với R8 phải cấp **struct 0x58 byte
+(zeroed)** — cấp 11 word là không đủ cho vùng mà hàm sẽ copy/đọc.
+
+⚠️ Các field offset dưới đây **suy ra từ lệnh trong log call** của chính R8
+(`ldr` tại `+0x08`, `+0x14`, `+0x18`, `+0x1C`, `ldrh` tại `+0x34/+0x36`, `ldr` tại
+`+0x3C/+0x44`), nên **chưa được coi là đã chứng minh**; Phase 0 xác nhận bằng cách so
+`bits/px` thu được với giá trị mong đợi.
+
+Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08), `desc[5]`
+(+0x14), `desc[6]` (+0x18), `desc[7]` (+0x1C), `u16` tại `+0x34/+0x36`, `u32` tại `+0x3C/+0x44`.
+
+### Cái còn phải tìm (Phase 0)
+| # | Cần | Cách tìm |
+|---|---|---|
+| 1 | Offset cờ init encoder trong manager R8 (EOS R: `+0x124`) | đọc struct manager qua `*(u32*)0x12938`; tìm hàm set/clear trong `0xE0A2Cxxx–0xE0A2Exxx`; đối chiếu `PrepareEncode`/`algsmgrEncInit` |
+| 2 | Offset "outstanding results" (EOS R: `+0x108`) | như trên, cạnh `FreeEncBuffer` |
+| 3 | `HPCopy` / `HPCopyAsync` R8 (EOS R `0xE0328A33` / `0xE0328AB1`) | grep symbol `System::HPCopy.c`; hoặc dùng `FIO_WriteFileIBus` (đã có) thay thế |
+| 4 | Pack config Mem1Path R8 (`+0x18` width field, `+0x64` pack[5] trên EOS R) | R8 đã có `RAW_LV_IMGC_STATE 0x16078` (+0x54 bpp, +0x58 width) trong `consts.h`; cần dump thêm vùng +0x60..+0x74 để xác định pack words |
+| 5 | `ALGSMGR_Initialize` có được gọi lúc boot trên R8? | grep caller của `0xE0A2CE58`; và đọc `MEM(0x12938)` trong probe |
+| 6 | Alias đọc được của main header trên R8 | thử `addr & 0x3FFFFFFF` + `0x40000000` (như EOS R) và `addr + 0x80000000` |
+
+⇒ **Phase 0 chính là một probe read-only**, không gọi encode.
+
+---
+
+## 4. R8 đã có sẵn gì (không phải viết lại)
+
+| Thành phần | Trạng thái trên R8 |
+|---|---|
+| `FIO_WriteFileIBus` (ghi từ địa chỉ IBus ra thẻ, không qua CPU) | **đã bind**: `stubs.S:63 → 0xE08530B8` (EOS R phải tự xử lý) |
+| Raw LV source | `RAW_LV_IMGC_STATE 0x16078`, EDMAC ch 8 `0xD2430200`, bật bằng `call("imgc_save_raw", 1)`; kích thước 2064x688 / 2064x1168 / 6192x3496 / 6192x4120 theo mode |
+| DRAM3 (IBus-only) cho ring buffer | `exmem_dram3_alloc()` — `mlv_lite` **đã dùng** (`use_dram3_memory` default 1, `slot_ibus()` + `exmem_dram3_read32/write32`) |
+| Khung MLV + VIDF + DRAM3 staging | `mlv_lite` đã có; chỉ cần thêm một "compressor task" |
+| Container CRX | `tools/crx_pack.py` của mình đã đặt khung; **phải đổi cờ CRX `0x10` → `0x1000`** để khớp `crx2mlv.py` |
+
+---
+
+---
+
+## 4b. Tình trạng `mlv_lite` hiện tại trên R8 (điểm tích hợp)
+
+Đọc `mlv_lite.c` trong phiên này:
+
+- Menu **Data format** có 6 lựa chọn (`mlv_lite.c:4356-4367`):
+  `14-bit`, `12-bit`, `10-bit`, `14-bit lossless`, `12-bit lossless`, `11...8-bit lossless`.
+- `#define OUTPUT_COMPRESSION (output_format > 2)` (`:193`) ⇒ 3 lựa chọn lossless là **LJ92**,
+  dùng `silent/lossless.h` (`:77`, `:2196`) — **không phải CRX**.
+- **Trên DIGIC X, đường lossless đó chết**: comment tại `:1583-1585` ghi rõ
+  *"lossless compression is not ported to DIGIC X, and its output path needs a CPU address
+  (CreateMemorySuite)"*. Và `alloc_dram3()` (`:1589-1600`) **bỏ qua DRAM3 khi
+  `OUTPUT_COMPRESSION`**:
+  ```c
+  if (dram3_mem || !use_dram3_memory || OUTPUT_COMPRESSION) return;
+  ```
+  ⇒ hiện chỉ 3 format **không nén** là dùng được trên R8, và chúng **không** dùng DRAM3.
+
+**Hệ quả cho kế hoạch:**
+1. CRX là **một chế độ nén thứ ba**, không thay LJ92. Nên thêm `output_format` index 6/7
+   ("10-bit CRX", "12-bit CRX") hoặc một toggle riêng, và định nghĩa tách bạch:
+   `OUTPUT_COMPRESSION` (LJ92) vs `OUTPUT_CRX`.
+2. Phải sửa điều kiện của `alloc_dram3()` thành
+   `if (dram3_mem || !use_dram3_memory || (OUTPUT_COMPRESSION && !OUTPUT_CRX)) return;`
+   — CRX **cần** DRAM3 vì output đi ra bằng IBus (`FIO_WriteFileIBus`), giống hệt lý do
+   `alloc_dram3()` tồn tại.
+3. `setup_buffers()`/`max_frame_size` phải biết frame CRX **không** có kích thước cố định:
+   cấp staging theo `sum(chunk sizes) + hs + CRXV header`, không theo `res_x*res_y*BPP/8`.
+4. Assert EDMAC 16-byte (`:775-779`) chỉ áp cho đường **không nén** — đường CRX tự do kích
+   thước, nên đừng để nó rơi vào nhánh đó.
+
+## 5. Kế hoạch theo phase
+
+### Phase 0 — Probe (read-only, 1 lượt máy) · ~1 ngày
+**Deliverable:** `ogprobe` có thêm mục `CRX algsmgr probe` in ra:
+- `MEM(0x12938)` (manager ptr), và nếu khác 0 thì dump `manager[0x00..0x140]` (để tìm
+  offset cờ init + outstanding count).
+- `MEM(0x16078)[0x40..0x80]` (pack config + width/bpp/base/addr của Mem1Path).
+- Thử decode descriptor: build `desc[22]` zeroed, set `desc[0]=0, desc[2]=w, desc[6]=addr,
+  desc[7]=line`, gọi **thử** `StartEncode` với `n=1` và một callback chỉ `give_semaphore`,
+  **timeout 8 s**; nếu có handle → `GetMainHeader` + `GetRingList`, đọc `size`, rồi
+  `FreeEncBuffer`. Mọi bước log; nếu timeout thì cảnh báo "restart camera".
+
+**Acceptance:** log cho biết (a) manager có sẵn sau boot không, (b) offset cờ init,
+(c) encode 1 frame có trả handle trong < 8 s không, (d) `GetMainHeader/GetRingList` trả
+`hs`/`n`/tổng size, (e) frame bytes / (w*h) → bits/px.
+
+⚠️ Rủi ro đã biết từ EOS R: nếu resource manager không cấp output memory, task algsmgr
+**treo vĩnh viễn** → phải restart máy. Probe phải có timeout và không chạy khi RECORDING.
+
+### Phase 1 — Encode 1 frame + verify trên PC · ~1 ngày
+**Deliverable:** probe ghi `ML/CRXRAW.BIN` (frame raw) + `ML/CRXTEST.BIN` (CRXV: 'CRXV' +
+ver + n + hs + sizes + CMP1 + chunks).
+**Acceptance:** `tools/crx_pack.py` đọc được; so `hs` với CMP1 thật; bits/px nằm trong
+2–4 (nếu ~14 bpp ⇒ encoder đang chạy profile 14-bit ⇒ cờ init chưa clear đúng).
+
+### Phase 2 — Compressor task trong `mlv_lite` (Copy path) · ~3–4 ngày
+Thêm vào `mlv_lite` một task riêng (không đụng task ghi thẻ hiện có):
+1. `alloc_dram3()` → ring staging 16 MB (đã có hạ tầng).
+2. Task A (sau frame-end, ưu tiên cao): `ALGSMGR_StartEncode` với `addr = MEM1` **hoặc**
+   bản copy trong staging (khuyến nghị **Copy** trước, Direct sau) → trả về ngay.
+3. Task B (compressor): chờ semaphore từ callback → `GetMainHeader`+`GetRingList` →
+   đóng gói `CRXV` vào buffer staging (RAM CPU) → `FreeEncBuffer` → báo writer.
+4. Writer: `FIO_WriteFile` cho header/CRXV + **`FIO_WriteFileIBus`** cho chunks (không copy
+   qua CPU).
+5. `MLVI.vclass = 1 | 0x1000`; mỗi `VIDF` chứa 1 `CRXV` (đúng định dạng
+   `crx2mlv.py` của EOS R đọc được: `'CRXV' + ver + n + hs`, sizes ở `+32`, CMP1 ở `+192`).
+6. Clear cờ init khi bắt đầu và khi kết thúc clip (trả encoder cho Canon).
+
+**Acceptance:** clip 1080p 10-bit 25p ghi **không rớt frame** 60 s; `crx2mlv.py` convert
+được và frame decode bit-identical.
+
+### Phase 3 — Direct source + 4K · ~2–3 ngày
+Bỏ bước copy: encode thẳng `MEM1` ngay sau frame-end IRQ (như `crx_rec_start` của EOS R),
+chờ ở task compressor. Đo thời gian encode; nếu > 60 % chu kỳ frame thì quay lại Copy.
+**Acceptance:** `3840x2160` 10-bit 23.98p clean ≥ 10 s; `6192x3496` (4K full) nếu thẻ đủ nhanh.
+
+### Phase 4 — Ghép Open Gate + HFR · ~2 ngày
+- Open Gate 3:2: encode `6192x4120` (hoặc `4000` rows sau khi ogate patch) — dùng chung
+  hạ tầng `ogate` đã có.
+- HFR: encode theo fps Canon (100/119.88) — EOS R đã làm, nhưng R8 cần đo lại.
+**Acceptance:** Open Gate C-RAW 10-bit 23.98p clean; báo cáo bits/px và MB/s.
+
+### Phase 5 — Tooling & docs
+`crx2mlv.py` (port từ EOS R, dùng LibRaw CRX) + `crxdec`; cập nhật `tools/crx_pack.py`
+sang cờ `0x1000`; viết `docs/eos-r8/raw-video.md`.
+
+---
+
+## 6. Rủi ro & cách giảm
+
+| Rủi ro | Mức | Giảm thiểu |
+|---|---|---|
+| algsmgr treo vĩnh viễn khi hết output memory | **cao** | timeout 8 s + log từng stage + cảnh báo restart; không chạy khi RECORDING |
+| Đoán sai offset cờ init ⇒ 10-bit treo (EOS R đã bị) | **cao** | Phase 0 dump manager; thử 14-bit trước (an toàn), chỉ chuyển 10/12-bit sau khi xác nhận cờ |
+| Descriptor R8 0x58 byte bị set sai field | trung bình | zero toàn bộ, chỉ set 4 field đã biết; so `hs` với CMP1 thật |
+| Output buffer không đọc/ghi được | trung bình | dùng `FIO_WriteFileIBus` (đã có trên R8) thay vì copy CPU |
+| Thẻ không đủ nhanh | trung bình | đo MB/s; 1080p ~23 MB/s (thẻ 45 MB/s đủ), 4K ~90 MB/s cần V60/V90 |
+| Nhiệt | trung bình | đọc `PROP_TEMP_BAR`/`PROP_TEMP_STATUS` và dừng trước ngưỡng (đã decode trong phiên này) |
+| Đụng LiveView timing | thấp | encode chạy ở task riêng sau frame-end; không chạm sensor timing |
+
+---
+
+## 7. Kiểm chứng
+
+1. **QEMU**: chỉ kiểm được đường dữ liệu thuần ML (CRXV đóng gói, sizes, ghi file, revert).
+   ROM Canon trong QEMU không có encoder thật ⇒ **không** kiểm được `StartEncode`.
+2. **Máy thật**: mỗi phase có acceptance riêng; log `ML/LOGS/CRXTEST.LOG`.
+3. **PC**: `crx2mlv.py` → `mlv_dump` → DNG → LibRaw, so **bit-identical** với frame raw
+   (`CRXRAW.BIN`) như EOS R đã làm.
+
+---
+
+## 8. Thứ tự làm ngay
+
+1. **Phase 0 probe** (read-only, an toàn) — đây là bước gỡ chốt: biết manager có sẵn, offset
+   cờ init, và encode 1 frame có chạy không.
+2. Nếu Phase 0 OK → Phase 1 (verify bitstream) → Phase 2 (compressor task).
+3. Nếu Phase 0 timeout → dừng, báo cáo; không đốt thêm lượt máy.
+
+**Không làm:** nhánh `CRawEncInit/EncSet` (đã chứng minh kẹt ở `DengenApi.c:643`), và không
+tự dựng object CRaw (đã chứng minh `CRaw.c:256`).
