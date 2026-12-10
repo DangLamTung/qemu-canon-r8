@@ -583,10 +583,20 @@ Yêu cầu ban đầu là "tìm slot lưu vào ROM". Kết quả điều tra:
 
 1. **ML không thể ghi flash của Canon** lúc chạy (chỉ đọc; `apply_patches` tạo bản copy
    trong RAM, mất khi tắt máy). Nên "lưu vào ROM Canon" **không khả thi** theo nghĩa bền vững.
-2. Quét ROM tìm vùng trông trống (runs 0xFF ≥ 4 KB): có nhiều, lớn nhất
-   `0xE0060D8C..0xE0100000` (651 KB), `0xE23A2FC4..0xE2440003` (643 KB).
-   **Nhưng không an toàn**: quét BL cho thấy các vùng này **có BL nhảy vào** (10 / 17 / 86
-   đích) ⇒ nhiều khả năng là placeholder được Canon **vá lúc boot**, không phải đất trống.
+2. Quét ROM tìm vùng trống (runs 0xFF ≥ 4 KB): có nhiều, lớn nhất
+   `0xE0060D8C..0xE0100000` (651 KB), `0xE23A2FC4..0xE2440003` (643 KB),
+   `0xE0DE63B8..0xE0DF2BC4` (51 KB).
+
+   **Đã kiểm tra kỹ và xác nhận đây là flash đã xoá thật** (không phải placeholder):
+   lần đầu quét BL thấy "10/17/86 đích nhảy vào", nhưng khi disassemble các nguồn BL đó thì
+   chúng nằm trong vùng **dữ liệu/erased bị decode nhầm thành code**
+   (`hlt`, `stmia`, `vshl` với thanh ghi sai, `<UNDEFINED>`) ⇒ **false positive**.
+   Ví dụ: "BL" ở `0xE027F24A` nằm giữa dãy `hlt 0x36` / `stmia` vô nghĩa.
+   Byte tại đích `0xE0070E40` = `FF FF FF ...` ⇒ đúng là vùng xoá trắng.
+
+   **Nhưng vẫn không dùng để lưu được**: ML không có đường ghi flash ROM của Canon lúc chạy
+   (chỉ đọc; `apply_patches` chỉ tạo bản copy trong RAM). Muốn ghi phải có flash-write, rủi ro
+   brick máy — ngoài phạm vi và không nên làm.
 3. **Cách đúng**: nhúng profile vào **binary của module** (`clog2_profile.h`, const array)
    — đây là "ROM" duy nhất mà ML sở hữu và nạp cùng module. Ưu điểm: không cần file trên
    thẻ, không thể bị xoá nhầm, đi kèm đúng phiên bản code.
