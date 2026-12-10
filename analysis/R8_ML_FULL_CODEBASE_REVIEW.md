@@ -492,6 +492,69 @@ cái giá:
 2. **Không có danh sách tổng hợp**. 141 marker rải rác khắp nơi; không ai biết còn bao nhiêu
    chỗ chưa thật. Nên có một file `KNOWN_UNKNOWNS.md` liệt kê từng cái + mức ảnh hưởng.
 
+## 8l. 🔴 A — `function_overrides.c`: mẫu "no-op nhưng báo THÀNH CÔNG"
+
+Ngoài 11 hàm EDMAC (§6), file này còn nhiều shim khác, và một số **trả về giá trị của sự
+thành công trong khi không làm gì**:
+
+| Hàm | Hành vi | Rủi ro |
+|---|---|---|
+| `UnLockEngineResources()` (`:230`) | `return 0;` — 0 = OK | người gọi tin đã mở khoá resource, thực tế không |
+| `_engio_write()` (`:226`) | `return;` | mọi ghi engio im lặng mất |
+| `_EngDrvOut(reg, val)` (`:212`) | chỉ ghi nếu `reg >> 28 == 0xD`, còn lại **bỏ im lặng** | tính năng dùng register ngoài 0xD không báo gì |
+| `shamem_read(addr)` (`:219`) | trả **0** nếu `addr >> 28 != 0xD` | đọc MMIO sai vùng → trả 0, code tưởng giá trị thật là 0 |
+| `gui_init_end()` (`:92`) | rỗng | — |
+| `GUI_Control(...)` (`:96`) | chuyển sang `gui_enqueue_message` | cần kiểm chứng |
+| `winsys_bmp_dirty_bit_neg` (`:101`) | biến `int` trong .bss | dirty-bit của Canon không được theo dõi thật |
+
+Vấn đề thiết kế: **một API giả vờ thành công còn nguy hiểm hơn API báo lỗi**. Với EDMAC,
+`silent.mo` đã là nạn nhân. Đề xuất: các hàm này nên `return -1`/`NULL` (hoặc bỏ hẳn để
+linker báo), trừ khi có lý do rõ ràng để giả.
+
+## 8m. 🔴 A — `get_task_info_by_id()` không kiểm tra biên
+
+`platform/R8.150/function_overrides.c:108-123`:
+```c
+struct task *task = first_task + (task_id & 0xffff);
+return _get_task_info_by_id(task->taskId, task_attr);
+```
+`task_id & 0xffff` có thể tới 65535, trong khi số task thật chỉ vài chục ⇒ đọc **ngoài mảng
+task**. Không có kiểm tra `task_id` hợp lệ (0 / -1 / > số task). Đây là đường đọc con trỏ
+rồi dereference — sai là data abort, không phải chỉ sai số.
+
+Cần: trả lỗi khi `task_id` không nằm trong khoảng task hợp lệ (hoặc dùng
+`get_task_info_by_name` nếu có).
+
+## 8n. 🟡 B — `_FIO_GetFileSize()` ghi rác vào `*size` khi lỗi
+
+`function_overrides.c:130-136`:
+```c
+int _FIO_GetFileSize(const char * filename, uint32_t * size){
+    uint32_t size64[2];                                  /* chưa khởi tạo */
+    int code = _FIO_GetFileSize64(filename, &size64);
+    *size = size64[0];        /* ghi bất kể code */
+    return code;
+}
+```
+Khi `_FIO_GetFileSize64` lỗi, `size64` vẫn là rác trên stack và vẫn được ghi vào `*size`.
+Phần lớn caller kiểm `code == 0` nên chưa nổ, nhưng đây là kiểu lỗi chỉ chờ một caller ẩu.
+
+Sửa: `if (code == 0) *size = size64[0];` (và khởi tạo `size64 = {0,0}`).
+
+## 8o. 🟡 B — Bảng symbol runtime **không được kiểm chứng** với core đang chạy
+
+`src/module.c:18`: `#define MAGIC_SYMBOLS "ML/MODULES/"CONFIG_MODULES_MODEL_SYM`
+→ nạp `ML/MODULES/R8_150.sym` lúc chạy (`:541`, `:957`) rồi `tcc_add_symbol()` từng dòng.
+`module_load_symbols()` chỉ lỗi khi **file không tồn tại** hoặc không malloc được
+(`:55-75`). **Không có kiểm tra** rằng địa chỉ trong `.sym` khớp với `autoexec.bin` đang chạy.
+
+⇒ Nếu người dùng chỉ copy `autoexec.bin` (thói quen rất phổ biến), module sẽ được link vào
+**địa chỉ sai** và gọi bừa — crash hoặc hỏng dữ liệu, không có chẩn đoán.
+
+Đây là hành vi **kế thừa từ ML nói chung**, không riêng R8; nhưng port R8 đã có kỷ luật
+"pair autoexec.bin + R8_150.sym" ở script build nên nên đưa kỷ luật đó xuống runtime: một
+trường version/hash trong file .sym và so với core lúc nạp (rẻ, chặn được cả lớp lỗi này).
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -531,6 +594,10 @@ cái giá:
 | 15 | **A** | EDMAC rỗng bị gọi ở **16 chỗ / 4 module**, không chỉ `silent` |
 | 16 | **A** | 3 file kể 3 câu chuyện khác nhau về vsync/MMU; `CONFIG_STATE_OBJECT_HOOKS` bật nhưng hook không tồn tại; busy-wait không timeout |
 | 17 | **B** | Mẫu "hằng số vô hại + WRONG": **141 dòng** trong platform layer; `HALFSHUTTER_PRESSED=0` làm 5 chỗ logic sai |
+| 18 | **A** | `function_overrides.c`: no-op nhưng **báo thành công** (`UnLockEngineResources` trả 0, `shamem_read` trả 0) |
+| 19 | **A** | `get_task_info_by_id()` không kiểm biên — đọc ngoài mảng task |
+| 20 | **B** | `_FIO_GetFileSize()` ghi rác vào `*size` khi lỗi |
+| 21 | **B** | Bảng symbol runtime không được kiểm với core (kế thừa ML) |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
