@@ -201,6 +201,38 @@ because it would rely on an unverified `CONTROL_BV` offset (`LVAE_STRUCT+0x28` v
 These are honest workarounds, but they mean ML's redraw bookkeeping does not track
 Canon's real dirty bit. Symptom class: stale or torn overlay regions.
 
+## S3-6. The movie-recorder config struct is 50D's, marked wrong
+
+`platform/R8.150/include/platform/mvr.h` starts with
+
+```c
+/* WRONG! Copy from 50d! */
+struct mvr_config { ... } __attribute__((aligned,packed));
+SIZE_CHECK_STRUCT( mvr_config, 0x30 );
+```
+
+So the *structure* consumed by anything reading Canon's MVR config (qscale, optimal
+sizes, `actual_qscale_maybe`) is a 50D layout with a hard size check. Combined with
+S1-2 (the `MVR_190_STRUCT` pointer is also a 190D guess), the whole MVR layer is
+unverified on R8. Feature impact: anything that reports or controls Canon's H.264
+bitrate via MVR - the "buffer %" indicator, `is_mvr_buffer_almost_full()`, and the
+`PROP_MVR_REC_START` handler that is already blacklisted.
+
+## S3-7. All four MMU patch tables are empty: no early ROM hooks on R8
+
+`platform/R8.150/include/platform/mmu_patches.h` declares
+`early_data_patches[]`, `normal_data_patches[]`, `early_code_patches[]` and
+`normal_code_patches[]` - **all four are empty**.
+
+They are consumed by `src/patch_mmu.c:876-910`, so ML's standard early-boot ROM hooks
+(what upstream cams use to intercept Canon functions before userspace runs) do not
+exist on R8. Consequence: **every ROM modification must be applied at runtime by a
+module** - which is exactly why `ogate` has to carry its own patch tables and its own
+MMU page requests. This is not a defect in itself (nothing is registered, so nothing
+can be wrong), but it is the architectural reason the R8 port cannot host upstream
+features that expect a patch table, and it should be stated in `features.h` so nobody
+looks for the missing hooks.
+
 ## S4-1. Packaging list does not match what is staged
 
 `platform/R8.150/modules.included` lists only `bench`, `file_man`, `mlv_lite`, while
@@ -250,6 +282,25 @@ the feature unreachable. That is the standard S1-1 and S1-2 should be brought to
 
 ---
 
+## S4-4. Stale guard comment in `mmu_patches.h`
+
+```c
+#if CONFIG_FW_VERSION == 150          // ensure our hard-coded patch addresses ...
+...
+#endif // R8 FW_VERSION 140
+```
+The closing comment says 140 while the guard requires 150. Harmless, but it is the same
+class of drift as S2-2 and makes a grep for "140" misleading.
+
+## S4-5. `run_test` leaks its stack by design
+
+`src/menu.c:7206-7213`: because R8's kernel stack pool is too small for a `0x8000`
+stack (`task_create` would assert), the port allocates the stack from the ML heap with
+`task_create_own_stack()` and **never frees it** - the comment says "~32 KB stays used
+per run". Only reachable through Debug > Don't Click Me > run_test, so it is a
+documented, bounded leak rather than a bug; worth listing so it is not mistaken for a
+regression when free memory drops after debugging.
+
 ## What is *not* a bug (checked and clean)
 
 - **`CONFIG_R8` is defined.** `platform/Makefile:52` passes `-DCONFIG_$(MODEL)=1`, so all
@@ -260,6 +311,18 @@ the feature unreachable. That is the standard S1-1 and S1-2 should be brought to
   and the only odd address is the documented `0xe9999999` placeholder.
 - **`apply_patches()` size guard** works on R8 via the family macro: `CONFIG_DIGIC_X`
   implies `CONFIG_DIGIC_678X`, so the `size < 4` rejection at `src/patch.c:103` applies.
+- **Every `stubs.S` address was audited.** Of the 118 `THUMB_FN` entries:
+  no duplicate address, no duplicate name, none falls outside the ROM range except the
+  two documented RAM-module RPC entries, none points into string/data (0 hits with a
+  >=75 % printable-byte heuristic), no pair is closer than 4 bytes, and the four pairs
+  closer than `0x20` are genuine tiny wrappers verified by disassembly
+  (`_alloc_dma_memory` @`0xe086b94c` = `mov r1,r0; movs r0,#32; b.n ...`,
+  `_free_dma_memory` @`0xe086b952` = `b.n ...`, and the four `MemToMemE1_*` helpers
+  @`0xe0dd1296..12c6`).
+- **The R8 GUI/REC shims are documented, not silent:** `gui.c:88` swallows unhandled
+  ML-menu events on purpose, `GUI_MSG_DONE` hands the event back to `GuiMainQueue`
+  (`gui.c:129`), and the `msg_queue_550d` field name is reused for R8's `GuiMainQueue`
+  (`gui.c:150`, comment says so).
 - **Property writes are gated correctly**: `is_prop_allowed()` is checked before any
   length/assert work, and the whitelist holds exactly two properties, each with a
   read-back story.
@@ -273,9 +336,12 @@ the feature unreachable. That is the standard S1-1 and S1-2 should be brought to
 2. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
    comment says) or compile the MVR-dependent blocks out for R8; at minimum stop
    printing a hard-coded `70%` and stop dereferencing `*(0x1ed8)`.
-3. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
+3. **S3-6 / S3-7** — say in `features.h` that the MVR layer is unverified and that the
+   MMU patch tables are intentionally empty (no early ROM hooks on R8). Both currently
+   look like omissions rather than decisions.
+4. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
    `CONFIG_SGI_HANDLERS` if SGI is genuinely unwanted).
-4. **S2-2** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale version
-   headers.
-5. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
-6. **S4-1** — make `modules.included` match the set that is actually tested.
+5. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
+   version headers and guard comments.
+6. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
+7. **S4-1** — make `modules.included` match the set that is actually tested.
