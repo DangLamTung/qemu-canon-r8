@@ -16,8 +16,9 @@ Severity: **S1** = wrong behaviour or silent failure reachable by a user,
 
 ## Summary
 
-**3 real defects (S1), 2 documents that contradict the code (S2), 9 fragilities (S3),
-5 cosmetic/packaging items (S4), and 9 things verified clean.**
+**3 core defects (S1), 1 module defect (S1), 2 documents that contradict the code (S2),
+10 fragilities (S3), 5 cosmetic/packaging items (S4), and 12 things verified clean**
+(including the whole `xpan_mmu` arithmetic and the `ogate` patch engine).**
 
 The three that actually change what the camera does:
 
@@ -447,6 +448,117 @@ per run". Only reachable through Debug > Don't Click Me > run_test, so it is a
 documented, bounded leak rather than a bug; worth listing so it is not mistaken for a
 regression when free memory drops after debugging.
 
+
+---
+
+## Module review — the features that matter (ogate, raw video, xpan, film sim)
+
+The findings above are core/port infrastructure. This section is the other half: the
+four feature modules a user actually runs. Sizes: `ogate.c` 5030 lines,
+`mlv_lite.c` 4928, `fsgui.c` 1835, `fspost.c` 641, `xpan_mmu.c` 535.
+
+### M1 (S1) — `mlv_lite` asserts instead of clamping, and ML's ASSERT is **not fatal**
+
+`modules/raw_video/mlv_lite/mlv_lite.c:775-779`:
+
+```c
+if (!OUTPUT_COMPRESSION)
+{
+    /* check EDMAC restrictions (W * H multiple of 16 bytes) */
+    ASSERT((res_x * BPP / 8 * res_y) % 16 == 0);
+}
+```
+
+`res_x` is a multiple of 8 (`left_margin`/`right_margin` are rounded to 8-pixel
+boundaries) and `res_y` is even (`raw_info.jpeg.height & ~1`). Write
+`res_x = 8a`, `res_y = 2b`:
+
+| BPP | frame bytes | `% 16 == 0` needs |
+|---|---|---|
+| 14 | `8a·2b·1.75 = 28ab` | always (28 is a multiple of 4·7, and 16 divides 28·2) |
+| 12 | `8a·2b·1.5 = 24ab` | `2 | 3ab` - always true |
+| **10** | `8a·2b·1.25 = 20ab` | **`4 | ab`** - false whenever `a` and `b` are both odd |
+
+`a = res_x/8` odd means `res_x ≡ 8 (mod 16)`; `b = res_y/2` odd means
+`res_y ≡ 2 (mod 4)`. Both are reachable through the resolution / aspect-ratio menus
+(`res_x_fine`, and the aspect presets feed `calc_res_y`). When it happens:
+
+- the frame size handed to EDMAC violates the 16-byte rule it was just checked against;
+- **nothing stops**: `ASSERT(x)` is `{ if (!(x)) ml_assert_handler(...); }`
+  (`src/dryos.h:216`) and `ml_assert_handler` (`src/init.c:860`) **only** formats a
+  message, `uart_printf`s it and calls `request_crash_log(2)`. It does not halt, does not
+  return an error and does not abort the recording.
+
+So the visible symptom is a `CRASH*.LOG` entry plus a corrupt/short frame, not a clear
+refusal. For comparison, the same file *does* clamp `res_x` to `max_res_x` for the 7D2 -
+the R8 path just trusts the assert. The fix pattern is already used elsewhere in this
+port: compute the next valid size instead of asserting.
+
+### M2 (verified clean) — `xpan_mmu` numerics reproduce Canon's stock table exactly
+
+This is the most load-bearing arithmetic in the port, so it was recomputed by hand for
+all 7 presets and all 9 frame rows.
+
+Still-pipeline gate (`xpan_mmu.c:60-61`): `y0 = 316 + (3368 - h_l)/2`, `h_l` a multiple
+of 16. Every preset satisfies it (`2208 -> 896`, `2512 -> 744`, `2560 -> 720`,
+`3008 -> 496`, `3248 -> 376`, `2000 -> 1000`), and `M1/S1/S2 = round16(stock·h_l/3368)`
+matches each row.
+
+LiveView rows (`lv_write_row`, `xpan_mmu.c:233-256`): with `h_l = 3368` the formula
+`raw_h = (win_w·h_l + 3000)/6000` reproduces **every** stock value in
+`lv_rows_main[]` / `lv_rows_alt[]`:
+
+| row | computed | table |
+|---|---|---|
+| LCD 1 (900x600) | raw 505 -> y_area 48, win 504 | stock 48 / 504 |
+| LCD 6 (848x600) | raw 475 -> y_area 62, win 476 | stock 62 / 476 |
+| EVF1 11 (1024x682) | raw 574 -> y_area 54, win 574 | stock 54 / 574 |
+| EVF1 16 (964x682) | raw 541 -> y_area 70, win 542 | stock 70 / 542 |
+| EVF2 21 | y_area 48, y_vram 84+48 = 132 | stock 48 / 132 |
+| EVF2 26 | y_area 62, y_vram 84+62 = 146 | stock 62 / 146 |
+| alt LCD 4 | raw 505 -> win 506, y_area 47 | stock 506 / 47 |
+| alt EVF1 14 | raw 575 -> win 576, y_area 53 | stock 576 / 53 |
+| alt EVF2 24 | raw 505 -> win 506, y_vram 84+47 = 131 | stock 506 / 131 |
+
+Every stock-value gate therefore holds on a stock camera, and the writes are backed up
+into `lv_backup_addr/val` (max 32 slots; worst case 6x3 = 18) before being overwritten,
+so a revert restores the table. The patch engine call order is also sound:
+`mmu_reserve_pages_for_patches()` -> `apply_patches(10)` -> `apply_patches(8)`, with a
+10-entry rollback if the second batch fails, and `RECORDING` is checked *before* the
+restore.
+
+### M3 (verified clean) — `ogate`'s grouped-patch engine has no buffer overrun
+
+`ogate_apply_cells()` (`ogate.c:2169-2266`) merges nearby cells into one multi-byte patch
+and builds `old_values`/`new_values` in a single `malloc(2*len)`. The read
+`memcpy(&cur, oldb + off, 4u)` cannot pass the end of the buffer: by construction
+`end` is always the last cell's `addr + 4`, so `off = addr - start <= len - 4`. The
+`malloc` is NULL-checked, and freeing `bufs[]` right after `apply_patches()` is safe
+because `apply_patches()` **copies** `old_values`/`new_values` into its own allocation
+(`src/patch.c:176-177`) instead of keeping the caller's pointer.
+
+### M4 (verified clean) — the film-simulation modules
+
+- `fsgui.c:209` reads a `.REC` file into `char buf[FSGUI_REC_MAX + 1]` after refusing
+  `fsz > FSGUI_REC_MAX`, so `buf[rd] = 0` with `rd <= 256` is in bounds - the `+1` is
+  exactly right, this is the off-by-one that *would* be there in a careless version.
+- `fsgui.c:143-145` documents why it uses an 83 KB static capture buffer instead of
+  `fio_malloc`: a 400+ KB `fio_malloc` in the property-manager context starves
+  `AllocateMemory` and crashed the camera (`ASSERT: nullptr at
+  Prima::SensorDriverState.c`). That is the right call, and it is the same failure mode
+  the Open Gate work hit.
+- `fspost.c` checks every `fio_malloc` for NULL (`:227`, `:258`, `:262`) and every
+  `FIO_ReadFile`/`FIO_WriteFile` return value (`:146-176`).
+
+### M5 (S3) — `mlv_lite` uses `strcpy` for the first chunk name
+
+`mlv_lite.c:3659`: `strcpy(chunk_filename[card_index], raw_movie_filename);` while every
+later chunk goes through `get_next_chunk_file_name(..., chunk_filename[card_index], ...)`
+which takes a size (`:3449`, `:3516`). It is safe **today** only because
+`get_next_raw_movie_file_name()` returns a buffer no longer than
+`chunk_filename[card_index]` (`char[CARD_COUNT][FIO_MAX_PATH_LENGTH]`). Using the sized
+helper for the first chunk too would remove the dependency on that invariant.
+
 ## What is *not* a bug (checked and clean)
 
 - **`CONFIG_R8` is defined.** `platform/Makefile:52` passes `-DCONFIG_$(MODEL)=1`, so all
@@ -499,20 +611,23 @@ regression when free memory drops after debugging.
 
 1. **S1-1** — make the EDMAC stubs return an error (or `#undef` them and let the link
    fail). Today a user can enable `silent` and get a silent failure.
-2. **S1-3** — implement `cfn_get_af_button_assignment()` from Canon's CFn data, or
+2. **M1** — clamp `res_x`/`res_y` so the EDMAC 16-byte rule always holds for
+   10/12-bit uncompressed recording, instead of asserting (the assert does not stop the
+   recording, so today the failure is silent).
+3. **S1-3** — implement `cfn_get_af_button_assignment()` from Canon's CFn data, or
    make the menu dependency checks treat "unknown" explicitly instead of 0.
-3. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
+4. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
    comment says) or compile the MVR-dependent blocks out for R8; at minimum stop
    printing a hard-coded `70%` and stop dereferencing `*(0x1ed8)`.
-4. **S3-6 / S3-7** — say in `features.h` that the MVR layer is unverified and that the
+5. **S3-6 / S3-7** — say in `features.h` that the MVR layer is unverified and that the
    MMU patch tables are intentionally empty (no early ROM hooks on R8). Both currently
    look like omissions rather than decisions.
-5. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
+6. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
    `CONFIG_SGI_HANDLERS` if SGI is genuinely unwanted).
-6. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
+7. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
    version headers and guard comments.
-7. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
-8. **S3-9** — log `event->param` for the diagonal presses once, then either delete the
+8. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
+9. **S3-9** — log `event->param` for the diagonal presses once, then either delete the
    "doesn't exist on R8" comment or `#undef` those six codes so the dead `case` labels go
    away with the compiler's help.
-9. **S4-1** — make `modules.included` match the set that is actually tested.
+10. **S4-1** — make `modules.included` match the set that is actually tested.
