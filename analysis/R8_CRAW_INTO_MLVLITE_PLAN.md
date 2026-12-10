@@ -89,7 +89,7 @@ Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08
 | 2 | Offset "outstanding results" (EOS R: `+0x108`) | như trên, cạnh `FreeEncBuffer` |
 | 3 | `HPCopy` / `HPCopyAsync` R8 (EOS R `0xE0328A33` / `0xE0328AB1`) | grep symbol `System::HPCopy.c`; hoặc dùng `FIO_WriteFileIBus` (đã có) thay thế |
 | 4 | Pack config Mem1Path R8 (`+0x18` width field, `+0x64` pack[5] trên EOS R) | R8 đã có `RAW_LV_IMGC_STATE 0x16078` (+0x54 bpp, +0x58 width) trong `consts.h`; cần dump thêm vùng +0x60..+0x74 để xác định pack words |
-| 5 | `ALGSMGR_Initialize` có được gọi lúc boot trên R8? | grep caller của `0xE0A2CE58`; và đọc `MEM(0x12938)` trong probe |
+| 5 | ~~`ALGSMGR_Initialize` có chạy lúc boot?~~ **ĐÃ XÁC NHẬN: có** — đăng ký subsystem id `100 (0x64)` ở bảng `0xE0A2D288` (mục 3d), nên manager tồn tại sau boot | chỉ cần đọc `MEM(0x12938)` trong probe để chắc chắn |
 | 6 | Alias đọc được của main header trên R8 | thử `addr & 0x3FFFFFFF` + `0x40000000` (như EOS R) và `addr + 0x80000000` |
 | 7 | **DRAM channel** của chunk encoder (để dùng `FIO_WriteFileIBus` trực tiếp) | suy từ địa chỉ `physical+0x80000000` (bit 30/29 của physical) và đối chiếu `exmem_dram3_alloc()`'s `range[].ibus`; hoặc thử ghi rồi so SHA-256 với bản copy |
 
