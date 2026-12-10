@@ -493,3 +493,63 @@ lần đo trên máy.
 | Probe tìm bảng | ✅ xong (arm qua .RUN + CBR 12 s) |
 | Review Claude | ✅ 2 vòng, đã sửa hết phát hiện |
 | Test trên máy | ❌ chưa (không có máy trong phiên này) |
+
+---
+
+## 15. Nguồn công thức có đáng tin không? — **Đã kiểm chứng với file CHÍNH THỨC của Canon**
+
+Nghi vấn hợp lý: công thức lấy từ `colour-science` (thư viện bên thứ ba) thì có đáng tin?
+
+**Đã kiểm tra bằng nguồn gốc cấp 1**: Canon tự nộp file Input Transform cho AMPAS ACES,
+trong repo `aces-dev`, thư mục `vendorSupplied/canon/`:
+
+- [`IDT.Canon.CanonLog3_CinemaGamut_D55.a1.v2.ctl`](https://github.com/colour-science/aces-dev/blob/dev/transforms/ctl/idt/vendorSupplied/canon/IDT.Canon.CanonLog3_CinemaGamut_D55.a1.v2.ctl)
+- [`IDT.Canon.CanonLog2_CinemaGamut_D55.a1.v2.ctl`](https://github.com/colour-science/aces-dev/blob/dev/transforms/ctl/idt/vendorSupplied/canon/IDT.Canon.CanonLog2_CinemaGamut_D55.a1.v2.ctl)
+
+Cả hai ghi rõ: `Copyright(c) 2021 Canon Inc. All Rights Reserved.` — **không phải bên thứ ba**.
+
+### CLog3 — Canon viết đúng y hệt
+
+```c
+// IDT.Canon.CanonLog3_CinemaGamut_D55.a1.v2.ctl
+if(clog3 < 0.097465473)
+    out = -( pow(10, (0.12783901 - clog3) / 0.36726845) - 1 ) / 14.98325;
+else if(clog3 <= 0.15277891)
+    out = ( clog3 - 0.12512219 ) / 1.9754798;
+else
+    out = ( pow(10, (clog3 - 0.12240537) / 0.36726845 ) - 1 ) / 14.98325;
+```
+
+So với `clog3_decode()` trong `scripts/clog2_make.py`: **khớp từng hằng số**, và chạy so
+sánh số trên 1024 code value → **sai lệch 0.000e+00**.
+
+### CLog2 — Canon viết
+
+```c
+if(clog2 < 0.092864125)
+    out = -( pow(10, (0.092864125 - clog2) / 0.24136077 ) - 1 ) / 87.099375;
+else
+    out = ( pow(10, (clog2 - 0.092864125) / 0.24136077 ) - 1 ) / 87.099375;
+```
+
+`clog2_encode()` của mình dùng đúng các hằng số đó, chỉ khác **K = 87.09937546** (thay vì
+`87.099375`, do `colour-science` ghi thêm 2 chữ số) → chênh **5.5e-10**, tức **0.0000 code
+value**. Không đáng kể, nhưng có thể đổi sang đúng số của Canon nếu muốn tuyệt đối.
+
+### Anchor tái xác nhận bằng hằng số Canon
+- CLog3 code 0.343389373 → **20.0000 %** relative exposure ✓
+- CLog2 code 0.39825469 → **20.0000 %** relative exposure ✓
+(18 % grey card = 0.18 reflection; Canon CTL nhân `0.9 *` sau khi decode nên reflection
+= 0.9 × 0.2 = 0.18 ✓)
+
+### Một chi tiết cần biết: hệ số 0.9
+File CTL của Canon decode xong rồi nhân `0.9 *`. Nghĩa là giá trị trong CTL là
+**reflection**, còn công thức là **relative exposure** (90 % reflector = 1.0).
+Trong `clog3_to_clog2()` mình dùng relative exposure cho cả hai đầu nên **hệ số 0.9 triệt
+tiêu** — transform giữa hai log curve không bị ảnh hưởng. Nhưng nếu ai so giá trị tuyệt đối
+với file CTL thì phải nhớ 0.9.
+
+### Kết luận
+Nguồn **đáng tin**, và giờ không còn phụ thuộc `colour-science` nữa: công thức đã được
+đối chiếu trực tiếp với file do **chính Canon** công bố. Nên trích dẫn Canon CTL làm nguồn
+chính trong code/doc thay vì thư viện bên thứ ba.
