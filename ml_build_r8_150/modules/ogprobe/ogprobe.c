@@ -2618,6 +2618,15 @@ static int tone_table_like(uint32_t addr)
     uint32_t i;
     int prev = -1, lo = 255, hi = 0, steps = 0;
 
+    /* Fast reject BEFORE the 2048-byte walk. Most of RAM is zero, and an
+     * all-zero window is "monotonic", so without this every offset costs a full
+     * 2048-byte scan and the probe takes forever. */
+    {
+        uint8_t f = *(volatile uint8_t *)(uintptr_t)addr;
+        uint8_t l = *(volatile uint8_t *)(uintptr_t)(addr + TONE_BYTES - 1);
+        if (f > 4 || l < 250) return 0;
+    }
+
     for (i = 0; i < TONE_BYTES; i++)
     {
         uint8_t v = *(volatile uint8_t *)(uintptr_t)(addr + i);
@@ -2639,6 +2648,11 @@ static void og_clog_tone_scan_run(void *priv, int delta)
         { 0xE1200000u, 0xE1C00000u, "ROM tables B" },
         { 0xE1C00000u, 0xE2400000u, "ROM tables C" },
         { 0x00010000u, 0x00200000u, "low RAM"      },
+        /* Canon keeps its DDL/heap objects in these regions; the port already
+         * touches them (exmem/DRAM windows), so they are mapped on real bodies. */
+        { 0x01000000u, 0x02000000u, "DDL RAM 0x01" },
+        { 0x26000000u, 0x27000000u, "DDL RAM 0x26" },
+        { 0x44000000u, 0x45000000u, "DRAM RAM 0x44" },
     };
     char b[200];
     int found = 0;
