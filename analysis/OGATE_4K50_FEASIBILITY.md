@@ -263,3 +263,66 @@ encoder thành nút cổ chai (98.8 %) và nhiệt thành giới hạn cứng.
 
 > Rủi ro: đây là mức hack sâu nhất (đổi clock phần cứng). Dự án 5D3 ghi rõ có thể **treo máy
 > phải tháo pin**, và một số word divider làm **hỏng hình vĩnh viễn tới khi tắt máy**.
+
+---
+
+## 9. Đối chiếu quyết định: R6 (cùng DIGIC X) đã làm Open Gate 4K — và **loại 50p**
+
+Nguồn: [`simoneluconi/magiclantern-eosr`](https://github.com/simoneluconi/magiclantern-eosr),
+[`docs/r6/OPEN-GATE-INTERNALS.md`](https://github.com/simoneluconi/magiclantern-eosr/blob/main/docs/r6/OPEN-GATE-INTERNALS.md)
+(R6 firmware 1.9.0, cùng thế hệ DIGIC X). Đây là port ML **đầu tiên đổi được hình học readout
+cảm biến trên DIGIC 6/7/8/X** — tức đúng bài toán của `ogate` nhưng đã chạy thật.
+
+### 9.1 Họ làm được gì
+
+| | R6 open gate |
+|---|---|
+| Frame | 3:2 **4096×2736** (toàn bộ vùng 5472×3648) hoặc 4:3 3840×2880 |
+| fps | **25p / 29.97p / 23.98p — CHỈ vậy** |
+| Codec | HEVC 10-bit 4:2:2 hoặc H.264, **level 6.1**, bitrate ×1.267 |
+| Ghi rõ là KHÔNG có | "**50p and up**", crop modes, ALL-I, 24.00p, RAW video, Movie digital IS |
+
+### 9.2 Cách họ làm — **không overclock**, mà dùng slot readout nhanh có sẵn
+
+> "Stock 4K ≤30p uses **slot 10**, with a line time (HD) of 1140 ticks of 27 MHz (42.2 µs). …
+> **Slot 9 (Canon's 4K 50/59.94p) reads at HD 524 (19.4 µs).** … slot 9 can read all 3768 rows …
+> using only Canon register values."
+
+⇒ Trên DIGIC X **đã có sẵn một readout slot nhanh gấp đôi** (slot của 4K50/60p). Họ mượn slot
+đó để đọc toàn chiều cao, rồi **giảm tốc line time** (HD 524 → 576) để tránh tràn FIFO.
+Không cần đổi clock.
+
+### 9.3 Vì sao **50p không thể** — đúng bằng số của chúng ta
+
+Toàn chiều cao = **3768 dòng**, đọc 4 dòng mỗi HD ⇒ **942 HD**.
+- Ở HD 576 (21.3 µs): readout = 942 × 21.3 = **20.1 ms**
+- Frame 25p = 40 ms ⇒ **thoải mái**
+- Frame 50p = **20 ms** ⇒ readout **đã bằng/vượt** frame period ⇒ **không thể**
+
+Đây chính là kết luận mình đưa ra ở §7 cho R8 (2068 dòng × 8.84 µs = 18.28 ms, 50p còn 1.7 ms),
+nhưng giờ có **bằng chứng từ một body DIGIC X đã chạy thật**: họ cũng dừng ở 25/30p và ghi rõ
+50p là không có.
+
+### 9.4 Hệ quả cho R8
+
+| | R6 (đã chứng minh) | R8 (suy ra) |
+|---|---|---|
+| Open gate 4K ở 25/30p | ✅ chạy được | khả thi (ogate đã đi đúng hướng) |
+| Open gate 4K ở 50p | ❌ **bị loại** | ❌ **gần như chắc chắn không** |
+| Cần overclock sensor? | **không** — dùng slot HFR có sẵn | cũng **không cần** cho 25/30p |
+| Giới hạn thật | readout time vs frame period | y hệt |
+
+⇒ **Hạ ước lượng OG 50p từ ~20–30 % xuống < 5 %.** Không phải vì code mà vì
+readout full-height đã xấp xỉ frame period của 50p, và một body DIGIC X mạnh hơn R8 đã thử và loại.
+
+### 9.5 Bài học tích cực để port sang R8
+
+R6 chứng minh **đường đúng cho Open Gate trên DIGIC X không phải overclock** mà là:
+1. Tìm **slot readout nhanh** (của 4K50/60p) — trên R8 tương ứng `row 6` (`T6=10843 µs`, 1060 dòng)
+2. Dùng **giá trị register của Canon** ở một mode đọc toàn chiều cao (R6 dùng "still mode 3")
+3. Giảm tốc line time để tránh HEAD BUFFER FULL
+4. Sửa các "cửa sổ kết thúc sớm" (AE window, AF grid, shading) — trên R6 đây là nguyên nhân
+   cuối cùng của lỗi Err 70 ngẫu nhiên
+
+Và: **R6 cũng dùng Canon CRM encoder** cho RAW video (23.98–59.94p) — xác nhận hướng C-RAW của
+mình là đúng hướng trên DIGIC X.
