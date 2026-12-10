@@ -204,3 +204,50 @@ Trước khi sửa, không thể bake bất kỳ LUT 1D nào.
 [ ok ] clog2.lut present and sized for lvlut (187500 bytes)
 [ ok ] staged lvlut.mo offers the CLog2 LUT option
 ```
+
+---
+
+## 8. Curve thì dễ — chỗ để nhét curve mới là khó. Và với RAW thì không cần nhét gì cả
+
+### 8.1 Sửa một hiểu nhầm quan trọng: RAW **không** chứa log
+
+Cube 25³ của Canon nằm trên **đường develop** (video H.264/HEVC, JPEG), áp lên giá trị
+**đã được CLog3 hoá**. Còn **RAW (MLV/CRX) là dữ liệu tuyến tính của cảm biến — không có
+log nào bên trong**.
+
+Hệ quả:
+
+| Bạn ghi gì | Muốn CLog2 thì làm gì |
+|---|---|
+| **RAW (MLV/CRX)** | **Không cần làm gì trên máy.** Áp curve CLog2 (hoặc CLog3) lúc hậu kỳ — chính xác tuyệt đối, và cùng một file raw cho ra được **cả hai** |
+| **Video có CLog3** | CLog3 đã bake vào file ⇒ muốn CLog2 phải tái mã hoá; trong máy chỉ có cube 25³ nên là xấp xỉ |
+
+Nói cách khác: với RAW, "CLog2" chỉ là **một lựa chọn hậu kỳ**, không phải tính năng firmware.
+
+### 8.2 Vì sao cube 25³ là xấp xỉ — đo được
+
+Curve log có "toe" rất dốc ở vùng tối; lấy mẫu 25 điểm rồi nội suy tuyến tính sẽ sai rõ:
+
+| Độ phân giải LUT | Sai số lớn nhất (10-bit code value) |
+|---|---|
+| **25 điểm** (cube Canon trong máy) | **14.0** — ngay trên mức đen (code ~145) ⇒ dễ thấy banding ở shadow |
+| **1024 điểm** | **0.000** |
+| **4096 điểm** | **0.098** (1/10 LSB) |
+
+⇒ Curve không khó; **chỗ nhét** mới là giới hạn: R8 chỉ cho thay cube 25³, không có thanh
+ghi gamma 1D nào cho log.
+
+### 8.3 Đã xuất sẵn curve chính xác cho hậu kỳ
+
+```bash
+python3 scripts/clog2_make.py --export-post tools/lut/post
+```
+
+| File | Dùng để |
+|---|---|
+| `tools/lut/post/linear_to_clog2.cube` | đọc RAW tuyến tính **như CLog2** (4096 điểm, sai số 0.0002) |
+| `tools/lut/post/linear_to_clog3.cube` | đọc RAW tuyến tính **như CLog3** (để so sánh) |
+| `tools/lut/post/clog3_to_clog2.cube` | chuyển video CLog3 → CLog2 (4096 điểm, sai số 0.098) |
+
+Đã verify: `linear→CLog2` sai số **0.0002** code value; `CLog3→CLog2` sai số **0.098**
+code value ngoài vùng clamp (dưới CLog3 black thì output = 0, đúng).
