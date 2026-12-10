@@ -95,6 +95,32 @@ Consequences on R8:
 
 This is the single most user-visible correctness issue in the port after S1-1.
 
+## S1-3. CFn AF-button getter always returns 0 while callers use it to pick behaviour
+
+`platform/R8.150/cfn.c`:
+```c
+/* kitor: not sure what to do? Leaving nerfed for now. */
+int cfn_get_af_button_assignment() { return 0; }
+void cfn_set_af_button(int value) { return; }
+```
+Returning 0 is not a neutral stub: `AF_BTN_HALFSHUTTER` is **also 0** on this port
+(`consts.h:250`, see S3-3), so the expression `cfn_get_af_button_assignment() != AF_BTN_HALFSHUTTER`
+is **always false** and `== AF_BTN_HALFSHUTTER` is **always true**. Live users:
+
+| Site | Effect on R8 |
+|---|---|
+| `src/menu.c:2422` | `DEPENDS_ON(DEP_CFN_AF_HALFSHUTTER) && ... != AF_BTN_HALFSHUTTER` - branch never taken |
+| `src/menu.c:2425` | `... == AF_BTN_HALFSHUTTER` - branch **always** taken, so menu items gated on `DEP_CFN_AF_BACK_BUTTON` always think back-button AF is configured |
+| `src/menu.c:2471,2474` | same two decisions for "works best in" hints |
+| `src/focus.c:1062` | `!= AF_BTN_HALFSHUTTER` - never true |
+| `src/shoot.c:5760` | `!= 0` - never true |
+| `src/lens.c:997-1011` | saves `orig_af_button_assignment = 0`, then "reassigns" by calling the no-op setter, and later "restores" 0 - the whole override is inert while the code believes it worked |
+
+Severity is S1 rather than S4 because the result is not a missing feature but **wrong
+menu availability and an inert override that reports success**. Either implement the
+getter from Canon's CFn data (`GetCFnData(0, n)` exists on R8 per the file's own comment),
+or make the dependency checks treat "unknown" explicitly instead of encoding it as 0.
+
 ## S2-1. `features.h` states the opposite of what the code does (SGI / MMU remap)
 
 `platform/R8.150/features.h:36-45`:
@@ -233,6 +259,21 @@ can be wrong), but it is the architectural reason the R8 port cannot host upstre
 features that expect a patch table, and it should be stated in `features.h` so nobody
 looks for the missing hooks.
 
+## S3-8. `LVAE_ISO_MIN` has an operator-precedence bug (currently unused)
+
+`platform/R8.150/consts.h:94`:
+```c
+#define LVAE_ISO_MIN    (*(uint8_t* )LVAE_ISO_STRUCT + 0x0E )
+```
+The cast binds to the base only, so this expands to *"read the byte at `0x117854`, then
+add 14"* - not *"read the byte at `0x117854 + 0x0E`"*, which is what the trailing comment
+(`// via string: ISOMin:%d`) intends. The correct form is
+`(*(uint8_t *)(LVAE_ISO_STRUCT + 0x0E))`.
+
+It is harmless today because a full-tree grep finds **no use** of `LVAE_ISO_MIN` in
+`src/` or `modules/`. It is listed so the first user does not inherit a wrong ISO floor
+silently.
+
 ## S4-1. Packaging list does not match what is staged
 
 `platform/R8.150/modules.included` lists only `bench`, `file_man`, `mlv_lite`, while
@@ -319,6 +360,13 @@ regression when free memory drops after debugging.
   (`_alloc_dma_memory` @`0xe086b94c` = `mov r1,r0; movs r0,#32; b.n ...`,
   `_free_dma_memory` @`0xe086b952` = `b.n ...`, and the four `MemToMemE1_*` helpers
   @`0xe0dd1296..12c6`).
+- **`platform/R8.150/fps-engio_per_cam.c` is complete and consistent with its header:**
+  all three declared getters are defined, and `FPS_REGISTER_A 0xD2408198` /
+  `+4 = 0xD240819C` match the sensor line-time registers the Open Gate work already
+  touches, so the fps-override backend reads the right words.
+- **`get_mlu()` returning 0 is correct, not a stub:** R8 is mirrorless, so there is no
+  mirror lock-up; the only users (`lightsensor.c`, `flexinfo.c`) treat 0 as "no MLU",
+  which is the right answer.
 - **The R8 GUI/REC shims are documented, not silent:** `gui.c:88` swallows unhandled
   ML-menu events on purpose, `GUI_MSG_DONE` hands the event back to `GuiMainQueue`
   (`gui.c:129`), and the `msg_queue_550d` field name is reused for R8's `GuiMainQueue`
@@ -333,15 +381,17 @@ regression when free memory drops after debugging.
 
 1. **S1-1** — make the EDMAC stubs return an error (or `#undef` them and let the link
    fail). Today a user can enable `silent` and get a silent failure.
-2. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
+2. **S1-3** — implement `cfn_get_af_button_assignment()` from Canon's CFn data, or
+   make the menu dependency checks treat "unknown" explicitly instead of 0.
+3. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
    comment says) or compile the MVR-dependent blocks out for R8; at minimum stop
    printing a hard-coded `70%` and stop dereferencing `*(0x1ed8)`.
-3. **S3-6 / S3-7** — say in `features.h` that the MVR layer is unverified and that the
+4. **S3-6 / S3-7** — say in `features.h` that the MVR layer is unverified and that the
    MMU patch tables are intentionally empty (no early ROM hooks on R8). Both currently
    look like omissions rather than decisions.
-4. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
+5. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
    `CONFIG_SGI_HANDLERS` if SGI is genuinely unwanted).
-5. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
+6. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
    version headers and guard comments.
-6. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
-7. **S4-1** — make `modules.included` match the set that is actually tested.
+7. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
+8. **S4-1** — make `modules.included` match the set that is actually tested.
