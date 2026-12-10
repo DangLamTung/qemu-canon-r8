@@ -11,7 +11,7 @@ Thẻ: `/Volumes/EOS_DIGITAL`
 | `ML/MODULES/*.mo` | **21 module** vừa build, đã `cmp` khớp từng file |
 | `ML/LUT/` | `clog2.prof` (2 064 B), `clog2_tone.bin` (2 048 B), `clog2.lut` (187 500 B), `look.lut` |
 | Cấu hình C-RAW | `ML/SETTINGS/mlv_lite.cfg`: `raw.output_format = 6` (10-bit CRX), `craw.direct = 0` |
-| Module bật | audiose, batt_v, ettr, file_man, fsgui, **lvlut**, **mlv_lite**, ogate, xpan_mmu |
+| Module bật | audiose, batt_v, ettr, file_man, **fsgui**, **fspost**, **lvlut**, **mlv_lite**, ogate, xpan_mmu |
 
 ## Đã dọn
 
@@ -42,3 +42,21 @@ Thẻ: `/Volumes/EOS_DIGITAL`
 - `CRASH00.LOG` cũ: `INT-10h` tại `Prima::SensorDriverState.c:2858` (lvlut đọc FIO trong
   `MODULE_INIT`) → đã chuyển sang `CBR_SECONDS_CLOCK`
 - Nếu vẫn còn crash, log mới (`ASSERT*.LOG` / `CRASH*.LOG`) sẽ chỉ ra module tiếp theo
+
+## Film sim (cập nhật sau khi ghi thẻ)
+
+| | Trạng thái |
+|---|---|
+| `fsgui.mo` (Film Shelf + live film look) | ✅ bản mới, **đang bật** |
+| `fspost.mo` (post crop + grain + halation) | ✅ bản mới, **đang bật nhưng `fspost.auto = 0`** (không tự xử lý ảnh) |
+| `ML/FILM/` | ✅ 15 profile `.BIN` (83 036 B đúng định dạng module mới) + 15 `.REC` |
+| `ML/LUT/` | ✅ clog2.prof, clog2_tone.bin, clog2.lut, look.lut |
+
+Profile có sẵn: GOLD200, CINE800T, EKTAR100, PORTRA4, PRO400H, SUPERIA4, TRIX400, VELVIA50,
+TUNG64T, TREX_BW, FJ_CCHRM, FJ_CLNEG, FJ_ETERN, FJ_NSTLG, FJ_REALA, FJ_VELVA.
+`FSGUI.CFG` đang chọn `active_name=GOLD200`.
+
+`fspost` để `auto = 0` cho an toàn: bật auto thì **sau mỗi ảnh** nó tự tạo `XP_xxxx.JPG`
+(crop + grain + halation). Bật bằng menu **Film > Auto after shot**.
+
+Pre-flight QEMU với đúng 10 module + config của thẻ: **0 assert, 0 crash log**.
