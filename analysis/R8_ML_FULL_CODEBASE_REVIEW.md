@@ -499,10 +499,10 @@ thành công trong khi không làm gì**:
 
 | Hàm | Hành vi | Rủi ro |
 |---|---|---|
-| `UnLockEngineResources()` (`:230`) | `return 0;` — 0 = OK | người gọi tin đã mở khoá resource, thực tế không |
-| `_engio_write()` (`:226`) | `return;` | mọi ghi engio im lặng mất |
-| `_EngDrvOut(reg, val)` (`:212`) | chỉ ghi nếu `reg >> 28 == 0xD`, còn lại **bỏ im lặng** | tính năng dùng register ngoài 0xD không báo gì |
-| `shamem_read(addr)` (`:219`) | trả **0** nếu `addr >> 28 != 0xD` | đọc MMIO sai vùng → trả 0, code tưởng giá trị thật là 0 |
+| `UnLockEngineResources()` (`:215`) | `return 0;` — 0 = OK | người gọi tin đã mở khoá resource, thực tế không |
+| `_engio_write()` (`:210`) | `return;` | mọi ghi engio im lặng mất |
+| `_EngDrvOut(reg, val)` (`:197`) | chỉ ghi nếu `reg >> 28 == 0xD`, còn lại **bỏ im lặng** | tính năng dùng register ngoài 0xD không báo gì |
+| `shamem_read(addr)` (`:205`) | trả **0** nếu `addr >> 28 != 0xD` | đọc MMIO sai vùng → trả 0, code tưởng giá trị thật là 0 |
 | `gui_init_end()` (`:92`) | rỗng | — |
 | `GUI_Control(...)` (`:96`) | chuyển sang `gui_enqueue_message` | cần kiểm chứng |
 | `winsys_bmp_dirty_bit_neg` (`:101`) | biến `int` trong .bss | dirty-bit của Canon không được theo dõi thật |
