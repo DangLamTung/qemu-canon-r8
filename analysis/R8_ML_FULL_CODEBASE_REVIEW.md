@@ -901,6 +901,65 @@ yêu cầu. Không có lỗi mask/shift.
 chính xác tới từng bit và **kiểm được bằng giấy bút**. Các module đọc raw (`mlv_lite`,
 `mlv_play`, `silent`) đều dùng `raw_pixblock_get()` nên chỉ cần đúng ở đây là đúng hết.
 
+## 9ab. 🔴 A — Chính repo này đã **bác bỏ** lời giải thích trong `features.h`, nhưng code không được sửa
+
+Đây là bằng chứng mạnh nhất cho §3. File `analysis/R8_OPENGATE_AND_DYNAMIC_MMU_PLAN.md:193-199`
+có nguyên một khối **CORRECTION (important)**:
+
+> *"An earlier note in this file claimed the cause was `src/sgi.c` not compiling for R8
+> because it is guarded by `CONFIG_DIGIC_678X`. That is **wrong**:
+> `src/internals-common.h:33` defines `CONFIG_DIGIC_678X` for `CONFIG_DIGIC_X` ... So the
+> whole SGI + RPC + busy-wait stack **is** compiled for R8; `register_wake_handler` only
+> disappears from `R8_150.sym` because the feature flag is currently OFF. The hang therefore
+> has a different, still-unidentified cause and must be diagnosed with the real symbol
+> present."*
+
+Nhưng `platform/R8.150/features.h:36-43` **vẫn còn nguyên** lời giải thích đã bị bác bỏ đó,
+ngay trên hai dòng `#define CONFIG_SGI_HANDLERS` / `#define CONFIG_MMU_REMAP`.
+
+Đây là **lỗi toàn vẹn tài liệu** ở mức nghiêm trọng nhất của review này, vì:
+1. Người đọc code (`features.h`) được cho biết một nguyên nhân **mà chính dự án đã xác định
+   là sai**.
+2. Nguyên nhân treo boot **thật vẫn chưa được tìm ra** (theo đúng file correction), nên
+   nguyên nhân đúng vẫn là ẩn số — và comment hiện tại làm người sau **dừng điều tra sai chỗ**.
+3. Hai flag đang **BẬT** trong khi comment nói "before enabling these again" — trạng thái
+   code và tài liệu ngược nhau.
+
+### Đề xuất (rẻ, làm được ngay)
+Thay khối comment bằng đúng nội dung correction + trạng thái thật:
+
+```c
+/* CONFIG_SGI_HANDLERS / CONFIG_MMU_REMAP are ON.  NOTE: an earlier comment here
+ * blamed src/sgi.c for not compiling on DIGIC X - that is WRONG
+ * (internals-common.h derives CONFIG_DIGIC_678X from CONFIG_DIGIC_X); see
+ * analysis/R8_OPENGATE_AND_DYNAMIC_MMU_PLAN.md "CORRECTION (important)".
+ * A boot hang was once observed with these flags plus runtime MMU pages; the
+ * real cause is still unidentified. CONFIG_MMU_RUNTIME_PAGES is 0, so only the
+ * single boot page is in use. Do not raise it without diagnosing that hang. */
+```
+
+## 9ac. 🟡 B — `mmutest` chỉ chứng minh MMU **trong suốt**, không chứng minh **patch có tác dụng**
+
+`modules/mmutest/mmutest.c` (315 dòng) test 3 section ROM × 3 page, nhưng với
+**`old == new`** — "the page is remapped to a RAM copy holding identical bytes, so no Canon
+data changes" (`:1-10`, `:12`).
+
+Nghĩa là nó chứng minh được:
+- ✅ cơ chế remap page chạy (page table + TLB + unpatch)
+- ✅ đọc sau remap vẫn trả giá trị đúng
+
+Nhưng **không** chứng minh được:
+- ❌ Canon **đọc giá trị đã sửa** qua mapping mới (tức patch ROM có hiệu lực thật)
+
+Đó là bước cuối cùng và là điều kiện để mọi tính năng dựa trên MMU (ogate, xpan) hoạt động.
+Module tự nhận "This is the exact gate the old one-page generic_mmu_space could never pass"
+— đúng, nhưng gate đó là **gate kỹ thuật**, chưa phải gate chức năng.
+
+Ngoài ra comment `:22-24` nói *"src/patch_mmu.h is only pulled in by patch.h when
+CONFIG_MMU_REMAP is defined for the core build, which is not the case for module builds"* —
+trong khi `features.h:45` **đang** define `CONFIG_MMU_REMAP`. Một điểm lệch tài liệu nữa cùng
+loại với §3.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -957,6 +1016,8 @@ chính xác tới từng bit và **kiểm được bằng giấy bút**. Các mo
 | 29 | **C** | `lens.c`: `get_bv`/`get_ae_state` sentinel mơ hồ; `:2573` bỏ qua `dx > 0` |
 | 30 | **A** | **`autoexpo`(9), `adv_int`(3), `ettr`(2) chết mặc định**; **`dot_tune`(12) bị lỗi AFMA** — đã đối chiếu 25 module staged |
 | 31 | **B** | `raw_lv_get_resolution()`: width/height lấy từ 2 nguồn khác nhau, **không đối chiếu `pitch`** ⇒ có thể lệch mode mà vẫn "thành công" |
+| 32 | **A** | **Repo đã bác bỏ lời giải thích trong `features.h`** (khối CORRECTION trong analysis) nhưng comment nguồn không sửa; nguyên nhân treo boot thật vẫn chưa biết |
+| 33 | **B** | `mmutest` chỉ chứng minh MMU trong suốt (old == new), **không** chứng minh patch ROM có hiệu lực |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
