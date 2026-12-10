@@ -798,6 +798,53 @@ Ba chi tiết nhỏ:
    trả về và không kiểm `dx > 0`**, trong khi đường chính ngay trên đó thì có. Nếu `sx` nằm
    dưới gốc scale, hàm ghi dx = 0 vào PROP_SHUTTER.
 
+## 8y. Ảnh hưởng cụ thể lên 25 module staged (đối chiếu §8r và §8t)
+
+Đã đối chiếu từng module staged với hai lỗi lớn vừa tìm:
+
+### Module bị §8r (property write bị chặn mặc định) làm **chết chức năng**
+
+| Module | Chỗ gọi | API |
+|---|---|---|
+| `autoexpo` | **9** | `lens_set_rawiso/shutter/aperture` |
+| `adv_int` | **3** | `lens_set_rawiso/shutter/aperture` |
+| `ettr` | **2** | `lens_set_rawiso/shutter` |
+
+Ba module này **hoàn toàn không hoạt động** cho tới khi người dùng thêm `prop.mode = 2` vào
+`MAGIC.CFG`. Trước đó chúng vẫn hiện menu, vẫn cho chọn, và **không báo gì**.
+
+### Module bị §8t (AFMA stale mirror) ảnh hưởng
+
+| Module | Chỗ gọi | Ghi chú |
+|---|---|---|
+| `dot_tune` | **12** × `set_afma` | công cụ chỉnh AFMA — chính là nơi lỗi ghi đè 17 byte gây hậu quả |
+
+`dot_tune` chỉnh AFMA theo từng lens; mỗi lần gọi `set_afma()` nó push **toàn bộ 17 byte** từ
+mirror cũ ⇒ nếu người dùng vừa chỉnh AFMA trong menu Canon, `dot_tune` sẽ ghi đè.
+
+### 🟢 Tin tốt: **không module staged nào** dùng các API đã biết là hỏng
+
+Đã quét 25 module staged cho `HALFSHUTTER_PRESSED`, `MVR_FRAME_NUMBER`, `MVR_BUFFER_USAGE`,
+`cfn_get_af_button_assignment`, `BGMT_PRESS_UP_LEFT`, `BGMT_UNPRESS_UDLR`:
+
+```
+(không có kết quả)
+```
+
+Nghĩa là thiệt hại của các lớp lỗi đó nằm **trong core `src/`**, không rải vào module. Đây là
+lý do vì sao port vẫn dùng được ở mức cơ bản dù core có nhiều chỗ sai.
+
+### Bảng tổng hợp 25 module staged
+
+| Trạng thái | Module |
+|---|---|
+| Hoạt động bình thường | `xpan_mmu`, `ogate`, `ogprobe`, `mlv_lite` (RAW không nén), `batt_v`, `bench`, `mmutest`, `mvtest`, `pic_view`, `lvlut`, `bulb_nd`, `audiose` |
+| Cần `prop.mode = 2` mới chạy | **`autoexpo`, `adv_int`, `ettr`** |
+| Bị chặn bởi whitelist (vĩnh viễn) | **`img_name`** (đổi số file), `lua` (reboot), `silent` (GUI state) |
+| Bị lỗi AFMA (§8t) | **`dot_tune`** |
+| Bị §6 (EDMAC rỗng) | **`silent`** (lossless DNG) |
+| Không staged / không đánh giá | `file_man`, `fsgui`, `fspost`, `mlv_play`, `lua`, `mmutest` (một phần) |
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -852,6 +899,7 @@ Ba chi tiết nhỏ:
 | 27 | **B** | `shoot_malloc_autodetect*` dò 1–4 MB/bước, tới 1023 vòng ⇒ có thể mất vài giây |
 | 28 | **A** | `lv-img-engio.c` "Digic register editor" **im lặng không ghi được** trên R8 (nạn nhân thật của §8l) |
 | 29 | **C** | `lens.c`: `get_bv`/`get_ae_state` sentinel mơ hồ; `:2573` bỏ qua `dx > 0` |
+| 30 | **A** | **`autoexpo`(9), `adv_int`(3), `ettr`(2) chết mặc định**; **`dot_tune`(12) bị lỗi AFMA** — đã đối chiếu 25 module staged |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
