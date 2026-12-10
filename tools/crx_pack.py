@@ -18,7 +18,9 @@ Format notes (from mlv.h, MLV v2.0):
              + u16 panPosX + u16 panPosY + u32 frameSpace [+ data]
 
 CRX extension (documented here, not in upstream MLV):
-  videoClass = MLV_VIDEO_CLASS_RAW (1) | MLV_VIDEO_CLASS_FLAG_CRX (0x10)
+  videoClass = MLV_VIDEO_CLASS_RAW (1) | MLV_VIDEO_CLASS_FLAG_CRX (0x1000)
+                  (the EOS R fork's crx2mlv.py uses 0x1000; older ML code used 0x10,
+                   so 0x10 is still accepted when reading)
   Each VIDF frameData is one self-contained CRX unit:
       [0x80-byte MainHeader][0x600-byte SubHeader][tile payload...]
   i.e. exactly the two headers the ROM builders produce
@@ -43,7 +45,9 @@ MLV_VIDEO_CLASS_YUV = 0x02
 MLV_VIDEO_CLASS_JPEG = 0x03
 MLV_VIDEO_CLASS_H264 = 0x04
 # CRX extension flag (0x20/0x40/0x80 are already taken by LJ92/DELTA/LZMA)
-MLV_VIDEO_CLASS_FLAG_CRX = 0x10
+MLV_VIDEO_CLASS_FLAG_CRX = 0x1000       # written by this tool / crx2mlv.py
+MLV_VIDEO_CLASS_FLAG_CRX_LEGACY = 0x10  # accepted when reading old files
+MLV_VIDEO_CLASS_FLAG_CRX_ANY = MLV_VIDEO_CLASS_FLAG_CRX | MLV_VIDEO_CLASS_FLAG_CRX_LEGACY
 
 CRX_MAIN_HDR = 0x80
 CRX_SUB_HDR = 0x600
@@ -115,7 +119,7 @@ def dump_mlv(path):
                 "file_guid": guid,
                 "file_num": fnum, "file_count": fcount, "file_flags": fflags,
                 "video_class": vclass, "audio_class": aclass,
-                "is_crx": bool(vclass & MLV_VIDEO_CLASS_FLAG_CRX),
+                "is_crx": bool(vclass & MLV_VIDEO_CLASS_FLAG_CRX_ANY),
                 "video_frame_count": vframes, "audio_frame_count": aframes,
                 "fps": (fnom, fden),
             }
