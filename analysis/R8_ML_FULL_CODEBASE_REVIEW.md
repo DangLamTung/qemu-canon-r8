@@ -154,7 +154,7 @@ chắc hơn trên máy chậm/thẻ chậm. Đây là design choice đánh đổ
     vram_lv.width = 1024;  vram_lv.height = 682;  vram_lv.pitch = vram_lv.width * 2;
 ```
 
-Khối này **giống hệt từng byte** khối `CONFIG_R5` ngay trên nó (dòng 349-361), kể cả comment. Không
+Khối này **giống hệt khối `CONFIG_R5` ngay trên nó (dòng 349-361), chỉ khác dòng `#elif`, kể cả comment. Không
 có phép đo nào cho R8.
 
 Người dùng của `vram_lv` (đều dùng `pitch`/`width` để tính offset):
