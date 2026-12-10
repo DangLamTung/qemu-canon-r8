@@ -76,13 +76,38 @@ Quét `gang100.bin` tìm mọi word dạng `0x0001xxxx` (mask `0xFFFFF000 == 0x0
 id tăng dần theo record (0x159, 0x15A, …) ⇒ đây là **bảng có kiểm tra/đánh số**, nhiều khả
 năng là bảng cấu hình clock/PLL được duyệt tuần tự.
 
-### ⚠️ Chưa chốt: bảng này là clock của **cái gì**
+### ⚠️ Đã kiểm tra: vùng này là **DATA thuần**, không phải code
 
-- Vùng `0xE0E8xxxx` **cũng chứa code**: 19 literal trỏ vào vùng này đều là **địa chỉ lẻ**
-  (Thumb function), vd `0xE0E8A251`, `0xE0E8B981`, `0xE0E8BF81`. Tức ROM trộn code và bảng.
-- Chưa tìm được **code tiêu thụ bảng** (không có literal trỏ đúng base, không có ADR/ADD
-  pc-relative tới base) ⇒ có thể base được tính từ một bảng-of-bảng khác, hoặc bảng được
-  copy vào RAM lúc boot.
+Lần đầu thấy 19 literal trỏ vào vùng với **địa chỉ lẻ** (`0xE0E8A251`, `0xE0E8B981`,
+`0xE0E8BF81`) nên tưởng là Thumb function. Disassemble tại đúng các địa chỉ đó:
+
+```
+e0e8a250: 984f  ldr r0,[sp,#316]     ; rồi toàn 0x0000 (padding)
+e0e8b980: 7fff  ldrb ...             ; rồi toàn 0x0000
+e0e8bf80: 010a  lsls ...             ; rồi toàn 0x0000
+```
+
+⇒ **không có code**. Vùng `0xE0E89FFC..0xE0E8D3E0` là **một bảng dữ liệu lớn**, các "địa chỉ
+lẻ" chỉ là giá trị dữ liệu tình cờ trông giống pointer.
+
+### ⚠️ Bảng có dấu hiệu là **blob tham số đã serialize/kiểm tra** (có thể mã hoá)
+
+Bằng chứng:
+- mỗi record 40 byte có **id tăng dần** (0x159, 0x15A, …) và **checksum** (`0x9A8A`, `0x53C6`,
+  …) — không phải bảng C thông thường
+- magic `0x55AA` xuất hiện ở đầu một số record
+- không có **bất kỳ** tham chiếu code nào tới base (không literal, không `ADR`, không
+  `MOVW/MOVT`)
+
+⇒ Khả năng cao đây là **blob tham số được Canon giải mã/kiểm tra lúc boot**, không phải bảng
+tra cứu trực tiếp. Nếu vậy muốn sửa phải tìm **code giải mã** — khó hơn nhiều so với 5D3
+(5D3 ghi thẳng một word vào GPClk).
+
+### Hệ quả cho mục tiêu overclock
+Đường "đọc bảng → tìm word chậm/nhanh → ghi" **không đi thẳng được**. Cần:
+1. tìm code giải mã blob (hàm nào đọc vùng `0xE0E8xxxx`), hoặc
+2. bỏ qua blob, đi thẳng vào **hàm setup mode** (`0xE060BB40`) và các helper `0xE07Fxxxx`
+   để tìm chỗ ghi clock của sensor.
 
 ---
 
