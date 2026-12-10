@@ -133,14 +133,19 @@ class CubeFile:
     def apply(self, r, g, b):
         n = self.size
         if self.is_1d:
+            # Each OUTPUT component is a function of the corresponding INPUT
+            # component (that is what a 1D LUT means), so return three scalars.
+            # The old code appended the full (r,g,b) triple per channel and then
+            # returned those triples, which blew up in rgb_to_yuv() - the 1D path
+            # had never been exercised before Clog2 started using it.
             out = []
-            for x in (r, g, b):
+            for k, x in enumerate((r, g, b)):
                 f = clamp01(x) * (n - 1)
                 i0 = int(f)
                 i1 = min(i0 + 1, n - 1)
                 t = f - i0
                 a, c = self.data[i0], self.data[i1]
-                out.append(tuple(a[k] + (c[k] - a[k]) * t for k in range(3)))
+                out.append(a[k] + (c[k] - a[k]) * t)
             return out[0], out[1], out[2]
         # 3D: blue is the slowest axis in .cube files
         def axis(x):

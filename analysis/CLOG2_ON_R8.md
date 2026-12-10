@@ -1,0 +1,206 @@
+# Canon Log 2 trên EOS R8 — tìm hiểu và cách đưa vào
+
+Mục tiêu: xác định R8 có CLog2 hay không, nếu không thì đưa CLog2 vào bằng cách nào, và
+thêm một **option + file** để dùng song song với CLog3.
+
+Kết luận ngắn: **R8 không có CLog2 trong firmware.** Đưa CLog2 vào bằng cách **transform
+CLog3 → CLog2** ngấm vào cube realtime-LUT của `lvlut`, kèm option chọn curve và file
+`ML/LUT/clog2.lut` sinh tự động.
+
+---
+
+## 1. Bằng chứng: R8 chỉ có CLog3
+
+### 1.1 Toàn ROM không có chuỗi CLog2
+
+```
+$ quét gang100.bin
+CLog2       -> NOT FOUND
+Clog2       -> NOT FOUND
+CLOG2       -> NOT FOUND
+CanonLog2   -> NOT FOUND
+CLog1       -> NOT FOUND
+CLog3       -> ['0xe04fa6bb']
+CanonLog    -> 6 hits (đều là chuỗi "Log3...")
+```
+
+### 1.2 Hàm chọn bảng LUT chỉ trả bảng khi tham số `Clog == 3`
+
+`GetCLog3LuckyParam @0xE04FA58E` (objdump):
+
+```asm
+e04fa5a4  cmp  r5, #3            ; r5 = arg0 (giá trị "Clog")
+e04fa5a6  beq  0xE04FA5C2        ; == 3 -> đi lấy bảng
+e04fa5b2  movs r0, #0
+e04fa5b4  str  r0, [r4, #0]      ; out[0] = NULL  (KHÔNG có bảng)
+e04fa5b6  movw r0, #4913
+e04fa5ba  str  r0, [r4, #4]      ; out[1] = 4913  (= 17^3)
+e04fa5bc  movs r0, #17
+e04fa5be  str  r0, [r4, #8]      ; out[2] = 17    (grid 17)
+```
+
+⇒ Mọi giá trị `Clog` khác 3 đều nhận **con trỏ bảng NULL** với grid 17³, không phải một
+bảng log khác. Nghĩa là **không có bảng CLog2 nào để chọn**.
+
+### 1.3 Index cube là **giá trị runtime**, không phải hằng số
+
+Caller `0xE017ECCC` (`Prima::ImgDevOrcaParam.c`):
+
+```asm
+e017ecaa  ldr.w r8, [r6, #0x44]   ; arg0 = Clog
+e017ecb6  ldr.w r7, [r0, #0x2bc]  ; arg1 = INDEX CUBE (từ object Canon)
+e017ecc8  mov   r1, r7
+e017ecca  mov   r0, r8
+e017eccc  bl    GetCLog3LuckyParam
+```
+
+`GetCLog3LuckyParam` chuyển thẳng `r1` xuống worker (`0xE029ADE6`), worker tính:
+
+```asm
+add r0, #0xE214                 ; base + offset vùng LUT
+movw r1,#15625 ; muls r1, r5    ; 15625 * index
+add.w r0, r0, r1, lsl #2        ; base + 0xE214 + index*62500
+str r0, [r4, #0]                ; out[0] = con trỏ bảng
+```
+
+⇒ Cube đang dùng được chọn bởi field `*(obj+0x2BC)` lúc chạy, **không xác định được tĩnh**.
+Vì vậy `lvlut` hỗ trợ ghi cả 3 cube (payload 187 500 byte) khi không biết index nào active.
+
+---
+
+## 2. Công thức CLog2 và CLog3 (dùng để transform)
+
+Nguồn: implementation tham chiếu `colour-science`
+([colour/models/rgb/transfer_functions/canon.py](https://github.com/colour-science/colour/blob/develop/colour/models/rgb/transfer_functions/canon.py),
+BSD-3), dẫn lại tài liệu input-transform của Canon (2016/2020). Dùng biến thể **v1.2**
+(legal-range, code value chuẩn hoá 0..1 — đúng loại camera ghi ra).
+
+**Canon Log 2** (một nhánh log, không có đoạn tuyến tính):
+
+```
+y = 0.24136077 * log10(x * 87.09937546 + 1) + 0.092864125     (x ≥ 0)
+y = -0.24136077 * log10(-x * 87.09937546 + 1) + 0.092864125   (x < 0)
+```
+
+**Canon Log 3** (ba đoạn, graft tại `y = 0.097465473` và `y = 0.15277891`):
+
+```
+y = -0.36726845 * log10(-x * 14.98325 + 1) + 0.12783901        (nhánh dưới)
+y =  1.9754798  * x + 0.12512219                               (đoạn giữa, tuyến tính)
+y =  0.36726845 * log10( x * 14.98325 + 1) + 0.12240537        (nhánh trên)
+```
+
+Nghịch đảo (decode) tương ứng, dùng trong script.
+
+### Anchor values (verify trong `clog2_make.py --selftest`)
+
+| Điểm | CLog3 | CLog2 |
+|---|---|---|
+| Black (x = 0) | **0.12512219** | **0.092864125** |
+| 18 % grey (x = 0.2) | **0.34338937** | **0.39825469** |
+
+Hai số CLog3 khớp tài liệu Canon: "black ở v ≈ 0.1251, 18 % grey ở v ≈ 0.343"
+([video-types docs](https://docs.rs/video-types/0.1.0/video_types/enum.CameraLog.html)).
+CLog2 18 % = 0.398 khớp giá trị published (39.8 %).
+
+---
+
+## 3. Cách đưa CLog2 vào: transform `y2 = CLog2_encode(CLog3_decode(y3))`
+
+Camera ghi stream **CLog3**. `lvlut` thay được cube mà engine develop áp lên stream đó
+(xem `analysis/CLOG3_LUT_APPLY.md`). Nếu cube có curve `f(y3)` thì **stream ghi ra trở
+thành CLog2-encoded** (tone; gamut không đổi).
+
+Không cần biết input space của cube: `lut_make.py` compose theo kiểu
+`grid → canon stock (Y,U,V) → RGB → curve của ta → (Y,U,V)`, nên curve áp đúng lên giá trị
+code của stream.
+
+### File sinh ra
+
+| File | Nội dung |
+|---|---|
+| `tools/lut/clog2.cube` | 1D `.cube` 1024 entry, `f(v) = CLog2_encode(CLog3_decode(v))` |
+| `sd_card/ML/LUT/clog2.lut` | **187 500 byte** = cả 3 cube đã bake (robust khi index active không biết) |
+
+Sinh lại bằng:
+
+```bash
+python3 scripts/clog2_make.py --cube tools/lut/clog2.cube --lut sd_card/ML/LUT/clog2.lut
+python3 scripts/clog2_make.py --selftest      # 10 kiểm tra, PASS
+```
+
+### Verify đã làm
+
+- `clog2_make.py --selftest`: **PASS 10/10** (anchor values, graft liên tục, round-trip,
+  đơn điệu, 18 % grey dịch **lên** đúng hướng).
+- Trục neutral của `.lut` đã bake: **87 entry**, sai số lớn nhất **0.49 code value**
+  (nửa LSB 10-bit) so với công thức — tức cube thực hiện đúng transform.
+- Với `Y < 128` (dưới CLog3 black) kết quả clamp về 0, đúng vì CLog2 black thấp hơn CLog3
+  black (0.0929 so với 0.1251).
+
+---
+
+## 4. Option trong module
+
+`modules/lvlut` — menu **"Realtime 3D LUT"** có thêm:
+
+| Mục | Ý nghĩa |
+|---|---|
+| **Log curve** | `CLog3 (look.lut)` / `CLog2 (clog2.lut)` — chọn file sẽ áp |
+| **Apply selected .lut** | ghi cube đã chọn lên cube stock (hoặc cả 3 nếu file 187 500 byte) |
+| Revert to stock cube | trả lại bản backup |
+
+Config tương ứng (lưu vào `ML/SETTINGS/lvlut.cfg`):
+
+```
+lvlut.enable = 1        # áp tự động lúc module load
+lvlut.file   = 1        # 0 = look.lut, 1 = clog2.lut
+lvlut.cube   = 0        # 0..2 (bỏ qua nếu file là 187500 byte)
+lvlut.log    = 1
+```
+
+### Quy trình quay để so sánh CLog2 vs CLog3
+
+1. Bật CLog3 trên máy như bình thường (Canon Log 3 picture style).
+2. `Log curve = CLog3`, **Apply** → quay clip A (CLog3 thuần).
+3. `Log curve = CLog2`, **Apply** → quay clip B (cùng cảnh, cùng exposure).
+4. `Revert to stock cube` khi xong.
+5. Trên PC: clip A grade như CLog3, clip B grade như **CLog2** — cùng một cảnh nên so được
+   trực tiếp (CLog2 giữ highlight tốt hơn ~1 stop, mid-grey sáng hơn: 0.398 so với 0.343).
+
+---
+
+## 5. Hạn chế — nói rõ
+
+1. **Đây là transform, không phải CLog2 gốc của Canon.** Không thể tạo lại thông tin mà
+   CLog3 đã bỏ (CLog3 dải động ~14 stop, CLog2 ~16 stop). Transform chỉ **tái mã hoá**
+   những gì CLog3 đã giữ; highlight trên mức CLog3 clip vẫn clip.
+2. **Chỉ đổi tone, không đổi gamut.** CLog2 dùng Cinema Gamut, CLog3 cũng dùng Cinema
+   Gamut trên R8 ⇒ không cần đổi gamut.
+3. **Chưa test trên máy.** Toàn bộ kiểm chứng ở trên là toán học + file; việc cube engine
+   thực sự áp đúng như mô hình cần một lượt quay thật.
+4. **Index cube active không xác định tĩnh** ⇒ nên dùng file 187 500 byte (cả 3 cube).
+5. **LiveView sẽ hiển thị theo CLog2** trong khi file cũng CLog2 — nếu chỉ muốn file CLog2
+   mà LiveView vẫn CLog3 thì cần đường monitor riêng (chưa làm).
+
+---
+
+## 6. Đã sửa thêm một bug trong tool
+
+`scripts/lut_make.py` có nhánh `LUT_1D_SIZE` **chưa bao giờ được dùng** và **bị sai**:
+nó append cả bộ ba `(r,g,b)` cho từng kênh rồi trả về 3 tuple, khiến `rgb_to_yuv()` nhận
+tuple và crash `TypeError: can't multiply sequence by non-int of type 'float'`.
+Đã sửa thành: mỗi output component là hàm của đúng input component (đúng ngữ nghĩa LUT 1D).
+Trước khi sửa, không thể bake bất kỳ LUT 1D nào.
+
+---
+
+## 7. Test tự động
+
+`scripts/test_og_modules.sh` giờ kiểm:
+
+```
+[ ok ] CLog2 curve reproduces Canon's anchor points and maps CLog3->CLog2
+[ ok ] clog2.lut present and sized for lvlut (187500 bytes)
+[ ok ] staged lvlut.mo offers the CLog2 LUT option
+```
