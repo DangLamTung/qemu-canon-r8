@@ -352,6 +352,56 @@ Cờ `ml_ui_capture_inputs` (chỉ `fsgui` dùng) được **set** khi mở (`fs
 **clear** ở cả đường đóng UI (`:1274`) lẫn `fsgui_deinit()` (`:1816`) — đúng yêu cầu
 "release on EVERY exit path".
 
+## 8i. Quét cơ học toàn bộ 44 module (mọi `.c` trong `modules/`)
+
+Để không bỏ sót, đã quét tự động các lớp lỗi đã biết trên **44 module** (25 module đang
+staged + các module không staged). Số trong bảng là số lần xuất hiện.
+
+| Lớp lỗi | Tổng | Module đáng chú ý |
+|---|---|---|
+| Gọi 11 hàm EDMAC rỗng | **16** | `raw_twk` **12**, `lv_rec` 2, `silent` 1, `selftest` 1 |
+| `%p` trong format string | **22** | `lua` 9, `craw_rec` 2 (đang staged!), `dual_iso` 1, `fpu_emu` 1, `tcc` 9 |
+| `strcpy/strcat/sprintf` | 146 | `tcc` 49, `mlv_rec` 37, `mlv_play` 19, `lv_rec` 12, `lua` 9 |
+| `malloc`/`fio_malloc` | 296 | `mlv_rec` 68, `dual_iso` 57 |
+| `msleep` (trong module) | 422 | `selftest` 195, `mlv_play` 32, `bench` 21 |
+| `task_create` | 77 | |
+| `prop_request_change`/`prop_write_int` | 37 | `fsgui` 15, `lua` 6 |
+| `ASSERT()` | 87 | `mlv_lite` 41, `lua` 21, `silent` 5 |
+
+### 8i.1 🔴 A — `craw_rec` (module **đang staged**) dùng `%p`, log bị hỏng
+
+`modules/craw_rec/craw_rec.c:295` và `:321`:
+```c
+snprintf(l, sizeof(l), "bringup: obj=%p ctxbuf=%#x maxid=%d -> calling wrapper\n", ...);
+snprintf(why, why_len, "obj=%p ctxbuf=%#x ctx=%#x maxid=%d sel=%#x", ...);
+```
+`vsnprintf` trên R8 là **hàm của Canon trong ROM** (`dryos.h:235` khai extern, không phải
+bản của ML). Trong phiên này đã quan sát trực tiếp: `%p` in ra **`p`** chứ không in địa chỉ
+(khi làm `craw_rec` log). ⇒ Hai dòng log quan trọng nhất của module bring-up **mất địa chỉ
+object**, đúng lúc cần nhất.
+
+Sửa: dùng `%#x` + `(unsigned)(uintptr_t)obj`. Đây là module staged nên lỗi có thật, không
+phải lý thuyết.
+
+### 8i.2 🔴 A — Vấn đề EDMAC rỗng **không chỉ ở `silent`**
+
+Quét ra **16 chỗ** gọi 11 hàm EDMAC rỗng:
+- `raw_twk` — **12 chỗ** (module này không staged, nhưng chỉ cần bật là hỏng âm thầm)
+- `lv_rec` — 2 chỗ
+- `silent` — 1 chỗ (đã biết)
+- `selftest` — 1 chỗ
+
+⇒ Khẳng định ở §6 mạnh hơn: đây là **bẫy hệ thống**, không phải sự cố của một module.
+
+### 8i.3 Những chỗ đã kiểm và **không** phải lỗi
+
+- `xpan_mmu`: 0 ở mọi lớp (đã review toàn bộ 535 dòng trước đó).
+- `batt_v`, `bulb_nd`, `mmutest`, `testmod`: sạch hoàn toàn.
+- `lua`/`tcc` có nhiều `strcpy`/`ASSERT`/`%p` nhưng đây là code upstream của trình thông
+  dịch Lua/TCC — hành vi giống mọi port ML khác, không phải regression của R8.
+- `mlv_lite` có 41 `ASSERT` nhưng đó là code MLV chuẩn; vấn đề nằm ở §8b (ASSERT không
+  halt), không phải số lượng.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -360,7 +410,8 @@ Cờ `ml_ui_capture_inputs` (chỉ `fsgui` dùng) được **set** khi mở (`fs
 | `src/lens.c` exposure path (11 block) | **đã rà** (vòng này) |
 | `src/gui.c`, `src/menu.c`, `src/zebra.c` | **đã rà** (vòng này) |
 | `src/lens.c` các block còn lại, `src/afma.c`, `src/raw.c` (chi tiết) | **chưa** |
-| 25 module (mới rà ogate/mlv_lite/xpan_mmu/fsgui/fspost/silent/craw_rec/ogprobe) | **~10/25** |
+| Quét cơ học 44 module (bảng lớp lỗi) | **đã làm** (vòng này) |
+| Rà **ngữ nghĩa** từng module còn lại (17 module staged + module phụ) | **chưa** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
 | Memory allocator + `shoot_malloc_suite`/`exmem` design | **chưa** |
 | `stubs.S` 118 binding | đã rà địa chỉ (sạch); **chưa** rà ngữ nghĩa từng hàm |
@@ -386,6 +437,8 @@ Cờ `ml_ui_capture_inputs` (chỉ `fsgui` dùng) được **set** khi mở (`fs
 | 11 | **A** | **Toàn bộ overlay LV chạy ~4.7 Hz** (11+200 ms mỗi vòng) — zebra/histogram/waveform/falsecolor |
 | 12 | **C** | `vsync-lite` tạo message queue nhưng R8 không bao giờ đọc |
 | 13 | **B** | `menu.c` tắt hết điều kiện tự đóng ML Menu trên R8 |
+| 14 | **A** | `craw_rec` (staged) dùng `%p` — log in ra `p` thay vì địa chỉ |
+| 15 | **A** | EDMAC rỗng bị gọi ở **16 chỗ / 4 module**, không chỉ `silent` |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
