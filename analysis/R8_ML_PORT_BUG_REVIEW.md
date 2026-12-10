@@ -17,7 +17,8 @@ Severity: **S1** = wrong behaviour or silent failure reachable by a user,
 ## Summary
 
 **3 core defects (S1), 1 module defect (S1), 2 documents that contradict the code (S2),
-10 fragilities (S3), 5 cosmetic/packaging items (S4), and 12 things verified clean**
+4 `ogate` state-machine findings (D1-D5, one S1), 10 fragilities (S3),
+5 cosmetic/packaging items (S4), and 12 things verified clean**
 (including the whole `xpan_mmu` arithmetic and the `ogate` patch engine).**
 
 The three that actually change what the camera does:
@@ -559,6 +560,121 @@ which takes a size (`:3449`, `:3516`). It is safe **today** only because
 `chunk_filename[card_index]` (`char[CARD_COUNT][FIO_MAX_PATH_LENGTH]`). Using the sized
 helper for the first chunk too would remove the dependency on that invariant.
 
+
+---
+
+## Deep pass — `ogate` state machine and bookkeeping
+
+The earlier `ogate` pass checked the patch engine's memory safety (M3, clean). This pass
+went after the state machine, where the real long-term risk lives.
+
+### D1 (S1) — `ogate_live_repatch()` writes RAM **without** recording a backup once the array is full
+
+`ogate_record_ram_write()` (`ogate.c:1512-1524`) silently drops the backup at capacity:
+
+```c
+for (j = 0; j < *n; j++) if (addrs[j] == addr) return;
+if (*n < max_n) { addrs[*n] = addr; olds[*n] = oldv; (*n)++; }
+/* else: nothing - the caller is not told */
+```
+
+The one-shot `ogate_live_apply()` handles that correctly (`ogate.c:1416`):
+
+```c
+if (!nv || og_live_n >= 8) continue;      /* ← skips the write when it cannot back it up */
+```
+
+but the **1 Hz / REC-keypress** path `ogate_live_repatch()` (`ogate.c:1536-1561`) does not:
+
+```c
+ogate_record_ram_write(og_enclive_addr, og_enclive_old, &og_enclive_n, 16, a + 4u, OG_ENC_LIVE_H);
+og_enclive_applied = 1;
+*(volatile uint32_t *)(uintptr_t)(a + 4u) = th;      /* ← writes even if the backup was dropped */
+...
+ogate_record_ram_write(og_live_addr, og_live_old, &og_live_n, 8, a, v);
+og_live_applied = 1;
+*(volatile uint32_t *)(uintptr_t)a = nv;             /* ← same */
+```
+
+`ogate_revert_impl()` restores **only** from `og_enclive_addr[]` / `og_live_addr[]`
+(`ogate.c:4457-4472`). So any match found after the 16th (resp. 8th) slot is patched
+every second, during recording, and **is never restored** - "Disable / Revert all"
+reports success while Canon RAM stays modified until reboot.
+
+Reachability: the arrays are filled with *distinct addresses*, and they are only reset by
+`ogate_live_apply()`/revert. A normal run finds far fewer than 16 (the QEMU harness sees
+5 pairs), so this is latent rather than certain - but the asymmetry with
+`ogate_live_apply()` is a defect and the fix is one `continue`.
+
+### D2 (S2) — "Verify patches" checks 5 of 27 groups and reports "5/5 PATCHED"
+
+`ogate_verify()` (`ogate.c:3778`) logs:
+
+```
+==== OGATE VERIFY (5 patch groups) ====
+...
+==== VERIFY: %d/5 groups PATCHED ====
+```
+
+It only looks at `pbidx`, `enccls`, the seven 4K records, `imgsz`, and one more. The
+module applies **27** groups (`og_sblob`, `og_timing`, `og_sapall`, `og_mvraw`,
+`og_sapio`, `og_obi`, `og_shditg`, `og_cshd`, `og_mnav`, `og_postdev`, `og_encpool`,
+`og_canvas`, `og_ae`, `og_orcap`, `og_orcactl`, `og_devpath`, ...).
+
+This matters because "Verify patches (log)" is the **only** on-camera diagnostic a user
+has after a failed take: it can say *"5/5 PATCHED"* while 22 groups never applied. The
+per-group `*_applied` flags already exist and would be trivial to print.
+
+### D3 (S3) — 28 `*_applied` flags maintained by hand; one is already missing
+
+The "nothing applied" guard at `ogate.c:4169-4178` is a 32-term `if (!a && !b && ...)`
+chain, and each group must also be reverted in the body and again in `ogate_deinit()`.
+Comparing the flags the module declares against the ones in that chain:
+
+- 28 `static int og_*_applied` flags are declared;
+- **27** appear in the guard chain;
+- **`og_lv_win_applied` is missing.**
+
+Today that is benign only by accident: `ogate_lv_win_apply()` has exactly one caller,
+`ogate_postdev_apply()` (`ogate.c:2614`), which sets `og_postdev_applied` immediately
+before it - so the chain is satisfied through the other flag, and
+`ogate_lv_win_revert()` is reached at `ogate.c:4369`. Any future standalone caller (a
+menu item, a partial-apply retry) would make "Disable / Revert all" answer *"OG: nothing
+applied"* and leave Canon's LiveView window rewritten.
+
+This is the structural problem behind D2 as well: adding one patch group means editing
+four places correctly, with no compile-time check that they agree. Encoding the groups as
+a table (`{flag_ptr, revert_fn, name}`) and iterating would make D2 and D3 impossible.
+
+### D4 (S3) — ~97 KB of heap is held permanently, never freed
+
+Eight cached copy buffers are allocated on first use and **never freed**, not even in
+`ogate_deinit()` (9 `malloc` sites, 1 `free` - the temporary `bufs[]` in
+`ogate_apply_cells`):
+
+| buffer | bytes |
+|---|---|
+| `og_dev_copy` = `OG_DEV_COUNT(32) * OG_DEV_STRIDE(0x57C)` | 44 928 |
+| `og_md_copy` = `OG_MD_SIZE(0x1428)` | 5 160 |
+| `og_mvraw_copy` = `OG_MVRAW_HI - OG_MVRAW_LO` (0x2E20) | 11 808 |
+| `og_devpath_copy` = `85 * 0x190` | 34 000 |
+| `og_post_copy` + `og_crop_copy` = `5*0x110 + 2*0xA0` | 1 680 |
+| `og_sapio_copy` + `og_obi_copy` = `50*12*2 + 86*8` | 1 888 |
+| **total** | **~99 464 B (~97 KB)** |
+
+Every one of the eight `malloc`s *is* NULL-checked, so this is a footprint issue, not a
+crash. But this port already fights for memory (its own notes: an 86 KB `.bss` growth
+trips `MINIMUM_USER_MEM_LEFT`; a 400+ KB `fio_malloc` in the property-manager context
+crashed the camera), and the copies are only needed while a patch group is applied.
+Freeing them in `ogate_revert_impl()`/`ogate_deinit()` would hand ~97 KB back.
+
+### D5 (S4) — stale count in a comment
+`ogate.c:2099` still says *"Verify ALL 7 DIGIC cells + **5** CMOS cells"*; the array and
+all three loops (verify, write, restore at `:1921/:1930`, `:2100/:2114`, `:2129/:2135`)
+were correctly updated to **9** when the four extra ModeInit words were added. Only the
+comment is stale - the code is consistent, which was worth checking because a
+verify-N-write-M mismatch would be exactly the bug this design is meant to prevent.
+
 ## What is *not* a bug (checked and clean)
 
 - **`CONFIG_R8` is defined.** `platform/Makefile:52` passes `-DCONFIG_$(MODEL)=1`, so all
@@ -611,23 +727,26 @@ helper for the first chunk too would remove the dependency on that invariant.
 
 1. **S1-1** — make the EDMAC stubs return an error (or `#undef` them and let the link
    fail). Today a user can enable `silent` and get a silent failure.
-2. **M1** — clamp `res_x`/`res_y` so the EDMAC 16-byte rule always holds for
+2. **D1** — make `ogate_live_repatch()` skip the write when `ogate_record_ram_write()` cannot
+   record the backup (same `continue` the one-shot path already uses), so a revert is
+   always complete.
+3. **M1** — clamp `res_x`/`res_y` so the EDMAC 16-byte rule always holds for
    10/12-bit uncompressed recording, instead of asserting (the assert does not stop the
    recording, so today the failure is silent).
-3. **S1-3** — implement `cfn_get_af_button_assignment()` from Canon's CFn data, or
+4. **S1-3** — implement `cfn_get_af_button_assignment()` from Canon's CFn data, or
    make the menu dependency checks treat "unknown" explicitly instead of 0.
-4. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
+5. **S1-2** — either find the real MVR struct (decompile `MVR_Initialize`, as the
    comment says) or compile the MVR-dependent blocks out for R8; at minimum stop
    printing a hard-coded `70%` and stop dereferencing `*(0x1ed8)`.
-5. **S3-6 / S3-7** — say in `features.h` that the MVR layer is unverified and that the
+6. **S3-6 / S3-7** — say in `features.h` that the MVR layer is unverified and that the
    MMU patch tables are intentionally empty (no early ROM hooks on R8). Both currently
    look like omissions rather than decisions.
-6. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
+7. **S2-1** — rewrite the `features.h` SGI/MMU comment to match the code (or `#undef`
    `CONFIG_SGI_HANDLERS` if SGI is genuinely unwanted).
-7. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
+8. **S2-2 / S4-4** — re-verify the three 1.4.0 tables on 1.5.0 and fix the stale
    version headers and guard comments.
-8. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
-9. **S3-9** — log `event->param` for the diagonal presses once, then either delete the
+9. **S3-1/S3-2** — replace the two magic addresses with explicit, validated bindings.
+10. **S3-9** — log `event->param` for the diagonal presses once, then either delete the
    "doesn't exist on R8" comment or `#undef` those six codes so the dead `case` labels go
    away with the compiler's help.
-10. **S4-1** — make `modules.included` match the set that is actually tested.
+11. **S4-1** — make `modules.included` match the set that is actually tested.
