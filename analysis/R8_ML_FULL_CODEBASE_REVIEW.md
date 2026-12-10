@@ -555,6 +555,65 @@ Sửa: `if (code == 0) *size = size64[0];` (và khởi tạo `size64 = {0,0}`).
 "pair autoexec.bin + R8_150.sym" ở script build nên nên đưa kỷ luật đó xuống runtime: một
 trường version/hash trong file .sym và so với core lúc nạp (rẻ, chặn được cả lớp lỗi này).
 
+## 8p. 🔴 A — Ngân sách bộ nhớ core: vượt ~80 KB `.bss` là **treo boot im lặng**
+
+Số đo thật của bản build hiện tại (`arm-none-eabi-size autoexec`):
+
+```
+   text    data     bss     dec     hex
+ 272100      64       0  272164   42724
+```
+
+Core **rất gầy**: 272 KB code, 64 B data, **0 B bss**. Các buffer lớn đều nằm trong module,
+không nằm trong core — đây là quyết định thiết kế **đúng** (module được nạp vào vùng nhớ
+riêng, core thì phải nằm gọn trong phần ML "steal" từ `user_mem`).
+
+Nhưng giới hạn rất sát. `src/boot-d678.c`:
+
+```c
+ml_reserved_mem = (uintptr_t)_bss_end - dryos->user_mem_start;
+dryos->user_mem_start += ml_reserved_mem;
+dryos->user_mem_len   -= ml_reserved_mem;
+...
+if (dryos->user_mem_len < MINIMUM_USER_MEM_LEFT) { qprint(...); goto fail; }
+...
+fail:
+    while(1); // SJE FIXME kitor wants to do cool stuff here
+```
+
+- `MINIMUM_USER_MEM_LEFT = 0x80010` (**512 KB**) — `src/boot-d678.h:23`
+- Nếu phần ML chiếm làm `user_mem_len` tụt dưới 512 KB ⇒ **`while(1)`**
+- `qprint` chỉ ra UART; người dùng thường **không thấy gì** — máy chỉ "không lên"
+- Không có đường thoát, không có mã lỗi, không log ra thẻ (vì chưa chạy được tới đó)
+
+Chính `platform/R8.150/internals.h:71-74` ghi lại đúng sự cố này đã xảy ra:
+
+> *"On R8 1.5.0 an 86 kB .bss growth alone makes user_mem_len fall below
+> MINIMUM_USER_MEM_LEFT (0x80010), and my_create_init_task() then spins in `fail: while(1)`
+> - which is exactly the boot hang seen with CONFIG_MMU_REMAP."*
+
+### Hệ quả thiết kế
+
+1. **Trần `.bss` của core là dưới ~86 KB**, và không có công cụ nào báo khi gần chạm.
+   Một mảng `static` 100 KB thêm vào `src/` sẽ **làm chết boot** mà không có thông báo.
+2. Cách xử lý đã chọn là **né** (đưa MMU space ra khỏi `.bss`, đưa buffer vào module), không
+   phải **sửa `fail:`**. Với một port mà địa chỉ còn đang thay đổi, đây là quả bom hẹn giờ.
+3. Việc mình thêm code C-RAW **vào module** (`mlv_lite`, `ogprobe`) là đúng hướng; nếu thêm
+   vào core thì đã có thể phá boot.
+
+### Đề xuất
+- Thay `fail: while(1)` bằng một đường báo tối thiểu: ghi mã lỗi vào một ô RAM cố định + nháy
+  LED (hoặc đơn giản là **bỏ qua ML và cho Canon boot bình thường** — an toàn hơn nhiều so
+  với treo máy).
+- Thêm một bước build kiểm `user_mem_len` ước tính và **fail to build** nếu headroom < 200 KB.
+
+## 8q. 🟢 Ghi nhận: module ABI được kiểm đúng
+
+Ngược với §8o, phần **module ABI** làm đúng: `src/module.c:769-786` kiểm
+`api_magic == MODULE_MAGIC`, `api_major == MODULE_MAJOR`, `api_minor <= MODULE_MINOR`; sai thì
+đặt `error`, **tắt `cbr` và `prop_handlers`** để module hỏng không chạy callback. Đây là mức
+phòng vệ đúng cho một hệ cho phép nạp module rời.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -566,7 +625,8 @@ trường version/hash trong file .sym và so với core lúc nạp (rẻ, chặ
 | Quét cơ học 44 module (bảng lớp lỗi) | **đã làm** (vòng này) |
 | Rà **ngữ nghĩa** từng module còn lại (17 module staged + module phụ) | **chưa** |
 | Build system (`Makefile.globals`, tcc, module loader) | **chưa** |
-| Memory allocator + `shoot_malloc_suite`/`exmem` design | **chưa** |
+| Memory budget core (`boot-d678` `fail:` path) | **đã rà** (vòng này) |
+| Memory allocator (`shoot_malloc_suite`/`exmem`) chi tiết | **chưa** |
 | `stubs.S` 118 binding | đã rà địa chỉ (sạch); **chưa** rà ngữ nghĩa từng hàm |
 | Design của `ogate` (27 nhóm patch, 28 cờ) | đã rà (xem `R8_ML_PORT_BUG_REVIEW.md` D1-D5) |
 | C-RAW mới thêm (`craw_crx.c`, đường ghi) | đã rà, sửa 4 lỗi |
@@ -598,6 +658,8 @@ trường version/hash trong file .sym và so với core lúc nạp (rẻ, chặ
 | 19 | **A** | `get_task_info_by_id()` không kiểm biên — đọc ngoài mảng task |
 | 20 | **B** | `_FIO_GetFileSize()` ghi rác vào `*size` khi lỗi |
 | 21 | **B** | Bảng symbol runtime không được kiểm với core (kế thừa ML) |
+| 22 | **A** | **Core `.bss` budget < ~86 KB**: vượt là treo boot im lặng (`fail: while(1)`, không log) |
+| 23 | **B** | Không có kiểm tra headroom bộ nhớ lúc build |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
