@@ -179,3 +179,75 @@ Kiểm tra thêm trong ROM R8:
 | Thử trên máy | ❌ chưa (và chỉ nên thử sau khi có bước 1–2) |
 
 > Mọi kết luận trên là từ `objdump` + đọc bytes `gang100.bin`, **chưa có lượt máy nào**.
+
+---
+
+## 8. KẾT LUẬN TẦNG: DIGIC X **không có clock divider kiểu 5D3** — "clock sensor" = **line time**
+
+Đây là kết quả quyết định của vòng 2, lấy từ tài liệu R6 (cùng DIGIC X) + đối chiếu ROM R8.
+
+### 8.1 Trên DIGIC X, tốc độ readout được đặt bằng **line time**, không phải GPClk
+
+Từ [`magiclantern-eosr/docs/r6/OPEN-GATE-INTERNALS.md`](https://github.com/simoneluconi/magiclantern-eosr/blob/main/docs/r6/OPEN-GATE-INTERNALS.md):
+
+> "Stock 4K ≤30p uses **slot 10**, with a line time (HD) of **1140 ticks of 27 MHz (42.2 µs)** …
+> **Slot 9 (Canon's 4K 50/59.94p) reads at HD 524 (19.4 µs)**."
+
+Và bảng register của họ:
+
+| Register | Ý nghĩa |
+|---|---|
+| **CMOS 0x041 / 0x043** | **line time** (sensor nhận qua I2C) |
+| **DIGIC D2408198 / D240819C** | line time phía HEAD |
+| CMOS 0x027–0x02E | Canon tự dựng lại từ timing cells |
+| D2413064 | readout HD − 1 |
+| D24124C0 / D2412B04 | cửa sổ readout HEAD |
+
+⇒ **Không có "GPClk divider" như 5D3.** Trên DIGIC X, "clock cảm biến" trong thực tế =
+**line time (số tick HD của 27 MHz)**; muốn readout nhanh hơn thì **giảm line time**, tức ghi
+**CMOS 0x041/0x043** (= register PLL/line của chính cảm biến) và mirror xuống HEAD.
+
+Điều này giải thích vì sao dò `0xC040xxxx` trên R8 **không có kết quả**: đúng là không có
+clock block đó để dùng.
+
+### 8.2 R8 dùng **cùng block HEAD D24xxxx** — đã xác nhận bằng literal
+
+| Register | R6 | R8 | Bằng chứng trên R8 |
+|---|---|---|---|
+| readout HD − 1 | `0xD2413064` | **có** | literal `0xD2413064` @ `0xE0B70CE8` |
+| BUF_A | `0xD2410500` | **có** | literal `0xD2410500` @ `0xE055B050` |
+| EDMAC | `0xD243xxxx` | có | `RAW_LV_EDMAC_CHANNEL_ADDR = 0xd2430200` |
+| Số literal trong `0xD2400000..0xD24FFFFF` | — | **6182** | quét ROM |
+
+⇒ **R8 và R6 chung kiến trúc HEAD/sensor interface** ⇒ mọi kết luận về cơ chế từ R6
+**áp được sang R8**.
+
+### 8.3 Hàm lập trình timing readout trên R8
+
+`0xE0B70C10` — nhận `(rows, ...)`, tính chuỗi giá trị dòng và gọi helper `0xE0B70598` để ghi
+xuống HEAD; literal pool của nó chứa **`0xD2413064`** (readout HD−1) ⇒ đây chính là hàm đặt
+**line time + số dòng readout** cho một mode. Đây là nơi "clock sensor" thực sự được lập trình
+trên R8.
+
+### 8.4 Vậy muốn "overclock" cảm biến R8 thì làm gì
+
+1. Tìm **giá trị line time hiện tại** của từng slot: đọc CMOS `0x041/0x043` và HEAD
+   `D2408198/0x19C` lúc chạy (runtime), hoặc tìm blob FIX property mà Canon copy vào DRAM
+   lúc boot (R6: **0x10003 = CMOS, 0x10004 = DIGIC/HEAD**).
+2. So các slot: trên R6 chênh **1140 vs 524 tick (2.18×)**. Trên R8, bảng timing ROM cho thấy
+   `row6` (HFR) đọc 1060 dòng trong 10843 µs (10.2 µs/dòng) vs `row12` (photo 3:2) 2068 dòng
+   trong 18281 µs (8.84 µs/dòng) — **line rate xấp xỉ nhau**, khác biệt chủ yếu là **số dòng**.
+3. Thử giảm line time = ghi số tick nhỏ hơn vào CMOS 0x041/0x043 + HEAD tương ứng, trong giới
+   hạn cảm biến chấp nhận. Đây là phép thử **có rủi ro**: sai sẽ **đen hình tới khi tắt máy**
+   (bài học 5D3) hoặc treo.
+
+### 8.5 Trạng thái goal
+
+| Hạng mục | Trạng thái |
+|---|---|
+| "Clock sensor" trên DIGIC X là gì | ✅ **đã xác định**: line time (HD ticks), không có divider kiểu 5D3 |
+| Register điều khiển | ✅ CMOS `0x041/0x043`, HEAD `D2408198/0x19C`, `D2413064` |
+| R8 có cùng kiến trúc? | ✅ xác nhận bằng literal (`0xD2413064`, `0xD2410500`) |
+| Hàm lập trình timing trên R8 | ✅ `0xE0B70C10` + helper `0xE0B70598` |
+| **Giá trị line time thực tế của R8** | ❌ cần **runtime** (DRAM blob FIX property 0x10003/0x10004) |
+| Thử giảm line time | ❌ chưa — cần máy + cực kỳ thận trọng |
