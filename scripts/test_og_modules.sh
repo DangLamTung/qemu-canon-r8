@@ -336,6 +336,28 @@ ok "prepare_craw_card.sh sets safe C-RAW defaults and refuses non-ML dirs"
         || fail "OPEN_GATE_STATUS.md no longer matches the ROM/artefacts"
     ok "OPEN_GATE_STATUS.md claims verified against the ROM"
 
+# ---------------------------------------------------------------- C-RAW experiment tooling
+if [ -f "$HERE/scripts/analyze_craw_test.py" ]; then
+    python3 "$HERE/scripts/analyze_craw_test.py" --selftest > /tmp/r8_craw_test_st.out 2>&1 \
+        || fail "analyze_craw_test.py --selftest failed"
+    ok "C-RAW experiment log analyser distinguishes lossless from wrong-profile data"
+fi
+if [ -f "$HERE/scripts/prepare_craw_test_card.sh" ]; then
+    bash -n "$HERE/scripts/prepare_craw_test_card.sh" \
+        || fail "prepare_craw_test_card.sh has a syntax error"
+    # the module config path must be mlv_lite.cfg, not MAGIC.CFG
+    grep -q 'mlv_lite.cfg' "$HERE/scripts/prepare_craw_test_card.sh" \
+        || fail "prepare_craw_test_card.sh writes the wrong config file"
+    ok "prepare_craw_test_card.sh is valid and writes ML/SETTINGS/mlv_lite.cfg"
+fi
+# the C-RAW data-collection strings must be in the staged module, else the
+# experiment produces no log at all
+if [ -f "$HERE/sd_card/ML/MODULES/mlv_lite.mo" ]; then
+    strings -a "$HERE/sd_card/ML/MODULES/mlv_lite.mo" | grep -q "CRAW_TEST" \
+        || fail "staged mlv_lite.mo has no C-RAW data collection (stale build?)"
+    ok "staged mlv_lite.mo carries the C-RAW experiment logging"
+fi
+
 # ---------------------------------------------------------------- ogate
 [ -f "$OGA" ] || fail "ogate produced no log (module did not run)"
 grep -q "vsize 4096 -> 5440" "$OGA"        || fail "ogate: vsize experiment did not take effect"
