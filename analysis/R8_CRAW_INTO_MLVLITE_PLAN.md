@@ -91,6 +91,7 @@ Các field đã thấy trong log call của `StartEncode` (R8): `desc[2]` (+0x08
 | 4 | Pack config Mem1Path R8 (`+0x18` width field, `+0x64` pack[5] trên EOS R) | R8 đã có `RAW_LV_IMGC_STATE 0x16078` (+0x54 bpp, +0x58 width) trong `consts.h`; cần dump thêm vùng +0x60..+0x74 để xác định pack words |
 | 5 | `ALGSMGR_Initialize` có được gọi lúc boot trên R8? | grep caller của `0xE0A2CE58`; và đọc `MEM(0x12938)` trong probe |
 | 6 | Alias đọc được của main header trên R8 | thử `addr & 0x3FFFFFFF` + `0x40000000` (như EOS R) và `addr + 0x80000000` |
+| 7 | **DRAM channel** của chunk encoder (để dùng `FIO_WriteFileIBus` trực tiếp) | suy từ địa chỉ `physical+0x80000000` (bit 30/29 của physical) và đối chiếu `exmem_dram3_alloc()`'s `range[].ibus`; hoặc thử ghi rồi so SHA-256 với bản copy |
 
 ⇒ **Phase 0 chính là một probe read-only**, không gọi encode.
 
@@ -145,6 +146,7 @@ LiveView là **cao**, và cũng giải thích vì sao EOS R fork làm được.
 | Raw LV source | `RAW_LV_IMGC_STATE 0x16078`, EDMAC ch 8 `0xD2430200`, bật bằng `call("imgc_save_raw", 1)`; kích thước 2064x688 / 2064x1168 / 6192x3496 / 6192x4120 theo mode |
 | DRAM3 (IBus-only) cho ring buffer | `exmem_dram3_alloc()` — `mlv_lite` **đã dùng** (`use_dram3_memory` default 1, `slot_ibus()` + `exmem_dram3_read32/write32`) |
 | Khung MLV + VIDF + DRAM3 staging | `mlv_lite` đã có; chỉ cần thêm một "compressor task" |
+| **Đường ghi DRAM3 (IBus-only) ra thẻ** | **đã có sẵn và đúng dạng cần**: `mlv_lite.c:3435` → `FIO_WriteFileIBus(f, ((u64)dram_ch<<32) \| (u32)ptr, size)`, cùng lớp `slot_ibus()/slot_read32()/slot_write32()` (`:368-394`) cho slot "CPU không đọc được". Comment `:368-374` mô tả đúng mô hình CRX cần: *data vào bằng EDMAC, ra bằng FIO_WriteFileIBus, vài word CPU đụng thì đi qua slot_read32/write32* |
 | Container CRX | `tools/crx_pack.py` của mình đã đặt khung; **phải đổi cờ CRX `0x10` → `0x1000`** để khớp `crx2mlv.py` |
 
 ---
@@ -213,8 +215,17 @@ Thêm vào `mlv_lite` một task riêng (không đụng task ghi thẻ hiện c�
    bản copy trong staging (khuyến nghị **Copy** trước, Direct sau) → trả về ngay.
 3. Task B (compressor): chờ semaphore từ callback → `GetMainHeader`+`GetRingList` →
    đóng gói `CRXV` vào buffer staging (RAM CPU) → `FreeEncBuffer` → báo writer.
-4. Writer: `FIO_WriteFile` cho header/CRXV + **`FIO_WriteFileIBus`** cho chunks (không copy
-   qua CPU).
+4. Writer: `FIO_WriteFile` cho header/CRXV (CPU RAM) + **`FIO_WriteFileIBus`** cho chunks.
+   Có 2 cách, chọn sau khi đo ở Phase 0/1:
+   - **(A) copy vào slot của mình**: HPCopy/EDMAC chunk của algsmgr → slot DRAM3 của
+     `mlv_lite`, rồi ghi bằng đường đã có (`mlv_lite.c:3435`). An toàn, nhưng tốn 1 lần copy.
+   - **(B) ghi thẳng địa chỉ của encoder**: algsmgr trả `physical + 0x80000000`; phải đổi
+     sang dạng `((u64)dram_ch << 32) | addr` mà `FIO_WriteFileIBus` của R8 cần
+     ⇒ **cần xác định DRAM channel** của buffer encoder (1 phép đo). Đây là cách EOS R làm
+     (truyền thẳng địa chỉ encoder cho FIO), nhanh nhất, không copy.
+
+   Header `CRXV` + `CMP1` luôn phải dựng trong RAM CPU rồi `FIO_WriteFile`, vì
+   `FIO_WriteFileIBus` chỉ nhận địa chỉ IBus.
 5. `MLVI.vclass = 1 | 0x1000`; mỗi `VIDF` chứa 1 `CRXV` (đúng định dạng
    `crx2mlv.py` của EOS R đọc được: `'CRXV' + ver + n + hs`, sizes ở `+32`, CMP1 ở `+192`).
 6. Clear cờ init khi bắt đầu và khi kết thúc clip (trả encoder cho Canon).
