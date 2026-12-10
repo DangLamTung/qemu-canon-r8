@@ -614,6 +614,68 @@ Ngược với §8o, phần **module ABI** làm đúng: `src/module.c:769-786` k
 đặt `error`, **tắt `cbr` và `prop_handlers`** để module hỏng không chạy callback. Đây là mức
 phòng vệ đúng cho một hệ cho phép nạp module rời.
 
+## 8r. 🔴 A — Mặc định trên R8, ML **không thể** đổi ISO/shutter/aperture/WB/drive — và không báo gì
+
+Thiết kế whitelist property là phần **làm tốt** (xem §8s), nhưng **giá trị mặc định** thì
+làm chết một loạt tính năng một cách im lặng.
+
+`src/property.c:310-319`:
+```c
+CONFIG_INT("prop.mode",  prop_write_mode,  1);   /* default = 1 */
+CONFIG_INT("prop.extra", prop_extra_writes, 0);  /* default = 0 */
+```
+`is_prop_allowed()` (`:342-370`):
+- `prop_write_mode = 1` ⇒ **chỉ** `prop_write_allow[]` được ghi
+- `prop_write_allow[]` (`property_whitelist.h`) có **đúng 2** property:
+  `PROP_MOVIE_POWER_SAVE_STANDBY_SETTING`, `PROP_MOVIE_SOUND_RECORD`
+- `PROP_ISO`, `PROP_SHUTTER`, `PROP_APERTURE`, `PROP_AE`, `PROP_WB_*`, `PROP_DRIVE` nằm trong
+  `prop_write_allow_extra[]` — **chỉ bật khi `prop.mode = 2`** (hoặc `prop.extra = 1`)
+
+Và khi bị chặn thì **im lặng tuyệt đối** (`property.c` `prop_request_change()`):
+```c
+    if (prop_write_mode == 3) { prop_dry_note(property); return; }
+    if (!is_prop_allowed(property))
+        return;                       /* ← không NotifyBox, không menu warning, không log */
+```
+
+⇒ **Mặc định (MAGIC.CFG trắng), các tính năng sau không làm gì cả:**
+- ETTR, AutoExpo, exposure lock (`lens_set_raw*` → `prop_write_int(PROP_ISO/SHUTTER/APERTURE)`)
+- Menu White Balance (mode/kelvin/custom WB)
+- Menu Drive mode
+
+Người dùng sẽ thấy "ML có menu nhưng bấm không có tác dụng", không có gợi ý nào.
+
+### Module staged bị vô hiệu **vĩnh viễn** (không chỉ do default)
+
+Ba module có property **không nằm trong danh sách nào**, nên dù bật `prop.mode = 2` vẫn no-op:
+
+| Module | Property | Chức năng bị mất |
+|---|---|---|
+| `img_name` | `PROP_FOLDER_NUMBER_A/B`, `PROP_FILE_NUMBER_A/B`, `PROP_NUMBER_OF_CONTINUOUS_MODE` (`img_name.c:153-164`) | **đổi số file/folder — toàn bộ mục đích của module** |
+| `lua` | `PROP_REBOOT` (`lua_camera.c:394`) | `camera.reboot()` không làm gì |
+| `silent` | `PROP_GUI_STATE` | không đặt được GUI state |
+
+### Đề xuất
+1. **Thêm cảnh báo UI** khi `prop_write_mode == 1`: vào menu hiện dòng
+   *"Exposure controls disabled (prop.mode=1). Add prop.mode=2 to MAGIC.CFG."*
+2. Hoặc nâng default lên `2` sau khi verify phần cứng (whitelist comment đã nói điều kiện này).
+3. Thêm 5 property của `img_name` vào `prop_write_allow_extra[]` — module này vô dụng nếu không.
+4. Giữ `prop.mode = 3` (dry-run) — đây là ý tưởng tốt, nên dùng nó để điền nốt danh sách.
+
+## 8s. 🟢 Thiết kế whitelist property là phần TỐT nhất của port
+
+Nói công bằng: cơ chế này được làm cẩn thận hơn hầu hết phần còn lại.
+
+- 4 mức `prop.mode`: `0` = cấm hết (panic switch không cần rebuild), `1` = chỉ danh sách cơ
+  bản, `2` = thêm danh sách phụ, `3` = **dry-run** (từ chối nhưng ghi nhớ).
+- `prop.mode = 3` có bảng đếm `prop_dry_ids[]/prop_dry_hits[]` để biết **property nào, bao
+  nhiêu lần** ML định ghi — trả lời câu hỏi an toàn mà không cần bật ghi.
+- Gate được đặt **trước** `prop_get_prop_len()` và `ml_assert_handler()` — đúng thứ tự, vì
+  ngược lại thì property lạ sẽ assert thay vì no-op.
+- Whitelist có comment nêu rõ điều kiện để thêm một property (verify read-back trên máy thật).
+
+Vấn đề duy nhất là **default + thiếu thông báo** (§8r), không phải bản thân cơ chế.
+
 ## 9. Còn phải review (các vòng sau)
 
 | Vùng | Trạng thái |
@@ -660,6 +722,8 @@ phòng vệ đúng cho một hệ cho phép nạp module rời.
 | 21 | **B** | Bảng symbol runtime không được kiểm với core (kế thừa ML) |
 | 22 | **A** | **Core `.bss` budget < ~86 KB**: vượt là treo boot im lặng (`fail: while(1)`, không log) |
 | 23 | **B** | Không có kiểm tra headroom bộ nhớ lúc build |
+| 24 | **A** | **Mặc định `prop.mode=1`: ISO/shutter/aperture/WB/drive không ghi được, im lặng** — ETTR/AutoExpo/WB/Drive chết |
+| 25 | **A** | 3 module staged (`img_name`, `lua` reboot, `silent`) dùng property không có trong whitelist ⇒ vô hiệu vĩnh viễn |
 
 **Đề xuất ưu tiên:** (1) sửa comment MMU/SGI — rẻ nhất, nguy hiểm nhất nếu tin sai;
 (2) thử poll `SensorDriverState` từ `ml_lv_tick_task` để có vsync thật — cải thiện lớn
