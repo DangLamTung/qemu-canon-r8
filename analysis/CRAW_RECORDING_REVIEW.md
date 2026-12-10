@@ -154,7 +154,7 @@ if (flag_old != 0u && flag_old != 1u)
 | 5 | Đóng gói `CRXV` (`'CRXV'`+ver+`n`+`hs`, sizes `+32`, `CMP1` `+192`) vào `VIDF` | mới, tái dùng seam `craw_frame_source` |
 | 6 | `videoClass = RAW \| 0x1000` (cờ CRX) | `mlv_lite.c:3291-3292`; cần `#define 0x1000` |
 | 7 | `max_frame_size` theo kích thước CRX biến thiên, không theo `w*h*bpp/8` | `mlv_lite.c:793` |
-| 8 | Bỏ qua assert EDMAC 16-byte cho đường CRX | `mlv_lite.c:778` (assert ở `:778`) |
+| 8 | Bỏ qua assert EDMAC 16-byte cho đường CRX | `mlv_lite.c:778` |
 | 9 | Backpressure: chỉ `StartEncode` frame kế sau khi callback + `FreeEncBuffer` xong | mới |
 
 **Đã có sẵn, không phải viết:** đường ghi DRAM3/IBus (`mlv_lite.c:3435`
