@@ -369,7 +369,7 @@ if [ -f "$HERE/scripts/clog2_make.py" ]; then
         strings -a "$HERE/sd_card/ML/MODULES/lvlut.mo" | grep -q "clog2.lut" \
             || fail "staged lvlut.mo has no CLog2 option (stale build?)"
         ok "staged lvlut.mo offers the CLog2 LUT option"
-        strings -a "$HERE/sd_card/ML/MODULES/lvlut.mo" | grep -q "clog2_tone.bin" \
+        strings -a "$HERE/sd_card/ML/MODULES/lvlut.mo" | grep -q "clog2.prof" \
             || fail "staged lvlut.mo has no 1D tone-curve path (stale build?)"
         ok "staged lvlut.mo has the 1D tone-curve apply/revert path"
     fi
@@ -379,6 +379,26 @@ if [ -f "$HERE/scripts/clog2_make.py" ]; then
     tsz=$(wc -c < "$TONE" | tr -d ' ')
     [ "$tsz" = "2048" ] || fail "clog2_tone.bin is $tsz bytes, expected 2048"
     ok "clog2_tone.bin is the 2048-byte 1D tone table"
+
+    # the self-describing profile (header + table) must round-trip in python
+    PROF="$HERE/sd_card/ML/LUT/clog2.prof"
+    [ -f "$PROF" ] || fail "missing $PROF"
+    psz=$(wc -c < "$PROF" | tr -d ' ')
+    [ "$psz" = "2064" ] || fail "clog2.prof is $psz bytes, expected 2064 (16+2048)"
+    python3 - "$PROF" "$HERE/scripts" <<'PYEOF' || fail "clog2.prof does not parse"
+import sys
+sys.path.insert(0, sys.argv[2])
+from clog2_make import parse_profile
+t = parse_profile(open(sys.argv[1], "rb").read())
+assert len(t) == 2048, "table length %d" % len(t)
+PYEOF
+    ok "clog2.prof parses (magic + version + CRC32)"
+
+    # the profile must be embedded in the staged module, so it works without SD
+    [ -f "$HERE/sd_card/ML/MODULES/lvlut.mo" ] \
+        && strings -a "$HERE/sd_card/ML/MODULES/lvlut.mo" | grep -q "CLog2 profile" \
+        && ok "staged lvlut.mo has the CLog2 profile menu (embedded profile)" \
+        || fail "staged lvlut.mo lacks the CLog2 profile menu"
 fi
 
 # the C-RAW data-collection strings must be in the staged module, else the

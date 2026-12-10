@@ -553,3 +553,75 @@ với file CTL thì phải nhớ 0.9.
 Nguồn **đáng tin**, và giờ không còn phụ thuộc `colour-science` nữa: công thức đã được
 đối chiếu trực tiếp với file do **chính Canon** công bố. Nên trích dẫn Canon CTL làm nguồn
 chính trong code/doc thay vì thư viện bên thứ ba.
+
+---
+
+## 16. CLOG2 profile: format, chỗ lưu, loader, menu
+
+### 16.1 Format profile (`clog2.prof`, 2064 byte)
+
+| Offset | Kích thước | Nội dung |
+|---|---|---|
+| 0 | 4 | magic `CLG2` |
+| 4 | 2 | version = 1 |
+| 6 | 2 | flags (bit0 = có tone table) |
+| 8 | 4 | size của table = 2048 |
+| 12 | 4 | **CRC32** của table |
+| 16 | 2048 | 2048 entry tone, 1 byte/entry |
+
+Sinh bằng:
+```bash
+python3 scripts/clog2_make.py --profile ML/LUT/clog2.prof
+python3 scripts/clog2_make.py --emit-header modules/lvlut/clog2_profile.h
+```
+Selftest có 3 check cho profile: round-trip, **phát hiện file bị sửa** (CRC), table trùng
+với bảng tone.
+
+### 16.2 Chỗ lưu: **nhúng vào binary của module** — không phải flash của Canon
+
+Yêu cầu ban đầu là "tìm slot lưu vào ROM". Kết quả điều tra:
+
+1. **ML không thể ghi flash của Canon** lúc chạy (chỉ đọc; `apply_patches` tạo bản copy
+   trong RAM, mất khi tắt máy). Nên "lưu vào ROM Canon" **không khả thi** theo nghĩa bền vững.
+2. Quét ROM tìm vùng trông trống (runs 0xFF ≥ 4 KB): có nhiều, lớn nhất
+   `0xE0060D8C..0xE0100000` (651 KB), `0xE23A2FC4..0xE2440003` (643 KB).
+   **Nhưng không an toàn**: quét BL cho thấy các vùng này **có BL nhảy vào** (10 / 17 / 86
+   đích) ⇒ nhiều khả năng là placeholder được Canon **vá lúc boot**, không phải đất trống.
+3. **Cách đúng**: nhúng profile vào **binary của module** (`clog2_profile.h`, const array)
+   — đây là "ROM" duy nhất mà ML sở hữu và nạp cùng module. Ưu điểm: không cần file trên
+   thẻ, không thể bị xoá nhầm, đi kèm đúng phiên bản code.
+
+Thứ tự ưu tiên khi load:
+1. `ML/LUT/clog2.prof` trên thẻ — nếu tồn tại và **CRC đúng** → dùng (cho phép thay profile
+   không cần build lại).
+2. Profile **nhúng trong module** — luôn có, đã validate CRC lúc load.
+
+### 16.3 Loader (C)
+
+`lvlut.c` thêm:
+- `prof_crc32()` — CRC32 chuẩn (0xEDB88320), không dùng thư viện.
+- `prof_parse(blob, len, out)` — kiểm magic / version / size / CRC, copy 2048 byte ra.
+- `lut_tone_load_profile()` — thử SD trước, fallback embedded; ghi rõ nguồn.
+
+### 16.4 Menu (trên layer XCM[2] của Canon)
+
+Port này vẽ menu ML lên **layer XCM[2]** của Canon (xem `src/bmp.c:452`, `src/menu.c:4907`),
+nên menu dưới đây hiện ngay trên LiveView của Canon mà không cần bật dialog Canon:
+
+Tab **Movie** → **CLog2 profile**:
+
+| Mục | Chức năng |
+|---|---|
+| **Status** | Nguồn profile (embedded / sd / invalid), địa chỉ đích, đã apply chưa, byte cuối |
+| **Apply profile** | Ghi 2048 byte vào `lvlut.tone.addr`, có backup 2 KB |
+| **Revert profile** | Trả lại đúng 2048 byte đã backup |
+| **Target address** | Sửa `lvlut.tone.addr` ngay trong menu |
+
+Tab **Movie** → **Realtime 3D LUT** (giữ nguyên): Log curve / Apply .lut / Revert / Status.
+
+Guard: địa chỉ 4-byte aligned, không ROM, không vector thấp; **từ chối khi RECORDING**.
+
+### 16.5 Kiểm chứng
+- `clog2_make.py --selftest`: **18/18 PASS** (thêm 3 check profile)
+- `test_og_modules.sh`: **PASS**, thêm 2 check (profile parse được, module có menu profile)
+- Build `-Werror` sạch; `lvlut.mo` 14 080 byte (tăng ~2 KB do profile nhúng)
