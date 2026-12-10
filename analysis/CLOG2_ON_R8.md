@@ -388,3 +388,25 @@ Bridge Claude chạy được ở lần thử thứ 4 (3 lần đầu timeout). 
 - Chưa chứng minh output là 8-bit, và index `i/2047` so với `i/2048`.
 - Vùng input thấp (CLog3 code < ~187) bị clamp về 0 — đúng theo toán, nhưng cần biết hardware
   có chấp nhận 0 ở đầu bảng không.
+
+---
+
+## 12. Chuỗi pointer tới bảng tone 1D (đã truy thêm 2 tầng)
+
+Từ `[ctx+0xAC]` truy ngược:
+
+```
+0xE0D8702E  ldmia.w r4, {r0..r3}          ; r4 = tham số của hàm 0xE0D86FB0
+            strd r0,r1, [sp, #0]          ; 2 tham số stack = [r4+20], [r4+24]
+            bl   0xE0DC49E6
+   └─ 0xE0DC49E6: ldrd sl, r4, [sp, #312] ; r4 = [r4_ngoài + 24]
+        └─ 0xE0DC4ABC: ldr r0,[r4,#8]
+           0xE0DC4AC4: str r0,[sp,#172]   ; ctx+0xAC = *(*(param+24) + 8)   ← BẢNG TONE
+```
+
+⇒ Bảng tone 1D = **`*(*(u32*)(param + 24) + 8)`**, với `param` là con trỏ tham số của
+`0xE0D86FB0`. Đây là **dữ liệu runtime**, không phải bảng ROM tĩnh — khớp với kết quả quét
+âm tính ở mục 10.2.
+
+Bước tiếp theo rẻ nhất: tìm ai gọi `0xE0D86FB0` và `param` có phải global không. Nếu là
+global → đọc được bảng tĩnh từ ROM/RAM mà không cần hook.
