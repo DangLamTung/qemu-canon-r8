@@ -89,7 +89,6 @@ extern int num_patches;
 #define OG_BGMT_REC 0x2Du
 #define OG_ORCADISP_2_HI                                                       \
   0xD1030000u /* preserve bne.n 0xE09E8160 at 0xE09E8156      */
-#define OG_R8_CMOS_ROWS_OFF 0x43B0u
 /* Patch #14 (V4.1, R6 og_ae_words 1:1 port — 7 ROM slots):
  * R8 16:9 4K AE 24x16 block grid & window @ 0xE13AB650..0xE13AB68C, matched to
  * Canon's own 3:2 4000-row entry immediately above it @ 0xE13AB610..0xE13AB64C:
@@ -144,10 +143,6 @@ struct og_ae_cell {
   uint32_t addr, stock, val;
 };
 
-struct og_digic_cell {
-  uint32_t off, reg, stock, val;
-};
-
 struct og_cmos_cell {
   uint32_t off, stock, val;
 };
@@ -174,8 +169,6 @@ extern char ogate_msg[64];
 extern volatile int og_log_dirty;
 extern int og_lvfull;
 extern int og_shd_off;
-extern int og_hfr60_t2;
-extern int og_hfr60_t6;
 extern int og_shd_h;
 extern int og_lvl;
 extern int og_slot_mode;
@@ -198,7 +191,6 @@ extern int og_encsz_applied;
 extern int og_orcap_applied;
 extern int og_devpath_applied;
 extern int og_orcactrl_applied;
-extern int og_sblob_applied;
 extern int og_ae_applied;
 extern int og_canvas_applied;
 extern int og_postdev_applied;
@@ -210,7 +202,6 @@ extern int og_obi_applied;
 extern int og_shditg_applied;
 extern int og_cshd_applied;
 extern int og_mnav_applied;
-extern volatile int og_sblob_pending;
 extern volatile int og_slot_pending;
 extern volatile int og_apply_pending;
 extern volatile int og_defer_revert;
@@ -237,7 +228,6 @@ extern uint32_t og_dm_press_ms;
 extern volatile int og_wd_running;
 extern volatile int og_wd_stop;
 extern int og_orcadisp_applied;
-extern const struct og_digic_cell og_r8_digic_cells[7];
 extern uint32_t og_ae_paddrs[14];
 extern int og_ae_np;
 extern uint32_t og_canvas_paddrs[3];
@@ -285,7 +275,6 @@ int og_cell32(uint8_t *base, uint32_t off, uint32_t val, int write);
 void ogate_scaler_apply(void *priv, int delta);
 void ogate_scaler_upgrade_inh(void);
 void ogate_enclevel_apply(void *priv, int delta);
-int ogate_want_sblob(void);
 void ogate_arm_mode_snapshot(void);
 void ogate_encsize2_apply(void *priv, int delta);
 void ogate_live_apply(void *priv, int delta);
@@ -302,8 +291,6 @@ uint32_t ogate_encode_cmp_r1_imm(uint32_t v);
 void ogate_orcactrl_apply(void *priv, int delta);
 int ogate_ram_ptr_ok(uint32_t v);
 int ogate_safe_point(void);
-void ogate_restore_blobs_ram(void);
-void ogate_sensor_blob_apply(void *priv, int delta);
 int ogate_apply_cells(const struct og_ae_cell *cells, int count,
                              const char *desc, uint32_t *out_addrs, int *out_n,
                              int *rc_res_out, int is_insn);
@@ -339,10 +326,9 @@ void ogate_apply_scope_video(void *priv, int delta);
 void ogate_apply_univis_video(void *priv, int delta);
 void ogate_apply_dci_video(void *priv, int delta);
 void ogate_apply_og32_video(void *priv, int delta);
-void ogate_apply_og32_30p(void *priv, int delta);
 void ogate_apply_og32_hfr(void *priv, int delta);
 void ogate_apply_og32_hfr10(void *priv, int delta);
-void ogate_pre_reserve_mmu(int want_og, int want_sblob);
+void ogate_pre_reserve_mmu(int want_og);
 void ogate_enable_all(void *priv, int delta);
 void ogate_run_boot_hooks(void);
 

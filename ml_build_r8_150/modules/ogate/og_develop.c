@@ -492,7 +492,7 @@ void ogate_postdev_apply(void *priv, int delta) {
   (void)delta;
   if (og_postdev_applied)
     return;
-  if (th >= 2160u && (og_inh != 0 || og_sblob_applied))
+  if (th >= 2160u && og_inh != 0)
     inH = 4000u;
 
   for (i = 0; i < OG_POST_SLOTS_N; i++) {

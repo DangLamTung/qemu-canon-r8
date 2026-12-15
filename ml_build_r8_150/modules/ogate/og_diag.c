@@ -407,23 +407,23 @@ void ogate_dm_arm(void) {
     ogate_log("dmlog: live watchdog started (ML/LOGS/LIVE_DM.LOG @600ms + "
               "400ms freeze)\n");
   }
-  DryosDebugMsg(0, 15, "[OGATE] armed th=%d slot0=%d sblob=%d orcadisp=%d fps=%d",
-                (int)og_applied_th, og_slot_applied, og_sblob_applied,
+  DryosDebugMsg(0, 15, "[OGATE] armed th=%d slot0=%d orcadisp=%d fps=%d",
+                (int)og_applied_th, og_slot_applied,
                 og_orcadisp_applied, (int)video_mode_fps);
 }
 
 void ogate_dm_rec_mark(const char *tag, int sec) {
   if (!og_dmlog || !ogate_dm_ready())
     return;
-  DryosDebugMsg(0, 15, "[OGATE] REC %s t=%ds fps=%d slot0=%d sblob=%d disp=%d",
+  DryosDebugMsg(0, 15, "[OGATE] REC %s t=%ds fps=%d slot0=%d disp=%d",
                 tag, sec, (int)video_mode_fps, og_slot_applied,
-                og_sblob_applied, og_orcadisp_applied);
+                og_orcadisp_applied);
 }
 
 void ogate_dm_auto_dump(void) {
   if (!og_dmlog || !ogate_dm_ready())
     return;
-  if (!(og_slot_applied || og_sblob_applied || og_encpool_applied))
+  if (!(og_slot_applied || og_encpool_applied))
     return;
   DryosDebugMsg(0, 15, "[OGATE] auto dumpf fps=%d", (int)video_mode_fps);
   call("dmstop");
@@ -492,8 +492,8 @@ void ogate_dm_dump_now(void *priv, int delta) {
     call("dmstart");
     og_dm_armed = 1;
   }
-  DryosDebugMsg(0, 15, "[OGATE] manual dumpf fps=%d slot0=%d sblob=%d disp=%d",
-                (int)video_mode_fps, og_slot_applied, og_sblob_applied,
+  DryosDebugMsg(0, 15, "[OGATE] manual dumpf fps=%d slot0=%d disp=%d",
+                (int)video_mode_fps, og_slot_applied,
                 og_orcadisp_applied);
   call("dmstop");
   call("dumpf");
@@ -512,13 +512,13 @@ void ogate_dm_dump_now(void *priv, int delta) {
 void ogate_log_rec_tick(int sec) {
   char rb[200];
   uint32_t mnav_act;
-  if (!(og_encpool_applied || og_slot_applied || og_sblob_applied))
+  if (!(og_encpool_applied || og_slot_applied))
     return;
   mnav_act = *(volatile uint32_t *)(uintptr_t)(OG_MNAV_PTR + 8u);
   snprintf(rb, sizeof(rb),
-           "REC t=%ds fps=%d lv=%d slot0=%d sblob=%d disp=%d mact=%d M1=0x%08X "
+           "REC t=%ds fps=%d lv=%d slot0=%d disp=%d mact=%d M1=0x%08X "
            "B1=0x%08X R2=0x%08X t2_30=0x%08X\n",
-           sec, (int)video_mode_fps, (int)lv, og_slot_applied, og_sblob_applied,
+           sec, (int)video_mode_fps, (int)lv, og_slot_applied,
            og_orcadisp_applied, (int)mnav_act,
            (unsigned)*(volatile uint32_t *)(uintptr_t)0xE09030D4u,
            (unsigned)*(volatile uint32_t *)(uintptr_t)0xE05AC300u,
@@ -1425,7 +1425,7 @@ static void ogate_wd_task(void *unused) {
       }
       continue;
     }
-    if (!(og_slot_applied || og_sblob_applied) || !og_dmlog ||
+    if (!og_slot_applied || !og_dmlog ||
         !ogate_dm_ready()) {
       stale_ticks = 0;
       miss_ticks = 0;
@@ -1637,27 +1637,6 @@ void ogate_verify(void *priv, int delta) {
            og_orcadisp_applied ? "PATCHED(DISP)" : "stock(MEMNAVI)");
   ogate_log(b);
 
-  /* Patch #13 readback: live CMOS + DIGIC sensor blobs (R8_BLOB_PTRS 0x9378).
-   */
-  {
-    uint32_t cmos = *(volatile uint32_t *)(uintptr_t)OG_R8_CMOS_PTR;
-    uint32_t dig = *(volatile uint32_t *)(uintptr_t)OG_R8_DIGIC_PTR;
-    if (ogate_ram_ptr_ok(cmos) && ogate_ram_ptr_ok(dig)) {
-      uint32_t cv =
-          *(volatile uint32_t *)(uintptr_t)(cmos + OG_R8_CMOS_ROWS_OFF);
-      uint32_t dv = *(
-          volatile uint32_t *)(uintptr_t)(dig + og_r8_digic_cells[0].off + 4u);
-      uint32_t dv3 = *(
-          volatile uint32_t *)(uintptr_t)(dig + og_r8_digic_cells[3].off + 4u);
-      snprintf(b, sizeof(b),
-               "  sblob: cmos=0x%08X dig=0x%08X dig3=0x%04X  %s\n",
-               (unsigned)cv, (unsigned)dv, (unsigned)dv3,
-               (cv == OG_R8_CMOS_ROWS_NEW && dv == og_r8_digic_cells[0].val)
-                   ? "PATCHED(4120)"
-                   : "stock(3496)");
-      ogate_log(b);
-    }
-  }
   /* Direction A readback: row 6 (50/60p) & row 13 (24/25/30p) sensor slot &
    * daf_mode. */
   {
@@ -1789,8 +1768,6 @@ void ogate_verify(void *priv, int delta) {
                  ? "PATCHED(slot0:30p=1244/12192,24/25p=2068)"
              : (t2 == 0x08140814u && t4 == 0x031E031Eu && t6 == 0x47694769u)
                  ? "PATCHED(slot0:2068/798)"
-             : (t2 == 0x05320532u && t6 == 0x34583458u)
-                 ? "PATCHED(sblob:1330/13400)"
              : t2 == 0x05320532u ? "PATCHED(1330)"
              : (t2 == 0x04960496u && t4 == 0x031F031Fu && t6 == 0x2DA62DA6u)
                  ? "stock(1174/799)"

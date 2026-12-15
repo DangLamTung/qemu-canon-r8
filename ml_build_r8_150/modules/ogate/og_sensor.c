@@ -10,7 +10,7 @@ static void ogate_sapinout_apply(void *priv, int delta);
 static void ogate_obinteg_apply(void *priv, int delta);
 static void ogate_shditg_apply(void *priv, int delta);
 static void ogate_cshd_apply(void *priv, int delta);
-static void ogate_sblob_rollback(int did_imgh, int did_ae, int did_timing,
+static void ogate_rawpipe_rollback(int did_imgh, int did_ae, int did_timing,
                                  int did_sapall, int did_mvraw, int did_sapio,
                                  int did_obi, int did_shditg, int did_cshd);
 static int ogate_is_row13_mode(uint32_t m);
@@ -330,70 +330,11 @@ static uint8_t *og_obi_copy;
 
 int og_hivtbl_applied;
 
-const struct og_digic_cell og_r8_digic_cells[7] = {
-    {0x1CFCu, 0xD2412B04u, 0x0DA7182Fu, 0x1017182Fu}, /* Block B: HEAD win */
-    {0x1D0Cu, 0xD2412B0Cu, 0x0DA7182Fu, 0x1017182Fu}, /* Block B: HEAD win */
-    {0x1D14u, 0xD2412B10u, 0x0DA70000u, 0x10170000u}, /* Block B: HEAD height */
-    {0x3EC4u, 0xD2413064u, 0x0000041Bu,
-     0x000004B7u}, /* Block C: READOUT 1 (+156) */
-    {0x3F5Cu, 0xD2412594u, 0x0DA7182Fu,
-     0x1017182Fu}, /* Block C: DIGIC read win */
-    {0x3F6Cu, 0xD24125A4u, 0x0DA7182Fu,
-     0x1017182Fu}, /* Block C: DIGIC read win */
-    {0x4B4Cu, 0xD2413064u, 0x0000041Bu,
-     0x000004B7u}, /* Block D: READOUT 2 (+156) */
-};
-
-static const struct og_cmos_cell og_r8_cmos_cells[9] = {
-    {0x4388u, 0x00181F00u, 0x00001F00u}, /* ModeInit +0x0a8 */
-    {0x438Cu, 0x06813367u, 0x06800000u}, /* ModeInit +0x0ac */
-    {0x4390u, 0x001B040Au,
-     0x001B02CBu}, /* ModeInit +0x0b0 V_START (-319 rows) */
-    {0x4394u, 0x069B0040u, 0x069D0020u}, /* ModeInit +0x0b4 */
-    {OG_R8_CMOS_ROWS_OFF, OG_R8_CMOS_ROWS_OLD,
-     OG_R8_CMOS_ROWS_NEW}, /* ModeInit +0x0d0 3496 -> 4120 */
-    {0x43B8u, 0x34452223u,
-     0x34453445u}, /* ModeInit +0x0d8 (matches slot0/slot3) */
-    {0x43C4u, 0x07750145u,
-     0x07710145u}, /* ModeInit +0x0e4 (matches slot0/slot3) */
-    {0x43E0u, 0xF2582581u,
-     0x02582580u}, /* ModeInit +0x100 (matches slot0/slot3) */
-    {0x43E4u, 0x07E0000Fu,
-     0x07E00000u}, /* ModeInit +0x104 (matches slot0/slot3) */
-};
-
-static uint32_t og_sblob_cmos;
-
-static uint32_t og_sblob_digic;
-
-static uint32_t og_sblob_digic_orig[7];
-
-void ogate_restore_blobs_ram(void) {
-  int i;
-  if (ogate_ram_ptr_ok(og_sblob_digic)) {
-    for (i = 0; i < 7; i++) {
-      uint32_t da = og_sblob_digic + og_r8_digic_cells[i].off + 4u;
-      *(volatile uint32_t *)(uintptr_t)da = og_sblob_digic_orig[i]
-                                                ? og_sblob_digic_orig[i]
-                                                : og_r8_digic_cells[i].stock;
-      ogate_clean_ram_u32(da);
-    }
-  }
-  if (ogate_ram_ptr_ok(og_sblob_cmos)) {
-    for (i = 0; i < 9; i++) {
-      uint32_t ca = og_sblob_cmos + og_r8_cmos_cells[i].off;
-      *(volatile uint32_t *)(uintptr_t)ca = og_r8_cmos_cells[i].stock;
-      ogate_clean_ram_u32(ca);
-    }
-  }
-}
-
-/* Shared RAW-pipe prerequisite block (Direction A and legacy both use it).
- * These must be in place BEFORE the sensor readout widens: OutImageSize 4120,
- * AE 24x16 grid, SAP/HIVSHD, MvRawPro, SapInOut, ObInteg, MemoryNavigator m7,
- * and the 3:2 scaler upgrade.  with_timing adds the T0/T4 row-time bump that
- * only the legacy Slot #6 path needs (factory Slot #0 readout is 1030 HDs).
- */
+/* RAW-pipe prerequisites, applied BEFORE the sensor readout widens:
+ * OutImageSize 4120, AE 24x16 grid, SAP/HIVSHD, MvRawPro, SapInOut, ObInteg,
+ * MemoryNavigator m7 and the 3:2 scaler upgrade. with_timing adds the T0..T6
+ * timing bump (ogate.slot_mode=1). On failure everything done here is rolled
+ * back. */
 static int ogate_rawpipe_apply(int with_timing) {
   int did_imgh = 0, did_ae = 0, did_timing = 0, did_sapall = 0;
   int did_mvraw = 0, did_sapio = 0, did_obi = 0;
@@ -499,119 +440,9 @@ static int ogate_rawpipe_apply(int with_timing) {
   return 1;
 
 fail_rollback:
-  ogate_sblob_rollback(did_imgh, did_ae, did_timing, did_sapall, did_mvraw,
+  ogate_rawpipe_rollback(did_imgh, did_ae, did_timing, did_sapall, did_mvraw,
                        did_sapio, did_obi, did_shditg, did_cshd);
   return 0;
-}
-
-void ogate_sensor_blob_apply(void *priv, int delta) {
-  char b[200];
-  uint32_t cmos, dig;
-  int i;
-
-  (void)priv;
-  (void)delta;
-  if (og_sblob_applied) {
-    NotifyBox(2500, "OG: sensor 3:2 blob already patched");
-    return;
-  }
-  if (RECORDING) {
-    og_sblob_pending = 0;
-    ogate_log("sblob: refused while RECORDING\n");
-    NotifyBox(3000, "OG: Stop recording first");
-    return;
-  }
-  if (!ogate_safe_point()) {
-    og_sblob_pending = 1;
-    ogate_log("sblob: deferred until safe point (press MENU or Photo mode)\n");
-    NotifyBox(4000, "OG: Press Canon MENU or Photo mode to apply Sensor 3:2");
-    return;
-  }
-  og_sblob_pending = 0;
-  ogate_mode_line();
-
-  cmos = *(volatile uint32_t *)(uintptr_t)OG_R8_CMOS_PTR;
-  dig = *(volatile uint32_t *)(uintptr_t)OG_R8_DIGIC_PTR;
-  if (!ogate_ram_ptr_ok(cmos) || !ogate_ram_ptr_ok(dig)) {
-    snprintf(b, sizeof(b), "sblob: bad ptrs cmos=0x%08X dig=0x%08X\n",
-             (unsigned)cmos, (unsigned)dig);
-    ogate_log(b);
-    NotifyBox(3500, "OG sblob: bad ptrs");
-    return;
-  }
-
-  /* Verify ALL 7 DIGIC cells + 9 CMOS cells match stock before writing
-   * anything. */
-  uint32_t dig_new[7];
-  for (i = 0; i < 7; i++) {
-    uint32_t r =
-        *(volatile uint32_t *)(uintptr_t)(dig + og_r8_digic_cells[i].off);
-    uint32_t v =
-        *(volatile uint32_t *)(uintptr_t)(dig + og_r8_digic_cells[i].off + 4u);
-    if (og_r8_digic_cells[i].reg == 0xD2413064u) {
-      if (r != 0xD2413064u || (v != 0x0000041Bu && v != 0x0000048Du)) {
-        snprintf(
-            b, sizeof(b),
-            "sblob: DIGIC[%d] mismatch @+0x%04X got reg=0x%08X val=0x%08X\n", i,
-            (unsigned)og_r8_digic_cells[i].off, (unsigned)r, (unsigned)v);
-        ogate_log(b);
-        NotifyBox(3500, "OG sblob: DIGIC[%d] mismatch", i);
-        return;
-      }
-      dig_new[i] = v + 0x9Cu; /* +156 quads: 0x041B -> 0x04B7 (row 6), 0x048D
-                                 -> 0x0529 (row 13) */
-    } else {
-      if (r != og_r8_digic_cells[i].reg || v != og_r8_digic_cells[i].stock) {
-        snprintf(
-            b, sizeof(b),
-            "sblob: DIGIC[%d] mismatch @+0x%04X got reg=0x%08X val=0x%08X\n", i,
-            (unsigned)og_r8_digic_cells[i].off, (unsigned)r, (unsigned)v);
-        ogate_log(b);
-        NotifyBox(3500, "OG sblob: DIGIC[%d] mismatch", i);
-        return;
-      }
-      dig_new[i] = og_r8_digic_cells[i].val;
-    }
-    og_sblob_digic_orig[i] = v;
-  }
-  for (i = 0; i < 9; i++) {
-    uint32_t cv =
-        *(volatile uint32_t *)(uintptr_t)(cmos + og_r8_cmos_cells[i].off);
-    if (cv != og_r8_cmos_cells[i].stock) {
-      snprintf(b, sizeof(b), "sblob: CMOS[%d] +0x%04X mismatch got 0x%08X\n", i,
-               (unsigned)og_r8_cmos_cells[i].off, (unsigned)cv);
-      ogate_log(b);
-      NotifyBox(3500, "OG sblob: CMOS[%d] mismatch", i);
-      return;
-    }
-  }
-
-  if (!ogate_rawpipe_apply(1))
-    return;
-
-  for (i = 0; i < 7; i++) {
-    uint32_t da = dig + og_r8_digic_cells[i].off + 4u;
-    *(volatile uint32_t *)(uintptr_t)da = dig_new[i];
-    ogate_clean_ram_u32(da);
-  }
-  for (i = 0; i < 9; i++) {
-    uint32_t ca = cmos + og_r8_cmos_cells[i].off;
-    *(volatile uint32_t *)(uintptr_t)ca = og_r8_cmos_cells[i].val;
-    ogate_clean_ram_u32(ca);
-  }
-
-  og_sblob_cmos = cmos;
-  og_sblob_digic = dig;
-  og_sblob_applied = 1;
-  og_inh = 1;
-  ogate_scaler_upgrade_inh();
-  ogate_arm_mode_snapshot();
-  snprintf(b, sizeof(b),
-           "sblob apply OK: cmos=0x%08X dig=0x%08X (7 DIGIC [0x%03X] + 9 CMOS "
-           "-> 4120, rawpipe ON)\n",
-           (unsigned)cmos, (unsigned)dig, (unsigned)dig_new[3]);
-  ogate_log(b);
-  NotifyBox(4000, "OG Sensor 3:2 + RAW Pipe ON");
 }
 
 static const struct og_ae_cell og_r8_ae_cells[14] = {
@@ -664,7 +495,6 @@ static void ogate_ae_grid_apply(void *priv, int delta) {
  *       T6=12192 us (12.19 ms + 17.5 ms PostDev = 29.69 ms < 33.35 ms).
  *     - fps3/4 (25p/24p): copy Canon factory row 12 (Photo 3:2 LV, Slot #0)
  *       timing: T0=2706/2822, T2=2068, T3=169, T4=798, T6=18281 us (proven).
- * legacy sblob (slot_mode=2): T2=1330 lines, T6=13400 us for row 13.
  */
 static const struct og_ae_cell og_r8_timing_slot0_cells[10] = {
     {0xE138D180u, 0x08CF0000u,
@@ -683,25 +513,6 @@ static const struct og_ae_cell og_r8_timing_slot0_cells[10] = {
                                                 12192 us (Canon row 11 fps2) */
     {0xE138DF1Cu, 0x2DA62DA6u, 0x47694769u}, /* T6 RO_US  fps3/4 (25/24p): 11686
                                                 -> 18281 us (proven row 12) */
-};
-
-static const struct og_ae_cell og_r8_timing_cells[4] = {
-    {0xE138D608u, 0x04960000u, 0x05320000u}, /* T2 col13 fps2: 1174 -> 1330 */
-    {0xE138D60Cu, 0x04960496u, 0x05320532u}, /* T2 col13 fps3/4: 1174 -> 1330 */
-    {0xE138DF18u, 0x2DA60000u,
-     0x34580000u}, /* T6 col13 fps2: 11686 -> 13400 us */
-    {0xE138DF1Cu, 0x2DA62DA6u,
-     0x34583458u}, /* T6 col13 fps3/4: 11686 -> 13400 us */
-};
-
-static struct og_ae_cell og_r8_hfr_col6_cells[2] = {
-    /* NATIVE row 6 + slot 6 + sblob (4120 rows = 1207 HD = 12.78ms!) with TRUE
-       stride-34 row 6 addresses: */
-    {0xE138D518u, 0x04240424u,
-     0x04D80460u}, /* row6 T2 60p/50p: 1060 -> 1120(<1128) / 1240(>1207 &
-                      <1351!) */
-    {0xE138DE28u, 0x2A5B2A5Bu, 0x32C832C8u}, /* row6 T6 60p/50p: 10843 -> 13000
-                                                us (13.0ms < 16.67ms & 20ms!) */
 };
 
 /* Row 6 -> factory slot 0 (6192x4120, readout >= 1199 HD; Canon row 11 uses
@@ -732,99 +543,44 @@ int og_timing_np;
 
 static void ogate_timing_apply(void *priv, int delta) {
   char b[160];
-  int n, rc, rc_res = 0;
-  const struct og_ae_cell *cells;
+  int rc, rc_res = 0;
 
   (void)priv;
   (void)delta;
   if (og_timing_applied)
     return;
-  if (ogate_want_sblob()) {
-    cells = og_r8_timing_cells;
-    n = 4;
-  } else {
-    cells = og_r8_timing_slot0_cells;
-    n = 10;
-  }
-  rc = ogate_apply_cells(cells, n, "ogate timing T0..T6", og_timing_paddrs,
-                         &og_timing_np, &rc_res, 0);
+  rc = ogate_apply_cells(og_r8_timing_slot0_cells, 10, "ogate timing T0..T6",
+                         og_timing_paddrs, &og_timing_np, &rc_res, 0);
   snprintf(b, sizeof(b),
-           "timing apply n=%d (%d slots) rc_res=%d rc=%d t2_30=0x%08X "
+           "timing apply n=10 (%d slots) rc_res=%d rc=%d t2_30=0x%08X "
            "t2=0x%08X t4=0x%08X t6_30=0x%08X t6=0x%08X\n",
-           n, og_timing_np, rc_res, rc,
+           og_timing_np, rc_res, rc,
            (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D608u,
            (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D60Cu,
            (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DA94u,
            (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DF18u,
            (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DF1Cu);
   ogate_log(b);
-  if (rc == E_PATCH_OK) {
-    if (og_allow_hfr) {
-      int hfr_n = 0, hfr_res = 0;
-      if (!ogate_want_sblob()) {
-        int hrc = ogate_apply_cells(
-            og_r8_hfr_slot0_cells, 5, "ogate row6 slot0 50/60p timing",
-            &og_timing_paddrs[og_timing_np], &hfr_n, &hfr_res, 0);
-        if (hrc == E_PATCH_OK)
-          og_timing_np += hfr_n;
-        snprintf(b, sizeof(b),
-                 "timing: row6->slot0 50/60p rc=%d(res=%d,n=%d) t0=0x%08X "
-                 "t2=0x%08X t4=0x%08X t6=0x%08X\n",
-                 hrc, hfr_res, hfr_n,
-                 (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D090u,
-                 (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D518u,
-                 (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D9A0u,
-                 (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DE28u);
-        ogate_log(b);
-      } else {
-        /* Optional 4K60 timing experiment (sblob path). Rules, so a bad cfg
-         * cannot brick the body (review OG1/OG2/OG3/OG6):
-         *   - both values must be given, otherwise nothing is overridden;
-         *   - T2 must stay below the 60p VTOTAL ceiling (1128): above that the
-         *     sensor would be asked for more rows than T0 allows;
-         *   - T6 must fit inside a 60p frame with blanking left (<=15000 us);
-         *   - the pair must keep >= 10.5 us per row, i.e. not faster than the
-         *     native row6 line rate (otherwise it is the high-risk H3 hack).
-         * The stock table is copied into a local so .val is never left
-         * modified for the next apply/revert. */
-        struct og_ae_cell hfr_cells[2];
-        memcpy(hfr_cells, og_r8_hfr_col6_cells, sizeof(hfr_cells));
-        if (og_hfr60_t2 || og_hfr60_t6) {
-          int ok =
-              (og_hfr60_t2 >= 512 && og_hfr60_t2 <= 1128 &&
-               og_hfr60_t6 >= 6000 && og_hfr60_t6 <= 15000 &&
-               (uint32_t)og_hfr60_t6 * 10u >= (uint32_t)og_hfr60_t2 * 105u);
-          char b2[128];
-          if (!ok) {
-            snprintf(b2, sizeof(b2),
-                     "hfr60 override REJECTED: T2=%d (max 1128) T6=%d "
-                     "(6000..15000, >=10.5us/row)\n",
-                     (int)og_hfr60_t2, (int)og_hfr60_t6);
-          } else {
-            hfr_cells[0].val =
-                (hfr_cells[0].val & 0xFFFF0000u) | (uint32_t)og_hfr60_t2;
-            hfr_cells[1].val =
-                (hfr_cells[1].val & 0xFFFF0000u) | (uint32_t)og_hfr60_t6;
-            snprintf(b2, sizeof(b2),
-                     "hfr60 override: T2=%d T6=%d us (%.2f us/row)\n",
-                     (int)og_hfr60_t2, (int)og_hfr60_t6,
-                     (double)og_hfr60_t6 / (double)og_hfr60_t2);
-          }
-          ogate_log(b2);
-        }
-        int hrc = ogate_apply_cells(
-            hfr_cells, 2, "ogate row6 slot6 sblob 50/60p timing",
-            &og_timing_paddrs[og_timing_np], &hfr_n, &hfr_res, 0);
-        if (hrc == E_PATCH_OK)
-          og_timing_np += hfr_n;
-        snprintf(b, sizeof(b),
-                 "timing: col6->slot0 50/60p rc=%d(res=%d,n=%d)\n", hrc,
-                 hfr_res, hfr_n);
-        ogate_log(b);
-      }
-    }
-    og_timing_applied = 1;
+  if (rc != E_PATCH_OK)
+    return;
+  if (og_allow_hfr) {
+    int hfr_n = 0, hfr_res = 0;
+    int hrc = ogate_apply_cells(
+        og_r8_hfr_slot0_cells, 5, "ogate row6 slot0 50/60p timing",
+        &og_timing_paddrs[og_timing_np], &hfr_n, &hfr_res, 0);
+    if (hrc == E_PATCH_OK)
+      og_timing_np += hfr_n;
+    snprintf(b, sizeof(b),
+             "timing: row6->slot0 50/60p rc=%d(res=%d,n=%d) t0=0x%08X "
+             "t2=0x%08X t4=0x%08X t6=0x%08X\n",
+             hrc, hfr_res, hfr_n,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D090u,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D518u,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D9A0u,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DE28u);
+    ogate_log(b);
   }
+  og_timing_applied = 1;
 }
 
 /* Patch #17 (Dot 1 — R6 #4 SAP input + #5 SAP Stages 1/2/6/8 + HIVSHD):
@@ -1160,7 +916,7 @@ static void ogate_cshd_apply(void *priv, int delta) {
     og_cshd_applied = 1;
 }
 
-static void ogate_sblob_rollback(int did_imgh, int did_ae, int did_timing,
+static void ogate_rawpipe_rollback(int did_imgh, int did_ae, int did_timing,
                                  int did_sapall, int did_mvraw, int did_sapio,
                                  int did_obi, int did_shditg, int did_cshd) {
   if (did_cshd) {

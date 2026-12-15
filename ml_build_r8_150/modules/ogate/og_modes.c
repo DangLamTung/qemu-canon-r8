@@ -3,7 +3,6 @@
 #include "ogate.h"
 
 static void ogate_auto_cycle_lv(void);
-static void ogate_finish_deferred_revert(void);
 static void ogate_apply_height(uint32_t th);
 static void ogate_apply_preset(int idx);
 int og_pbidx_applied;
@@ -24,8 +23,6 @@ int og_devpath_applied;
 
 int og_orcactrl_applied;
 
-int og_sblob_applied;
-
 int og_canvas_applied;
 
 int og_postdev_applied;
@@ -38,9 +35,6 @@ int og_allow_hfr;
 
 int og_hfr_10bit;
 
-/* preset riêng cho 10-bit 4K50: dùng M1 106.25 MiB */
-static int og_force_sblob;
-
 static int og_armed_crop;
 
 static int og_armed_res;
@@ -50,10 +44,6 @@ static int og_armed_fps;
 volatile int og_mode_changed;
 
 int og_applied_th;
-
-int ogate_want_sblob(void) {
-  return (og_slot_mode == 2 || og_force_sblob);
-}
 
 void ogate_arm_mode_snapshot(void) {
   og_armed_crop = video_mode_crop;
@@ -81,11 +71,6 @@ static void ogate_finish_deferred_revert(void) {
     og_mnav_applied = 0;
     ogate_log("revert mnav done\n");
   }
-  if (og_sblob_applied) {
-    ogate_restore_blobs_ram();
-    og_sblob_applied = 0;
-    ogate_log("revert sblob done\n");
-  }
   og_defer_revert = 0;
 }
 
@@ -99,13 +84,13 @@ void ogate_revert_impl(int force_ram) {
       !og_enccls_applied && !og_imgh_applied && !og_senwin_applied &&
       !og_lvl_applied && !og_scaler_applied && !og_encsz_applied &&
       !og_live_applied && !og_enclive_applied && !og_orcap_applied &&
-      !og_devpath_applied && !og_orcactrl_applied && !og_sblob_applied &&
+      !og_devpath_applied && !og_orcactrl_applied &&
       !og_ae_applied && !og_postdev_applied && !og_encpool_applied &&
       !og_canvas_applied && !og_timing_applied && !og_sapall_applied &&
       !og_hivtbl_applied && !og_mvraw_applied && !og_sapio_applied &&
       !og_obi_applied && !og_shditg_applied && !og_cshd_applied &&
       !og_mnav_applied && !og_slot_applied && !og_slot_pending &&
-      !og_live_armed && !og_sblob_pending && !og_apply_pending &&
+      !og_live_armed && !og_apply_pending &&
       !og_defer_revert && !og_orcadisp_applied) {
     NotifyBox(2500, "OG: nothing applied");
     return;
@@ -113,7 +98,6 @@ void ogate_revert_impl(int force_ram) {
 
   /* Disarm pending apply & 1 Hz / REC re-patch FIRST so CBRs cannot
    * re-dirty RAM mid-revert. */
-  og_sblob_pending = 0;
   og_slot_pending = 0;
   og_apply_pending = 0;
   og_live_armed = 0;
@@ -121,9 +105,8 @@ void ogate_revert_impl(int force_ram) {
   og_mode_changed = 0;
   og_allow_hfr = 0;
   og_hfr_10bit = 0;
-  og_force_sblob = 0;
 
-  if (!force_ram && (og_sblob_applied || og_mnav_applied) &&
+  if (!force_ram && og_mnav_applied &&
       !ogate_safe_point()) {
     og_defer_revert = 1;
     og_auto_return_lv = 1;
@@ -311,16 +294,13 @@ void ogate_revert_impl(int force_ram) {
     ok++;
   }
 
-  if (og_mnav_applied || og_sblob_applied) {
+  if (og_mnav_applied) {
     if (force_ram || ogate_safe_point()) {
-      if (og_mnav_applied)
-        ok++;
-      if (og_sblob_applied)
-        ok++;
+      ok++;
       ogate_finish_deferred_revert();
     } else {
       og_defer_revert = 1;
-      ogate_log("revert mnav/sblob deferred until safe point\n");
+      ogate_log("revert mnav deferred until safe point\n");
     }
   }
 
@@ -440,12 +420,10 @@ static const int og_video_ar_heights[5] = {2560, 2024, 1920, 1608, 1424};
  * run the full enable. ogate_revert() clears og_allow_hfr on purpose (a
  * plain revert must return to 24-30p), so the HFR guard the caller set is
  * saved and restored around the revert - otherwise enable_all() silently
- * takes the slot0 branch and records at
- * <= 30 fps while the log claims sblob/row6 (review HIGH #1). */
+ * takes the 24-30p timing and records at <= 30 fps. */
 static void ogate_apply_height(uint32_t th) {
   int keep_hfr = og_allow_hfr;
   int keep_hfr10 = og_hfr_10bit;
-  int keep_sblob = og_force_sblob;
 
   og_th = th;
   if (og_encsz_applied || og_orcactrl_applied || og_scaler_applied ||
@@ -459,7 +437,6 @@ static void ogate_apply_height(uint32_t th) {
   }
   og_allow_hfr = keep_hfr;
   og_hfr_10bit = keep_hfr10;
-  og_force_sblob = keep_sblob;
   ogate_enable_all(0, 0);
   og_applied_th = og_th;
 }
@@ -498,39 +475,19 @@ void ogate_apply_dci_video(void *priv, int delta) {
 void ogate_apply_og32_video(void *priv, int delta) {
   (void)priv;
   (void)delta;
-  if (og_sblob_applied) {
-    NotifyBox(3000, "OG: Disable / Revert first");
-    return;
-  }
   og_allow_hfr = 0;
   og_hfr_10bit = 0;
-  og_force_sblob = 0;
   ogate_log("preset: Open Gate 8/10-bit (24/25/30p)\n");
-  ogate_apply_preset(0);
-}
-
-void ogate_apply_og32_30p(void *priv, int delta) {
-  (void)priv;
-  (void)delta;
-  if (og_slot_applied) {
-    NotifyBox(3000, "OG: Disable / Revert first");
-    return;
-  }
-  og_allow_hfr = 0;
-  og_hfr_10bit = 0;
-  og_force_sblob = 1;
-  ogate_log("preset: Open Gate slot6 sblob exp (T2=1330/T6=13400us)\n");
   ogate_apply_preset(0);
 }
 
 void ogate_apply_og32_hfr(void *priv, int delta) {
   (void)priv;
   (void)delta;
-  if (og_sblob_applied || (og_slot_applied && !og_allow_hfr)) {
+  if (og_slot_applied && !og_allow_hfr) {
     NotifyBox(3000, "OG: Disable / Revert first");
     return;
   }
-  og_force_sblob = 0;
   og_allow_hfr = 1;
   if (og_lvl < 61)
     og_lvl = 61;
@@ -543,11 +500,10 @@ void ogate_apply_og32_hfr(void *priv, int delta) {
 void ogate_apply_og32_hfr10(void *priv, int delta) {
   (void)priv;
   (void)delta;
-  if (og_sblob_applied || (og_slot_applied && !og_allow_hfr)) {
+  if (og_slot_applied && !og_allow_hfr) {
     NotifyBox(3000, "OG: Disable / Revert first");
     return;
   }
-  og_force_sblob = 0;
   og_allow_hfr = 1;
   og_hfr_10bit = 1;
   if (og_lvl < 61)
@@ -629,7 +585,7 @@ void ogate_enable_all(void *priv, int delta) {
   }
   og_apply_pending = 0;
   ogate_log("enable-all: start\n");
-  ogate_pre_reserve_mmu(og_th > 2160, ogate_want_sblob());
+  ogate_pre_reserve_mmu(og_th > 2160);
   if (!og_pbidx_applied)
     ogate_sizeindex_apply(0, 0);
   if (!og_enccls_applied)
@@ -660,13 +616,8 @@ void ogate_enable_all(void *priv, int delta) {
     ogate_canvas_apply(0, 0);
   if (og_lvl >= 51 && !og_lvl_applied && !og_encpool_applied)
     ogate_enclevel_apply(0, 0);
-  {
-    int want_sblob = ogate_want_sblob();
-    if (og_th > 2160 && want_sblob && !og_sblob_applied)
-      ogate_sensor_blob_apply(0, 0);
-    if (og_th > 2160 && !want_sblob && !og_slot_applied)
-      ogate_slot0_apply(0, 0);
-  }
+  if (og_th > 2160 && !og_slot_applied)
+    ogate_slot0_apply(0, 0);
   og_applied_th = og_th;
   ogate_arm_mode_snapshot();
   ogate_verify(0, 0);
@@ -675,11 +626,11 @@ void ogate_enable_all(void *priv, int delta) {
     ogate_dm_arm();
 #endif
   if (og_th > 2160) {
-    if ((og_sblob_applied || og_slot_applied) && og_imgh_applied &&
+    if (og_slot_applied && og_imgh_applied &&
         og_scaler_applied && og_devpath_applied && og_postdev_applied &&
         og_encpool_applied)
       NotifyBox(4000, "Open Gate 3:2 ON: 3840x%d", og_th);
-    else if (!og_sblob_pending && !og_slot_pending)
+    else if (!og_slot_pending)
       NotifyBox(3500, "Open Gate partial - check OGATE.LOG");
   } else {
     if (og_pbidx_applied && og_enccls_applied && og_postdev_applied &&
@@ -729,13 +680,6 @@ void ogate_run_boot_hooks(void) {
     ogate_table_report(0, 0);
     ogate_revert(0, 0);
     ogate_log("all: end\n");
-  }
-  if (FIO_GetFileSize("ML/SETTINGS/OGATE_SBLOB.RUN", &sz) == 0) {
-    ogate_sensor_blob_apply(0, 0);
-    ogate_verify(0, 0);
-    ogate_revert(0, 0);
-    ogate_verify(0, 0);
-    ogate_log("sblob-run: done\n");
   }
   if (FIO_GetFileSize("ML/SETTINGS/OGATE_ORCAP.RUN", &sz) == 0) {
     ogate_orcaparam_apply(0, 0);

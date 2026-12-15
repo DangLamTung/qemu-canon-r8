@@ -287,26 +287,6 @@
   0x6F07F5B1u /* cmp.w r1, #2160                              */
 #define OG_ORCADISP_2_OLD                                                      \
   0xD1036F07u /* u32 @0xE09E8154 = [..154]=6F07 [..156]=D103  */
-/* Patch #13 (V4.0, R6 OG_BLOB_PTRS 1:1 port — surgical Slot #7 3496 -> 4120):
- * Proven by objdump of ImageSequence::ImageSequenceParam.c @ 0xE0B73512,
- * real R8 hardware blobs (OG_CMOS_HW.BIN / OG_DIGIC_HW.BIN), and CRASH32.LOG:
- *   *(0x00009384) = LIVE CMOS BLOB POINTER  (real R8: 0x42EE2944)
- *   *(0x00009388) = LIVE DIGIC BLOB POINTER (real R8: 0x42EEC15C)
- *
- * Exact R6 formula (+624 rows = +156 quads of 4 rows):
- *   - 5 DIGIC window regs (0xD2412B04/0C/10, 0xD2412594/A4): 0x0DA7 -> 0x1017
- *   - BOTH DIGIC readout HD-1 copies (0xD2413064 @ +0x3EC4 & +0x4B4C):
- *       0x041B (1051) + 156 = 0x04B7 (1207)  (exact R6 formula: +delta_quads!)
- *   - 1 CMOS ModeInit row-count word (+0x43B0):
- *       0x03690001 (873) -> 0x04050001 (1029, +156 quads = 4120 rows)
- *   - Leaves ALL Movie/DAF/INT-10h registers of Slot #7 100% untouched
- * (avoiding Prima::SensorDriverState.c:2858 INT-10h assert seen when cloning
- * Slot #1). Zero MAX_PATCHES slots (RAM write). Full stock verification + clean
- * revert. */
-#define OG_R8_CMOS_PTR 0x00009384u
-#define OG_R8_DIGIC_PTR 0x00009388u
-#define OG_R8_CMOS_ROWS_OLD 0x03690001u
-#define OG_R8_CMOS_ROWS_NEW 0x04050001u
 /* Prima::OrbitParam.c (SAP Orbit stage) reads its register-write blob from
  * live RAM .data at 0x00022674 (copied from ROM 0xE2336F0C, delta 0xE2314898).
  * Entry 1 (row 6 / row 13, 0x0002269C) clips SAP to 3496 rows via

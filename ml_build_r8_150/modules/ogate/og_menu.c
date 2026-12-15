@@ -51,16 +51,6 @@ CONFIG_INT("ogate.lvfull", og_lvfull, 1);
  * Both are plain cfg values so one card cycle can tell which one is wrong. */
 CONFIG_INT("ogate.shd_off", og_shd_off, 0);
 
-/* 4K60 "taller than 16:9" experiment (row6/HFR readout).
- * The 60p half-word of T2 (rows) and T6 (readout us) can be overridden so one
- * card cycle can try how many rows still fit in a 16.667 ms frame:
- *   T2=1400, T6=14320  -> 10.2 us/row, i.e. the native row6 line rate, +25 %
- * rows T2=1600, T6=16370  -> same rate, +43 % rows (about the 60p ceiling) 0 =
- * keep the stock ogate values (T2 1120 / T6 13000). */
-CONFIG_INT("ogate.hfr60_t2", og_hfr60_t2, 0);
-
-CONFIG_INT("ogate.hfr60_t6", og_hfr60_t6, 0);
-
 CONFIG_INT("ogate.shd_h", og_shd_h, 4020);
 
 /* Optional H.264 level bump (patch #6, experimental, default OFF).
@@ -72,9 +62,8 @@ CONFIG_INT("ogate.lvl", og_lvl, 0);
 
 /* Direction A (R6 OG_LVCAP style): how 4K 24/25/30p (row 13) gets its 3:2
  * readout. 0 = remap 0xE1393CD0 row13 slot 6->0 + daf_mode 4->2 without timing
- * bump 1 = same + timing T0/T4 bump (required default: slot 0 + daf_mode=2 sets
- *       D2413064 = 1235 > stock T_2 = 1174, so T_2/T_5 = 1330/12840 is
- * mandatory) 2 = legacy: edit Slot #6 CMOS/DIGIC RAM blobs (sblob) */
+ * bump 1 = same + timing T0..T6 bump (default and required: slot 0 + daf_mode=2
+ * sets D2413064 = 1235 > stock T_2 = 1174). */
 CONFIG_INT("ogate.slot_mode", og_slot_mode, 1);
 
 /* Optional ORCA Cumulo DISP height gate (analysis/ORCA_HEIGHT_R8.md).
@@ -119,8 +108,6 @@ void ogate_report(void *priv, int delta) {
 }
 
 int og_mnav_applied;
-
-volatile int og_sblob_pending;
 
 volatile int og_slot_pending;
 
@@ -181,8 +168,6 @@ static unsigned int ogate_repatch_cbr(unsigned int ctx) {
     }
     return 0;
   }
-  if (og_sblob_pending && ogate_safe_point())
-    ogate_sensor_blob_apply(0, 0);
   if (og_slot_pending && ogate_safe_point())
     ogate_slot0_apply(0, 0);
   if (og_defer_revert && og_safe_ticks >= 2) {
@@ -276,8 +261,7 @@ static struct menu_entry ogate_top_menu[] = {
                 {
                     .name = "Options",
                     .select = menu_open_submenu,
-                    .help = "Look/aspect toggles and the experimental "
-                            "variants.",
+                    .help = "Live View and Orca options, widescreen presets.",
                     .children =
                         (struct menu_entry[]){
                             {
@@ -299,22 +283,6 @@ static struct menu_entry ogate_top_menu[] = {
                                 .help = "Route >2160p via Cumulo DISP gate "
                                         "instead of MEMNAVI. Set before "
                                         "enabling OG.",
-                            },
-                            {
-                                .name = "Experimental",
-                                .select = menu_open_submenu,
-                                .help = "Untested variants. Use only to "
-                                        "collect logs.",
-                                .children =
-                                    (struct menu_entry[]){
-                                        {
-                                            .name = "slot6 sblob (exp)",
-                                            .select = ogate_apply_og32_30p,
-                                            .help = "Old sblob path; 24-30p "
-                                                    "now uses slot0 row11.",
-                                        },
-                                        MENU_EOL,
-                                    },
                             },
                             {
                                 .name = "Widescreen presets",
@@ -448,12 +416,12 @@ static unsigned int ogate_deinit(void) {
       og_imgh_applied || og_senwin_applied || og_lvl_applied ||
       og_scaler_applied || og_encsz_applied || og_live_applied ||
       og_enclive_applied || og_orcap_applied || og_devpath_applied ||
-      og_orcactrl_applied || og_sblob_applied || og_ae_applied ||
+      og_orcactrl_applied || og_ae_applied ||
       og_postdev_applied || og_encpool_applied || og_canvas_applied ||
       og_timing_applied || og_sapall_applied || og_hivtbl_applied ||
       og_mvraw_applied || og_sapio_applied || og_obi_applied ||
       og_shditg_applied || og_cshd_applied || og_mnav_applied ||
-      og_live_armed || og_sblob_pending || og_slot_pending || og_slot_applied ||
+      og_live_armed || og_slot_pending || og_slot_applied ||
       og_apply_pending || og_defer_revert || og_orcadisp_applied) {
     ogate_revert_impl(1);
   }
@@ -485,8 +453,6 @@ MODULE_CONFIG(og_lvfull)
 MODULE_CONFIG(og_slot_mode)
 MODULE_CONFIG(og_shd_off)
 MODULE_CONFIG(og_shd_h)
-MODULE_CONFIG(og_hfr60_t2)
-MODULE_CONFIG(og_hfr60_t6)
 MODULE_CONFIG(og_orca_disp)
 #if OGATE_DIAG
 MODULE_CONFIG(og_dmlog)

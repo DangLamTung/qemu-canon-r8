@@ -327,7 +327,7 @@ int ogate_popcount32(uint32_t v) {
  * 4-page blocks (~2.2 MB total) instead of ~20 separate 1-page calls
  * (~3.4 MB due to 64 kB alignment padding per call, which caused
  * System::Memory.c:278 [MEM] NG AllocateMemory on 4K 50p). */
-void ogate_pre_reserve_mmu(int want_og, int want_sblob) {
+void ogate_pre_reserve_mmu(int want_og) {
   static const uint32_t base_pages[8] = {
       0xE0B195DCu, /* pbidx */
       0xE05ADABCu, /* encsize + encpool B1/B2/P11 */
@@ -371,10 +371,8 @@ void ogate_pre_reserve_mmu(int want_og, int want_sblob) {
   if (want_og) {
     for (i = 0; i < 14; i++)
       p[n++].addr = (uint8_t *)(uintptr_t)og_pages[i];
-    if (!want_sblob) {
-      for (i = 0; i < 3; i++)
-        p[n++].addr = (uint8_t *)(uintptr_t)slot0_pages[i];
-    }
+    for (i = 0; i < 3; i++)
+      p[n++].addr = (uint8_t *)(uintptr_t)slot0_pages[i];
     if (og_orca_disp)
       p[n++].addr = (uint8_t *)(uintptr_t)0xE09E7A88u;
   } else if (og_lvl >= 51) {
