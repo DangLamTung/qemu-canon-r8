@@ -30,6 +30,27 @@ static const struct og_ae_cell og_r8_enc_r2_cells[1] = {
      0xF8C42105u}, /* R2 MovRecState: enc ring 7 -> 5 (matches R1) */
 };
 
+/* 6K experiment (og_tw == OG_6K_W, 24-30p only). Sizes are the 4K ogate layout
+ * scaled by 5952/3840 = 1.55; INFERRED, not measured. Per frame 5952 x 2560 x
+ * 1.6 B = 23.25 MiB (3840 x 2560 is 15.00 MiB). */
+static const struct og_ae_cell og_r8_enc_m23_6k_cells[3] = {
+    {OG6K_M2_HW1, OG6K_M2_HW1_OLD, 0xF04F68C8u}, /* M2 mov.w r8 hw1: i=1 -> 0 */
+    {0xE0902C80u, 0xF8DF082Au, 0xF8DF78B0u},     /* M2 CME: 0xAA0000 -> 0x1600000 (22 MiB) */
+    {0xE0902C88u, 0x280209B4u, 0x280209D8u},     /* M3 redimg: as 4K, 6.75 MiB >= 5 x 0.97 */
+};
+
+static const struct og_ae_cell og_r8_enc_ring_6k_cells[4] = {
+    {0xE0902D1Cu, 0x1A16130Eu, 0x2116130Eu}, /* S8 ring TBB idx3 -> 8K slot */
+    {0xE0902D60u, 0xF44F5600u, 0xF44F56BAu}, /* S9 ring width 8192 -> 5952 */
+    {0xE0902D64u, 0xE0075787u, 0xE0076720u}, /* S10 ring height 4320 -> 2560 (>= 2496) */
+    {0xE0902D7Cu, 0x2A072107u, 0x2A072105u}, /* R1 ring depth 7 -> 5 */
+};
+
+static const struct og_ae_cell og_r8_enc_m14_6k_cells[2] = {
+    {0xE09030D4u, 0x05940000u, 0x07800000u}, /* M1: 120 MiB >= 5 x 23.25 MiB */
+    {0xE09030D8u, 0x00015180u, 0x00019000u}, /* M4: as 4K */
+};
+
 /* 50/60p encoder pool: Ring 7 / CME 10 stay stock; M1 (7 x 15 MiB) stays in
  * Heap 5, M2..M4 move to Heap 11, funded by Pool 11. */
 static const struct og_ae_cell og_r8_enc_ring_hfr_cells[3] = {
@@ -222,6 +243,19 @@ void ogate_encpool_apply(void *priv, int delta) {
     const char *desc = grps[i].desc;
     int is_insn = grps[i].is_insn;
 
+    if (og_tw == (int)OG_6K_W && !og_allow_hfr) {
+      if (i == 0) {
+        cells = og_r8_enc_m23_6k_cells;
+        count = 3;
+        desc = "ogate enc 6K M2/M3";
+      } else if (i == 1) {
+        cells = og_r8_enc_ring_6k_cells;
+        desc = "ogate enc 6K ring S8..R1";
+      } else if (i == 5) {
+        cells = og_r8_enc_m14_6k_cells;
+        desc = "ogate enc 6K M1=120M/M4";
+      }
+    }
     if (og_allow_hfr) {
       if (i == 1) {
         cells = og_r8_enc_ring_hfr_cells;
@@ -307,7 +341,8 @@ void ogate_encpool_apply(void *priv, int delta) {
       ogate_log(b);
     }
   }
-  if (og_hfr_10bit) {
+  /* 6K: M1 120 + M2 22 MiB do not fit the 106.58 MiB kind-0 heap 5. */
+  if (og_hfr_10bit || og_tw == (int)OG_6K_W) {
     rc = ogate_apply_cells(og_r8_enc_suitea80_hfr10_cells, 1,
                            "ogate enc HFR10 SuiteA 0x80 (heap5 166M)",
                            &og_encpool_paddrs[og_encpool_np], &sub_n, &rc_res, 1);

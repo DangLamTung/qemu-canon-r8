@@ -40,7 +40,7 @@ void ogate_revert_impl(int force_ram) {
       !og_obi_applied && !og_shditg_applied && !og_cshd_applied &&
       !og_mnav_applied && !og_slot_applied && !og_slot_pending &&
       !og_live_armed && !og_apply_pending &&
-      !og_defer_revert && !og_orcadisp_applied) {
+      !og_defer_revert && !og_orcadisp_applied && !og_6k_applied) {
     NotifyBox(2500, "OG: nothing applied");
     return;
   }
@@ -67,6 +67,7 @@ void ogate_revert_impl(int force_ram) {
 
   /* Each stage file owns its own revert. The order below is the order the
    * single-file ogate.c used; keep it unless a camera test says otherwise. */
+  ok += ogate_6k_revert();
   ok += ogate_pbidx_revert();
   ok += ogate_enccls_revert();
   ok += ogate_imgh_revert();

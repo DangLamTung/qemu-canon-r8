@@ -47,6 +47,7 @@ static void ogate_apply_height(uint32_t th) {
 static void ogate_apply_preset(int idx) {
   if (idx < 0 || idx > 4)
     idx = 0;
+  og_tw = 3840;
   og_video_ar = idx;
   ogate_apply_height(og_video_ar_heights[idx]);
 }
@@ -113,6 +114,47 @@ void ogate_apply_og32_hfr10(void *priv, int delta) {
     og_lvl = 61;
   ogate_log("preset: Open Gate 50/60p 10-bit (ring7/cme10, SuiteA 0x80 heap5=166M, M2..M4 heap5)\n");
   ogate_apply_preset(0);
+}
+
+/* 6K experiment (og_6k.c). Step 1 only logs. Step 2 is the 4K 24-30p preset plus
+ * the MP4 width lists. Step 3 sets 5952 x 2496. */
+void ogate_apply_6k_video(void *priv, int delta) {
+  (void)priv;
+  (void)delta;
+  if (og_6k_step <= 0) {
+    NotifyBox(3000, "OG 6K: choose a step first");
+    return;
+  }
+  if (og_6k_step == 1) {
+    ogate_6k_probe(0, 0);
+    return;
+  }
+  /* 26 runtime 64 kB MMU pages are used by ogate 4K, the MP4 lists add 2, and the
+   * R8 has 28 (CONFIG_MMU_RUNTIME_PAGES_MAX). Orca DISP would need a 29th. */
+  if (og_orca_disp) {
+    ogate_log("6k: refused - Orca DISP on (MMU page budget)\n");
+    NotifyBox(4000, "OG 6K: set Orca DISP OFF first");
+    return;
+  }
+  if (og_slot_applied && og_allow_hfr) {
+    NotifyBox(3000, "OG: Disable / Revert first");
+    return;
+  }
+  og_allow_hfr = 0;
+  og_hfr_10bit = 0;
+  if (og_6k_step >= 3) {
+    og_tw = (int)OG_6K_W;
+    if (og_lvl < 61)
+      og_lvl = 61;
+    ogate_log("preset: 6K T2 5952x2496 (develop still 3840 wide)\n");
+    ogate_apply_height(OG_6K_H);
+  } else {
+    og_tw = 3840;
+    og_video_ar = 0;
+    ogate_log("preset: 6K T1 = Open Gate 4K 24-30p + MP4 width lists\n");
+    ogate_apply_height(og_video_ar_heights[0]);
+  }
+  ogate_6k_probe(0, 0);
 }
 
 /* 1-click enable: applies the verified Open Gate / Video Aspect groups,
@@ -221,6 +263,8 @@ void ogate_enable_all(void *priv, int delta) {
     ogate_enclevel_apply(0, 0);
   if (og_th > 2160 && !og_slot_applied)
     ogate_slot0_apply(0, 0);
+  if (og_th > 2160 && og_6k_step >= 2 && !og_6k_applied)
+    ogate_6k_apply();
   og_applied_th = og_th;
   ogate_arm_mode_snapshot();
   ogate_verify(0, 0);
@@ -232,7 +276,7 @@ void ogate_enable_all(void *priv, int delta) {
     if (og_slot_applied && og_imgh_applied &&
         og_scaler_applied && og_devpath_applied && og_postdev_applied &&
         og_encpool_applied)
-      NotifyBox(4000, "Open Gate 3:2 ON: 3840x%d", og_th);
+      NotifyBox(4000, "Open Gate 3:2 ON: %dx%d", og_tw, og_th);
     else if (!og_slot_pending)
       NotifyBox(3500, "Open Gate partial - check OGATE.LOG");
   } else {

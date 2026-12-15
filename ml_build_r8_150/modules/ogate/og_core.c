@@ -155,6 +155,21 @@ uint32_t ogate_encode_cmp_r1_imm(uint32_t v) {
   return 0u; /* not encodable */
 }
 
+/* Thumb-2 modified immediate: returns imm12 (i:imm3:imm8) for v, or 0xFFFFFFFF
+ * if v has no rotated form. Only the rotated forms (rot 8..31) are searched;
+ * every width/size ogate writes is one of them. */
+uint32_t ogate_modimm12(uint32_t v) {
+  uint32_t rot, m;
+  for (rot = 8u; rot < 32u; rot++) {
+    for (m = 0; m < 128u; m++) {
+      uint32_t imm8 = 0x80u | m;
+      if (((imm8 >> rot) | (imm8 << (32u - rot))) == v)
+        return (rot << 7) | m;
+    }
+  }
+  return 0xFFFFFFFFu;
+}
+
 int ogate_ram_ptr_ok(uint32_t v) {
   uint32_t p = v & ~0x40000000u;
   return p >= 0x00010000u && p < 0x20000000u;
@@ -369,6 +384,10 @@ void ogate_pre_reserve_mmu(int want_og) {
       p[n++].addr = (uint8_t *)(uintptr_t)slot0_pages[i];
     if (og_orca_disp)
       p[n++].addr = (uint8_t *)(uintptr_t)0xE09E7A88u;
+    if (og_6k_step >= 2) { /* 6K MP4 writer/sender width lists (og_6k.c) */
+      p[n++].addr = (uint8_t *)(uintptr_t)OG6K_MP4W_W;
+      p[n++].addr = (uint8_t *)(uintptr_t)OG6K_MP4S_W;
+    }
   } else if (og_lvl >= 51) {
     p[n++].addr = (uint8_t *)(uintptr_t)0xE222996Cu;
   }

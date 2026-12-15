@@ -197,7 +197,7 @@ static MENU_UPDATE_FUNC(ogate_status_upd) {
   else if (og_defer_revert)
     MENU_SET_VALUE("REVERT -> press MENU");
   else if (og_encsz_applied && (og_scaler_applied || og_postdev_applied))
-    MENU_SET_VALUE("ON (%dx%d%s)", 3840, og_th, og_lvl_applied ? " L6.1" : "");
+    MENU_SET_VALUE("ON (%dx%d%s)", og_tw, og_th, og_lvl_applied ? " L6.1" : "");
   else if (n > 0)
     MENU_SET_VALUE("PARTIAL (%d/6)", n);
   else
@@ -262,6 +262,34 @@ static struct menu_entry ogate_top_menu[] = {
                                 .help = "Route >2160p via Cumulo DISP gate "
                                         "instead of MEMNAVI. Set before "
                                         "enabling OG.",
+                            },
+                            {
+                                .name = "6K experiment",
+                                .select = menu_open_submenu,
+                                .help = "5952x2496 test ladder (feat/6k-experiment). "
+                                        "Not saved: OFF after reboot.",
+                                .children =
+                                    (struct menu_entry[]){
+                                        {
+                                            .name = "Step",
+                                            .priv = &og_6k_step,
+                                            .min = 0,
+                                            .max = 3,
+                                            .choices = CHOICES("OFF", "T0 probe (log only)",
+                                                               "T1 4K + MP4 lists",
+                                                               "T2 width 5952"),
+                                            .help = "T0 changes nothing. T1 must still "
+                                                    "record 4K. T2 picture is expected "
+                                                    "wrong (develop 3840).",
+                                        },
+                                        {
+                                            .name = "Run step",
+                                            .select = ogate_apply_6k_video,
+                                            .help = "Apply the chosen step, then write "
+                                                    "the probe to OGATE.LOG.",
+                                        },
+                                        MENU_EOL,
+                                    },
                             },
                             {
                                 .name = "Widescreen presets",

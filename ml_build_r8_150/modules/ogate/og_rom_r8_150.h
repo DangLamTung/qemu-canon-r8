@@ -195,4 +195,34 @@
 #define OG_DAFCAP_MAIN_LIT 0xE0731A14u
 #define OG_DAFCAP_FACT_LIT 0xE07318B0u
 
+/* 6K experiment (og_6k.c, branch feat/6k-experiment). Every site is a Thumb-2
+ * mov.w/cmp.w with a modified immediate. Only the second halfword (imm3/imm8)
+ * changes; the first halfword keeps i=1, which 3840, 7680 and 5952 all need.
+ * ADDR is the aligned word that holds that second halfword; *_HI says whether it
+ * is the upper (1) or lower (0) half of the word. Stock words read from
+ * gang100.bin (FW 1.5.0). */
+#define OG6K_ORCAP_W 0xE017E8B4u     /* OrcaParam UHD: mov.w r2,#3840 */
+#define OG6K_ORCAP_W_OLD 0x6270F44Fu
+#define OG6K_MOVREC1_W 0xE07BCE14u   /* MovieRecorder #1: mov.w r3,#3840 */
+#define OG6K_MOVREC1_W_OLD 0x6370F44Fu
+#define OG6K_MOVREC2_W 0xE07BD16Cu   /* MovieRecorder #2: mov.w r3,#3840 @0xE07BD16A */
+#define OG6K_MOVREC2_W_OLD 0xE9C06370u
+#define OG6K_ENCCLS_W 0xE05ADA6Cu    /* encoder size class: cmp.w sb,#3840 */
+#define OG6K_ENCCLS_W_OLD 0x6F70F5B9u
+#define OG6K_MP4W_W 0xE06CAC88u      /* MovMp4Writer width list: cmp.w r0,#7680 */
+#define OG6K_MP4W_W_OLD 0x5FF0F5B0u
+#define OG6K_MP4S_W 0xE06B4848u      /* MovMp4Sender width list: cmp.w r0,#7680 @0xE06B4846 */
+#define OG6K_MP4S_W_OLD 0xD0135FF0u
+#define OG6K_MVP_W 0xE0B195C8u       /* MVP_GetMovieSize: cmp.w r1,#3840 */
+#define OG6K_MVP_W_OLD 0x6F70F5B1u
+/* CodecMgr M2 (CME pool) is `mov.w r8,#imm` at 0xE0902C7E: hw1 in the upper half
+ * of 0xE0902C7C, hw2 in the lower half of 0xE0902C80 (the word ogate's M2 cell
+ * already patches). 22 MiB needs i=0, so both halves change. */
+#define OG6K_M2_HW1 0xE0902C7Cu
+#define OG6K_M2_HW1_OLD 0xF44F68C8u
+/* Develop 1:1 table (PprchMvDevelop.c literal pool), 12 entries x 480 bytes.
+ * Entries 0-5 are 6000x3374 -> 6000x3374, used by develop records 13-18. */
+#define OG6K_DEV11_TBL 0xE22D4800u
+#define OG6K_DEV11_STRIDE 480u
+
 #endif

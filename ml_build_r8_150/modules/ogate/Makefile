@@ -2,7 +2,7 @@ MODULE_NAME = ogate
 # make OGATE_DIAG=1 adds the diagnostics (DebugMsg capture, LCD HUD, watchdog,
 # heap snapshots, Verify). Release builds leave them out.
 OGATE_DIAG ?= 0
-OG_SRCS = og_core.c og_sensor.c og_rawfe.c og_develop.c og_orca.c og_encoder.c og_memory.c og_presets.c og_revert.c og_menu.c
+OG_SRCS = og_core.c og_sensor.c og_rawfe.c og_develop.c og_orca.c og_encoder.c og_memory.c og_presets.c og_revert.c og_6k.c og_menu.c
 ifeq ($(OGATE_DIAG),1)
 OG_SRCS += og_diag.c
 endif

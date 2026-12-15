@@ -220,10 +220,10 @@ void ogate_encsize2_apply(void *priv, int delta) {
   /* S2: width for the shared body. */
   p[1].addr = (uint8_t *)(uintptr_t)OG_ENCSZ_S2;
   p[1].old_value = OG_ENCSZ_S2_OLD;
-  p[1].new_value = ogate_encode_movw(0, 3840u);
+  p[1].new_value = ogate_encode_movw(0, (uint32_t)og_tw);
   p[1].size = 4;
   p[1].keep_rom_memtype = 1;
-  p[1].description = "ogate enc size S2 (width 3840)";
+  p[1].description = "ogate enc size S2 (width)";
 
   /* S3/S4: store width, then the movw height (low half). */
   p[2].addr = (uint8_t *)(uintptr_t)OG_ENCSZ_S4;
@@ -266,7 +266,7 @@ void ogate_encsize2_apply(void *priv, int delta) {
              (unsigned)*(volatile uint32_t *)(uintptr_t)OG_ENCSZ_TBB,
              (unsigned)*(volatile uint32_t *)(uintptr_t)OG_ENCSZ_S2);
     ogate_log(b);
-    NotifyBox(3500, "OG encsize: 3840x%d", (int)th);
+    NotifyBox(3500, "OG encsize: %dx%d", og_tw, (int)th);
   } else {
     NotifyBox(3500, "OG encsize failed rc=0x%x", (unsigned)rc);
   }
@@ -320,8 +320,9 @@ void ogate_live_apply(void *priv, int delta) {
 }
 
 int og_enclive_applied = 0;
-static uint32_t og_enclive_addr[16];
-static uint32_t og_enclive_old[16];
+/* 32: each pair can need two words (H, and W in the 6K experiment). */
+static uint32_t og_enclive_addr[32];
+static uint32_t og_enclive_old[32];
 static int og_enclive_n;
 
 void ogate_encsize_live_apply(void *priv, int delta) {
@@ -342,15 +343,23 @@ void ogate_encsize_live_apply(void *priv, int delta) {
     uint32_t h = *(volatile uint32_t *)(uintptr_t)(a + 4u);
     if (w != OG_ENC_LIVE_W || h != OG_ENC_LIVE_H)
       continue;
-    if (og_enclive_n >= 16)
+    /* 4K keeps the old 16-pair cap; 6K stores two words per pair. */
+    if (og_enclive_n >= ((uint32_t)og_tw != OG_ENC_LIVE_W ? 30 : 16))
       break;
     og_enclive_addr[og_enclive_n] = a + 4u;
     og_enclive_old[og_enclive_n] = h;
     og_enclive_n++;
     *(volatile uint32_t *)(uintptr_t)(a + 4u) = th;
     ogate_clean_ram_u32(a + 4u);
-    snprintf(b, sizeof(b), "live enc @0x%08X: 3840x%d -> 3840x%d\n",
-             (unsigned)a, (int)h, (int)th);
+    if ((uint32_t)og_tw != OG_ENC_LIVE_W) {
+      og_enclive_addr[og_enclive_n] = a;
+      og_enclive_old[og_enclive_n] = w;
+      og_enclive_n++;
+      *(volatile uint32_t *)(uintptr_t)a = (uint32_t)og_tw;
+      ogate_clean_ram_u32(a);
+    }
+    snprintf(b, sizeof(b), "live enc @0x%08X: 3840x%d -> %dx%d\n",
+             (unsigned)a, (int)h, og_tw, (int)th);
     ogate_log(b);
   }
   if (og_enclive_n == 0) {
@@ -378,11 +387,17 @@ void ogate_live_repatch(void) {
   for (a = OG_ENC_LIVE_LO; a + 4u < OG_ENC_LIVE_HI; a += 4u) {
     if (*(volatile uint32_t *)(uintptr_t)a == OG_ENC_LIVE_W &&
         *(volatile uint32_t *)(uintptr_t)(a + 4u) == OG_ENC_LIVE_H) {
-      ogate_record_ram_write(og_enclive_addr, og_enclive_old, &og_enclive_n, 16,
+      ogate_record_ram_write(og_enclive_addr, og_enclive_old, &og_enclive_n, 32,
                              a + 4u, OG_ENC_LIVE_H);
       og_enclive_applied = 1;
       *(volatile uint32_t *)(uintptr_t)(a + 4u) = th;
       ogate_clean_ram_u32(a + 4u);
+      if ((uint32_t)og_tw != OG_ENC_LIVE_W) {
+        ogate_record_ram_write(og_enclive_addr, og_enclive_old, &og_enclive_n, 32,
+                               a, OG_ENC_LIVE_W);
+        *(volatile uint32_t *)(uintptr_t)a = (uint32_t)og_tw;
+        ogate_clean_ram_u32(a);
+      }
     }
   }
   /* Patch #9: live sensor window 3368 -> 4000. */

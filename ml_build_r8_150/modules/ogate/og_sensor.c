@@ -194,13 +194,14 @@ void ogate_apply(void *priv, int delta) {
   }
 }
 
-static uint32_t og_tbl_paddrs[OG_TBL_COUNT];
+/* x2: the 6K experiment also writes the width of each record. */
+static uint32_t og_tbl_paddrs[2 * OG_TBL_COUNT];
 static int og_tbl_np;
 
 void ogate_table_apply(void *priv, int delta) {
-  struct og_ae_cell cells[OG_TBL_COUNT];
+  struct og_ae_cell cells[2 * OG_TBL_COUNT];
   char b[256];
-  int i, rc, rc_res = 0, row_count = 0;
+  int i, rc, rc_res = 0, row_count = 0, cell_count = 0;
   (void)priv;
   (void)delta;
 
@@ -253,12 +254,19 @@ void ogate_table_apply(void *priv, int delta) {
       NotifyBox(4000, "OG table: record %d not stock", OG_TBL_FIRST + i);
       return;
     }
-    cells[row_count].addr = rec + 4u;
-    cells[row_count].stock = h;
-    cells[row_count].val = (uint32_t)og_th;
+    if (og_tw != 3840) {
+      cells[cell_count].addr = rec;
+      cells[cell_count].stock = 3840u;
+      cells[cell_count].val = (uint32_t)og_tw;
+      cell_count++;
+    }
+    cells[cell_count].addr = rec + 4u;
+    cells[cell_count].stock = h;
+    cells[cell_count].val = (uint32_t)og_th;
+    cell_count++;
     row_count++;
-    snprintf(b, sizeof(b), "  rec[%d] @0x%08X: %d -> %d\n", OG_TBL_FIRST + i,
-             (unsigned)(rec + 4), (int)h, og_th);
+    snprintf(b, sizeof(b), "  rec[%d] @0x%08X: 3840x%d -> %dx%d\n", OG_TBL_FIRST + i,
+             (unsigned)rec, (int)h, og_tw, og_th);
     ogate_log(b);
   }
 
@@ -266,7 +274,7 @@ void ogate_table_apply(void *priv, int delta) {
     ogate_log("table: nothing selected\n");
     return;
   }
-  rc = ogate_apply_cells(cells, row_count, "ogate 4K table height",
+  rc = ogate_apply_cells(cells, cell_count, "ogate 4K table height",
                          og_tbl_paddrs, &og_tbl_np, &rc_res, 0);
 
   snprintf(b, sizeof(b),

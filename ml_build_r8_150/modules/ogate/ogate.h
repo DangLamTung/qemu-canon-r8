@@ -264,6 +264,19 @@ void ogate_mnav_recheck(void);
 void ogate_restore_mnav_ram(void);
 int ogate_encpool_revert(void);
 
+/* og_6k.c: 6K (5952 x 2496) experiment, opt-in, step by step */
+#define OG_6K_W 5952u
+#define OG_6K_H 2496u
+extern int og_tw;          /* output width: 3840, or OG_6K_W while step T2 is on */
+extern int og_6k_step;     /* menu: 0 off, 1 T0 probe, 2 T1 MP4 lists, 3 T2 width */
+extern int og_6k_applied;
+uint32_t ogate_modimm12(uint32_t v);
+uint32_t ogate_6k_pages(uint32_t *out, int max);
+void ogate_6k_probe(void *priv, int delta);
+void ogate_6k_apply(void);
+int ogate_6k_revert(void);
+void ogate_apply_6k_video(void *priv, int delta);
+
 /* og_presets.c: presets and enable-all */
 extern int og_armed_valid;
 extern int og_allow_hfr;

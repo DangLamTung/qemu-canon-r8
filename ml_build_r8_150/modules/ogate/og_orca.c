@@ -53,7 +53,8 @@ void ogate_orcactrl_apply(void *priv, int delta) {
   char b[220];
   int rc, rc_res;
   uint32_t th = (uint32_t)(og_th >= 480 && og_th <= 4320 ? og_th : 2560);
-  uint32_t m3840 = ogate_encode_movw(0u, 3840u);
+  /* Width of the UHD case: 3840, or 5952 for the 6K experiment (og_6k.c). */
+  uint32_t mw = ogate_encode_movw(0u, (uint32_t)og_tw);
   uint32_t m0 = ogate_encode_movw(0u, th);
   uint32_t m2 = ogate_encode_movw(2u, th);
 
@@ -75,14 +76,14 @@ void ogate_orcactrl_apply(void *priv, int delta) {
 
   p[1].addr = (uint8_t *)(uintptr_t)OG_ORCAC_C20;
   p[1].old_value = OG_ORCAC_C20_OLD;
-  p[1].new_value = 0xBD70u | ((m3840 & 0xFFFFu) << 16);
+  p[1].new_value = 0xBD70u | ((mw & 0xFFFFu) << 16);
   p[1].size = 4;
   p[1].keep_rom_memtype = 1;
   p[1].description = "ogate OrcaCtrlUtil C20";
 
   p[2].addr = (uint8_t *)(uintptr_t)OG_ORCAC_C24;
   p[2].old_value = OG_ORCAC_C24_OLD;
-  p[2].new_value = (m3840 >> 16) | 0x60080000u;
+  p[2].new_value = (mw >> 16) | 0x60080000u;
   p[2].size = 4;
   p[2].keep_rom_memtype = 1;
   p[2].description = "ogate OrcaCtrlUtil C24";
@@ -134,7 +135,7 @@ void ogate_orcactrl_apply(void *priv, int delta) {
   ogate_log(b);
   if (rc == E_PATCH_OK) {
     og_orcactrl_applied = 1;
-    NotifyBox(3500, "OG ORCA/Rec/Dev: 3840x%d", (int)th);
+    NotifyBox(3500, "OG ORCA/Rec/Dev: %dx%d", og_tw, (int)th);
   } else {
     NotifyBox(3500, "OG orcactrl failed rc=0x%x", (unsigned)rc);
   }

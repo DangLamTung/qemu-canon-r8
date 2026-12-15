@@ -165,7 +165,7 @@ Each new patch is written stock-checked (refuse if the ROM word is not the expec
 | Step | What is on | Pass if | Tells us |
 |---|---|---|---|
 | T0 | Read-only probe in OG 25p 10-bit | log has the mnav map, Heap 5 size, e01 stride | the real RAM numbers for R2/R3 |
-| T1 | ogate 4K + M1/M2 + P1 only (no width change yet) | 4K still records and plays | the new patches are harmless |
+| T1 | ogate 4K + M1/M2 only (no width change yet). P1 moved to T2: it replaces the 3840 check, so it would break 4K playback | 4K still records and plays | the new patches are harmless |
 | T2 | W = 5952 at encoder + MP4 + Orca (E1, E3, E5, O1, O3, O5, M1, M2), develop **still 3840** | REC starts, file has 5952 width (left part black or stretched) | encoder accepts 5952, or needs 5888 |
 | T3 | + develop 1:1 (D1–D4), H still 4000 → 2496 scaled | picture is correct, no colour or band errors | develop works 1:1 at 6000 |
 | T4 | + e01 22.5 M × 2, B1/B2, bitrate | 30 s REC at 25p without drops | RAM and bandwidth OK |
@@ -181,3 +181,47 @@ For every REC test, check the clip with `scripts/check_6k_clip.py` (plan section
 2. **Encoder width**: 5952 (93 × 64) accepted, or needs 5888 (46 × 128). Answered by T2.
 3. **Develop 1:1 fields**: which mode the `0xE22D4800` table serves, and which field is the input offset for a vertical crop. Answered by ROM reading plus T3.
 4. **DevPath**: whether its records hold the width (D7).
+
+---
+
+## 5. Implementation status (branch `feat/6k-experiment`)
+
+Menu: **Open Gate → Options → 6K experiment → Step / Run step.** The step is not saved in `ogate.cfg`; it is OFF after every reboot.
+
+| Step | Code | What it does |
+|---|---|---|
+| T0 | `ogate_6k_probe()` in `og_6k.c` | Read-only. Logs every 6K ROM word (current, stock, new), develop records 13 and 19 (`+0x4E8`, `+0x558`, `+0x574`, `+0x578`), 1:1 table entries 0 and 6, size table records 7–13, a memory estimate, and (diag build) the HEAP/BLK lines. |
+| T1 | `ogate_apply_6k_video()` step 2 | The normal 4K 24–30p preset, then M1 + M2 (MP4 writer/sender accept 5952 in place of 7680). |
+| T2 | `ogate_apply_6k_video()` step 3 | `og_tw = 5952`, `og_th = 2496`, then the 4K chain with the width taken from `og_tw`, plus O1, O5a, O5b, E1, P1 and the 6K memory layout. Develop still outputs 3840 wide. |
+| T3+ | not written | Needs the develop crop field (section 4, item 3) and the T0/T2 RAM numbers. |
+
+What `og_tw` changes when it is 5952 (it is 3840 in every other preset, so 4K builds produce the same patch words as before):
+
+| File | Patch | 4K | 6K |
+|---|---|---|---|
+| `og_sensor.c` | size table rec 7–13 | H only | W and H |
+| `og_orca.c` | OrcaCtrlUtil C20/C24 `movw r0` | 3840 | 5952 |
+| `og_encoder.c` | encsize2 S2 `movw r0` | 3840 | 5952 |
+| `og_encoder.c` | live RAM encoder pairs | H only | W and H |
+| `og_memory.c` | ring S9 | 3840 | 5952 (`0xF44F56BA`) |
+| `og_memory.c` | M1 / M2 | 85 / 13 MiB | **120 / 22 MiB** [INFERRED: 5952/3840 scaling of 4K] |
+| `og_memory.c` | Suite A heap 5 | kind 0 (106.58 MiB) | kind 1 (166.08 MiB), as the 10-bit 50p preset |
+
+New ROM words in `og_6k.c` (all checked by disassembling the patched bytes; every one decodes as `#0x1740` = 5952):
+
+| # | Word address | Stock | New |
+|---|---|---|---|
+| M1 MP4 writer | `0xE06CAC88` | `0x5FF0F5B0` | `0x5FBAF5B0` |
+| M2 MP4 sender | `0xE06B4848` (insn at `…846`) | `0xD0135FF0` | `0xD0135FBA` |
+| O1 OrcaParam W | `0xE017E8B4` | `0x6270F44F` | `0x52BAF44F` |
+| O5a MovieRecorder #1 W | `0xE07BCE14` | `0x6370F44F` | `0x53BAF44F` |
+| O5b MovieRecorder #2 W | `0xE07BD16C` (insn at `…16A`) | `0xE9C06370` | `0xE9C053BA` |
+| E1 enc size class W | `0xE05ADA6C` | `0x6F70F5B9` | `0x5FBAF5B9` |
+| P1 playback W | `0xE0B195C8` | `0x6F70F5B1` | `0x5FBAF5B1` |
+| M2 pool hw1 | `0xE0902C7C` | `0xF44F68C8` | `0xF04F68C8` (with `0xE0902C80` → `0xF8DF78B0`: `mov.w r8,#0x1600000`) |
+
+`og_6k.c` re-derives each new word from the stock word at apply time and refuses if the stock word does not carry the expected immediate (3840 or 7680).
+
+**MMU budget:** ogate 4K reserves 26 runtime 64 kB pages; M1/M2 add 2 (`0xE06C…`, `0xE06B…`); the R8 has 28 (`CONFIG_MMU_RUNTIME_PAGES_MAX`). So 6K refuses to run with Orca DISP on (that would be page 29).
+
+**Known risk at T2:** Orca and the encoder are told 5952 while develop still writes 3840-wide lines into e01. Expect a wrong picture. Over-reading e01 is a read, not a write, but this is [UNKNOWN] until tested.
