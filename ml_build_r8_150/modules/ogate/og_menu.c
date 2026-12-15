@@ -1,0 +1,442 @@
+/* ogate: menu, CBRs, property handler, module init/deinit, config. */
+
+#include "ogate.h"
+
+static unsigned int ogate_repatch_cbr(unsigned int ctx);
+static unsigned int ogate_keypress_cbr(unsigned int ctx);
+static MENU_UPDATE_FUNC(ogate_status_upd);
+static unsigned int ogate_init(void);
+static unsigned int ogate_deinit(void);
+
+CONFIG_INT("ogate.value", og_value, 5440);
+
+/* 3840 wide at the sensor's native 3:2 => 2560 tall. 2736 was an earlier
+ * experiment value; 2560 is the actual open gate target (matches R6's
+ * 3840x2560). */
+CONFIG_INT("ogate.th", og_th, 2560);
+
+/* Which 3840x2160 record to rewrite: -1 = all seven (the original shotgun, kept
+ * as default), or a single index 7..13. Each record carries a different video
+ * code (97/96/95/94/193/93/316), so one run per record isolates which code the
+ * current 4K mode really uses - without touching the other six. */
+CONFIG_INT("ogate.rec", og_rec, -1);
+
+/* 0 = keep the scaler input window stock (3375 rows, full-frame stretch).
+ * 1 = widen it to 4000 rows (only useful once the sensor reads 4000 rows). */
+CONFIG_INT("ogate.inh", og_inh, 0);
+
+/* Video aspect preset: 0 = 3:2 (3840x2560), 1 = DCI 1.90 (2024),
+ * 2 = Univisium 2.00 (1920), 3 = Scope 2.39 (1608), 4 = XPan 2.70 (1424). */
+CONFIG_INT("ogate.video_ar", og_video_ar, 0);
+
+/* Live View 3:2 full-screen display window (.data RAM, 0 ROM slots).
+ * Expands the 16:9 letterbox display rows (0x00022B84 LCD, 0x00022D64 EVF1,
+ * 0x00022F44 EVF2) to full 3:2 (900x600 / 1024x682) when Open Gate is ON. */
+CONFIG_INT("ogate.lvfull", og_lvfull, 1);
+
+/* Shading diagnostics: ogate.shd_off=1 skips the ShadingItg + ColorCshd patches;
+ * ogate.shd_h is the row count written into them (default 4020). */
+CONFIG_INT("ogate.shd_off", og_shd_off, 0);
+
+CONFIG_INT("ogate.shd_h", og_shd_h, 4020);
+
+/* H.264 level bump for the 24-30p presets (0 = off, e.g. 61). 50/60p sets 61. */
+CONFIG_INT("ogate.lvl", og_lvl, 0);
+
+/* Direction A (R6 OG_LVCAP style): how 4K 24/25/30p (row 13) gets its 3:2
+ * readout. 0 = remap 0xE1393CD0 row13 slot 6->0 + daf_mode 4->2 without timing
+ * bump 1 = same + timing T0..T6 bump (default and required: slot 0 + daf_mode=2
+ * sets D2413064 = 1235 > stock T_2 = 1174). */
+CONFIG_INT("ogate.slot_mode", og_slot_mode, 1);
+
+/* Optional ORCA Cumulo DISP height gate (analysis/ORCA_HEIGHT_R8.md).
+ * Default 0 (OFF) so proven 4K25p behavior stays untouched unless enabled in
+ * ogate.cfg. */
+CONFIG_INT("ogate.orca_disp", og_orca_disp, 0);
+
+#if OGATE_DIAG
+/* Capture Canon DryosDebugMsg (MovRec/CodecMgr/SensorDriver/Orca/BUF_A) in RAM
+ * via dmstore/dmstart (zero SD I/O while recording) and dump via dumpf after
+ * REC stops. */
+CONFIG_INT("ogate.dmlog", og_dmlog, 1);
+#endif
+
+#if OGATE_DIAG
+/* Optional continuous 1 Hz SD flush while RECORDING (default OFF because
+ * FAT32 writes during REC can trigger tearing/INT-10h misses; turn ON only
+ * to diagnose a hard freeze that produces no CRASHxx.LOG). */
+CONFIG_INT("ogate.livelog", og_livelog, 0);
+#endif
+
+void ogate_report(void *priv, int delta) {
+  static const int modes[6] = {0, 2, 3, 5, 6, 7};
+  char b[256];
+  int mi;
+  (void)priv;
+  (void)delta;
+
+  ogate_mode_line();
+  snprintf(b, sizeof(b), "report applied=%d irqoff=%dus\n", og_applied,
+           (int)mmu_patch_max_irqoff_us);
+  ogate_log(b);
+  for (mi = 0; mi < 6; mi++) {
+    int a = ogate_vsize(modes[mi], 6);
+    int t = ogate_ceil_div(200000, a);
+    snprintf(b, sizeof(b), "  mode %d subarg 6: A=%d  ceil(200000/A)=%d\n",
+             modes[mi], a, t);
+    ogate_log(b);
+  }
+  NotifyBox(4500, "m2s6 A=%d X=%d", ogate_vsize(2, 6),
+            ogate_ceil_div(200000, ogate_vsize(2, 6)));
+}
+
+volatile int og_slot_pending;
+volatile int og_apply_pending;
+
+PROP_HANDLER(PROP_VIDEO_MODE) {
+  if (len >= 12) {
+    int crop = (int)buf[0];
+    int res = (int)buf[1];
+    int fps = ((int)buf[2] + 50) / 100;
+    if (og_armed_valid &&
+        (crop != 0 || res != 0 || fps > (og_allow_hfr ? 60 : 30)))
+      og_mode_changed = 1;
+  }
+}
+
+static int ogate_boot_hooks_pending;
+static int ogate_boot_hook_ticks;
+
+static unsigned int ogate_repatch_cbr(unsigned int ctx) {
+  (void)ctx;
+
+  /* ~4 s after boot: run the .RUN-file hooks that used to run in MODULE_INIT.
+   */
+  if (ogate_boot_hooks_pending && ++ogate_boot_hook_ticks >= 4) {
+    ogate_boot_hooks_pending = 0;
+    ogate_run_boot_hooks();
+  }
+  if (og_armed_valid && is_movie_mode() &&
+      (video_mode_crop != 0 || video_mode_resolution != 0 ||
+       video_mode_fps > (og_allow_hfr ? 60 : 30))) {
+    og_mode_changed = 1;
+  }
+  if (og_mode_changed && ogate_safe_point()) {
+    og_mode_changed = 0;
+    og_armed_valid = 0;
+    ogate_log("auto-revert: video mode changed\n");
+    ogate_revert_impl(0);
+    NotifyBox(4000, "OG auto-reverted: mode changed");
+    return 0;
+  }
+  if (og_apply_pending || og_defer_revert) {
+    if (ogate_safe_point())
+      og_safe_ticks++;
+    else
+      og_safe_ticks = 0;
+  }
+  if (og_apply_pending && og_safe_ticks >= 2) {
+    int ret_lv = og_auto_return_lv;
+    og_apply_pending = 0;
+    og_auto_return_lv = 0;
+    og_safe_ticks = 0;
+    ogate_enable_all(0, 0);
+    if (ret_lv) {
+      msleep(400);
+      fake_simple_button(OG_BGMT_MENU);
+    }
+    return 0;
+  }
+  if (og_slot_pending && ogate_safe_point())
+    ogate_slot0_apply(0, 0);
+  if (og_defer_revert && og_safe_ticks >= 2) {
+    int ret_lv = og_auto_return_lv;
+    og_defer_revert = 0;
+    og_auto_return_lv = 0;
+    og_safe_ticks = 0;
+    ogate_revert_impl(1);
+    if (ret_lv) {
+      msleep(400);
+      fake_simple_button(OG_BGMT_MENU);
+    }
+    return 0;
+  }
+  if (og_mnav_applied && ogate_safe_point())
+    ogate_mnav_recheck();
+  if (!ogate_diag_tick() && !RECORDING && og_log_dirty && ogate_safe_point())
+    ogate_log_flush(0);
+  ogate_live_repatch();
+  return 0;
+}
+
+static unsigned int ogate_keypress_cbr(unsigned int ctx) {
+  struct event *ev = (struct event *)ctx;
+
+  /* Second, safe trigger for the deferred .RUN hooks: the first user keypress
+   * after boot happens long after Canon's sensor init window, and it is what
+   * the QEMU harness delivers (CBR_SECONDS_CLOCK never ticks there, so the
+   * ~4 s fallback alone makes the hooks untestable). */
+  if (ogate_boot_hooks_pending) {
+    ogate_boot_hooks_pending = 0;
+    ogate_run_boot_hooks();
+  }
+
+  if (ev && ev->param == OG_BGMT_REC) {
+    ogate_live_repatch();
+    ogate_diag_rec_key(ev);
+  }
+  return 1;
+}
+
+static MENU_UPDATE_FUNC(ogate_status_upd) {
+  int n = (og_pbidx_applied ? 1 : 0) + (og_enccls_applied ? 1 : 0) +
+          (og_imgh_applied ? 1 : 0) + (og_tbl_applied ? 1 : 0) +
+          (og_scaler_applied ? 1 : 0) + (og_encsz_applied ? 1 : 0);
+  if (og_apply_pending)
+    MENU_SET_VALUE("PENDING -> press MENU");
+  else if (og_defer_revert)
+    MENU_SET_VALUE("REVERT -> press MENU");
+  else if (og_encsz_applied && (og_scaler_applied || og_postdev_applied))
+    MENU_SET_VALUE("ON (%dx%d%s)", 3840, og_th, og_lvl_applied ? " L6.1" : "");
+  else if (n > 0)
+    MENU_SET_VALUE("PARTIAL (%d/6)", n);
+  else
+    MENU_SET_VALUE("OFF");
+}
+
+static struct menu_entry ogate_top_menu[] = {
+    {
+        .name = "Open Gate",
+        .select = menu_open_submenu,
+        .update = ogate_status_upd,
+        .help = "4K 3:2 Open Gate (3840x2560) + Live View 3:2 + Playback.",
+        .children =
+            (struct menu_entry[]){
+                {
+                    .name = "Enable Open Gate (24-30p)",
+                    .select = ogate_apply_og32_video,
+                    .update = ogate_status_upd,
+                    .help = "1-click 3840x2560 8-bit H.264 & 10-bit 4:2:2 "
+                            "HEVC (C-Log3/PQ).",
+                },
+                {
+                    .name = "Enable Open Gate 50/60p",
+                    .select = ogate_apply_og32_hfr,
+                    .help = "3840x2560 50/60p (8-bit H.264; Ring 7/CME 10, M2..M4 in "
+                            "Heap 11). Turn OFF Canon Lens Corr!",
+                },
+                {
+                    .name = "Enable OG 50/60p 10-bit",
+                    .select = ogate_apply_og32_hfr10,
+                    .help = "3840x2560 50/60p 10-bit HEVC/C-Log3: M1 106.25 MiB "
+                            "(separate from the working 8-bit layout).",
+                },
+                {
+                    .name = "Disable / Revert all",
+                    .select = ogate_revert,
+                    .help = "Undo all Open Gate patches cleanly without "
+                            "rebooting.",
+                },
+                {
+                    .name = "Options",
+                    .select = menu_open_submenu,
+                    .help = "Live View and Orca options, widescreen presets.",
+                    .children =
+                        (struct menu_entry[]){
+                            {
+                                .name = "Live View 3:2 full",
+                                .priv = &og_lvfull,
+                                .min = 0,
+                                .max = 1,
+                                .choices = CHOICES("OFF (16:9)", "ON (3:2 full)"),
+                                .help = "Expand LCD/EVF window to full 3:2 "
+                                        "when Open Gate is ON.",
+                            },
+                            {
+                                .name = "Orca DISP (Cumulo)",
+                                .priv = &og_orca_disp,
+                                .min = 0,
+                                .max = 1,
+                                .choices = CHOICES("OFF (MEMNAVI)",
+                                                   "ON (Cumulo DISP)"),
+                                .help = "Route >2160p via Cumulo DISP gate "
+                                        "instead of MEMNAVI. Set before "
+                                        "enabling OG.",
+                            },
+                            {
+                                .name = "Widescreen presets",
+                                .select = menu_open_submenu,
+                                .help = "Other 3840-wide cinema aspect "
+                                        "ratios.",
+                                .children =
+                                    (struct menu_entry[]){
+                                        {
+                                            .name = "DCI Cinema 1.90:1 (2024)",
+                                            .select = ogate_apply_dci_video,
+                                            .help = "1-click 3840x2024.",
+                                        },
+                                        {
+                                            .name = "Univisium 2.00:1 (1920)",
+                                            .select = ogate_apply_univis_video,
+                                            .help = "1-click 3840x1920.",
+                                        },
+                                        {
+                                            .name = "CinemaScope 2.39:1 (1608)",
+                                            .select = ogate_apply_scope_video,
+                                            .help = "1-click 3840x1608.",
+                                        },
+                                        {
+                                            .name = "XPan Video 2.70:1 (1424)",
+                                            .select = ogate_apply_xpan_video,
+                                            .help = "1-click 3840x1424.",
+                                        },
+                                        MENU_EOL,
+                                    },
+                            },
+                            MENU_EOL,
+                        },
+                },
+#if OGATE_DIAG
+                {
+                    .name = "Debug",
+                    .select = menu_open_submenu,
+                    .help = "Canon DebugMsg capture and patch verification.",
+                    .children =
+                        (struct menu_entry[]){
+                            {
+                                .name = "Verify status (log)",
+                                .select = ogate_verify,
+                                .help = "Write current Open Gate patch status "
+                                        "to ML/LOGS/OGATE.LOG.",
+                            },
+                            {
+                                .name = "Arm LCD REC HUD (0-SD)",
+                                .select = ogate_hud_arm,
+                                .update = ogate_hud_upd,
+                                .help = "Live Canon DM milestones on LCD (zero "
+                                        "SD writes). Exit menu & press REC; "
+                                        "photograph frozen LCD.",
+                            },
+                            {
+                                .name = "Canon DM log (dumpf)",
+                                .priv = &og_dmlog,
+                                .min = 0,
+                                .max = 1,
+                                .choices = CHOICES("OFF", "ON (auto dumpf)"),
+                                .help = "Capture Canon DebugMsg in RAM and "
+                                        "dump after REC stops.",
+                            },
+                            {
+                                .name = "Live SD log (risky)",
+                                .priv = &og_livelog,
+                                .min = 0,
+                                .max = 1,
+                                .choices = CHOICES("OFF (RAM+crash safe)",
+                                                   "ON (1Hz SD flush)"),
+                                .help = "OFF avoids SD stalls during REC.",
+                            },
+                            {
+                                .name = "Arm dump for next REC",
+                                .select = ogate_dm_arm_next_rec,
+                                .help = "Arm the capture, then press REC: a "
+                                        "failed REC is written to "
+                                        "ML/LOGS/DMFAIL_n.LOG.",
+                            },
+                            {
+                                .name = "Heap snap now",
+                                .select = ogate_heap_snap_menu,
+                                .help = "Log HEAP/BLK/BLKB (tag IDLE) of the "
+                                        "MovRecResource heaps to OGATE.LOG.",
+                            },
+                            {
+                                .name = "Dump Canon DM log now",
+                                .select = ogate_dm_dump_now,
+                                .help = "Call Canon dumpf now to save the RAM "
+                                        "DebugMsg ring to SD root.",
+                            },
+                            MENU_EOL,
+                        },
+                },
+#endif
+                MENU_EOL,
+            },
+    },
+};
+
+static unsigned int ogate_init(void) {
+  menu_add("Movie", ogate_top_menu, COUNT(ogate_top_menu));
+
+  /* The .RUN hooks below patch ROM and write ML/LOGS/OGATE.LOG, i.e. SD
+   * I/O. The dangerous window is BOOT, while Canon is still initialising
+   * the sensor (INT-10h, Prima::SensorDriverState.c:2858) - and at boot lv
+   * == 0. So the hooks run inline only when LiveView is ALREADY streaming
+   * (SD I/O next to a running LV is what mlv_lite does all the time); at
+   * boot they are deferred to ogate_repatch_cbr (CBR_SECONDS_CLOCK) or the
+   * first keypress. An earlier version had this test inverted and therefore
+   * ran everything in MODULE_INIT.
+   */
+  if (lv && !RECORDING) {
+    ogate_run_boot_hooks();
+  } else {
+    ogate_boot_hooks_pending = 1;
+    ogate_boot_hook_ticks = 0;
+  }
+  return 0;
+}
+
+static unsigned int ogate_deinit(void) {
+  ogate_diag_deinit();
+  /* Never yank 64 ROM/RAM patches out from under an active recording or
+   * live Movie sensor stream on power-off (causes crash on shutdown;
+   * power-off resets RAM/MMU). */
+  if (RECORDING || (is_movie_mode() && lv))
+    return 0;
+  if (og_applied || og_tbl_applied || og_pbidx_applied || og_enccls_applied ||
+      og_imgh_applied || og_senwin_applied || og_lvl_applied ||
+      og_scaler_applied || og_encsz_applied || og_live_applied ||
+      og_enclive_applied || og_orcap_applied || og_devpath_applied ||
+      og_orcactrl_applied || og_ae_applied ||
+      og_postdev_applied || og_encpool_applied || og_canvas_applied ||
+      og_timing_applied || og_sapall_applied || og_hivtbl_applied ||
+      og_mvraw_applied || og_sapio_applied || og_obi_applied ||
+      og_shditg_applied || og_cshd_applied || og_mnav_applied ||
+      og_live_armed || og_slot_pending || og_slot_applied ||
+      og_apply_pending || og_defer_revert || og_orcadisp_applied) {
+    ogate_revert_impl(1);
+  }
+  return 0;
+}
+
+MODULE_PROPHANDLERS_START()
+MODULE_PROPHANDLER(PROP_VIDEO_MODE)
+MODULE_PROPHANDLERS_END()
+
+MODULE_CBRS_START()
+MODULE_CBR(CBR_SECONDS_CLOCK, ogate_repatch_cbr, 0)
+MODULE_CBR(CBR_KEYPRESS_RAW, ogate_keypress_cbr, 0)
+MODULE_CBRS_END()
+
+MODULE_INFO_START()
+MODULE_INIT(ogate_init)
+MODULE_DEINIT(ogate_deinit)
+MODULE_INFO_END()
+
+MODULE_CONFIGS_START()
+MODULE_CONFIG(og_value)
+MODULE_CONFIG(og_th)
+MODULE_CONFIG(og_lvl)
+MODULE_CONFIG(og_rec)
+MODULE_CONFIG(og_inh)
+MODULE_CONFIG(og_video_ar)
+MODULE_CONFIG(og_lvfull)
+MODULE_CONFIG(og_slot_mode)
+MODULE_CONFIG(og_shd_off)
+MODULE_CONFIG(og_shd_h)
+MODULE_CONFIG(og_orca_disp)
+#if OGATE_DIAG
+MODULE_CONFIG(og_dmlog)
+#endif
+#if OGATE_DIAG
+MODULE_CONFIG(og_livelog)
+#endif
+MODULE_CONFIGS_END()

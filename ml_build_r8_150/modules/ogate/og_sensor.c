@@ -1,0 +1,692 @@
+/* ogate: sensor readout: image size, sensor window, record table, timing, slot remap / DAF, vsize test. */
+
+#include "ogate.h"
+
+int og_tbl_applied = 0;
+/* NOT a config: the patches only live in the remapped RAM page, so it is gone
+ * after a reboot and must never be loaded as "already applied". */
+int og_applied = 0;
+
+static int ogate_is_row13_mode(uint32_t m);
+static int ogate_is_row6_mode(uint32_t m);
+static uint32_t ogate_patch_dafcap_table(uint32_t rom_base, uint32_t *dst,
+                                         uint32_t cnt);
+static void ogate_slot_remap_apply(void *priv, int delta);
+
+char ogate_msg[64] = "idle";
+int og_imgh_applied = 0;
+
+void ogate_imgsize_apply(void *priv, int delta) {
+  struct patch p[2];
+  char b[220];
+  uint32_t h6, h13;
+  int rc, rc_res, n = 0;
+
+  (void)priv;
+  (void)delta;
+  if (og_imgh_applied) {
+    NotifyBox(2500, "OG: image size already patched");
+    return;
+  }
+  ogate_mode_line();
+
+  h6 = *(volatile uint32_t *)(uintptr_t)OG_IMGH_COL6_ADDR;
+  h13 = *(volatile uint32_t *)(uintptr_t)OG_IMGH_COL13_ADDR;
+  snprintf(b, sizeof(b),
+           "imgsize stock: col6=0x%08X col13=0x%08X (want 0x%08X)\n",
+           (unsigned)h6, (unsigned)h13, (unsigned)OG_IMGH_STOCK);
+  ogate_log(b);
+
+  memset(p, 0, sizeof(p));
+  if (h6 == OG_IMGH_STOCK) {
+    p[n].addr = (uint8_t *)(uintptr_t)OG_IMGH_COL6_ADDR;
+    p[n].old_value = OG_IMGH_STOCK;
+    p[n].new_value = OG_IMGH_FULL;
+    p[n].size = 4;
+    p[n].is_instruction = 0;
+    p[n].keep_rom_memtype = 1;
+    p[n].description = "ogate OutImageSize col6 full height";
+    n++;
+  }
+  if (h13 == OG_IMGH_STOCK) {
+    p[n].addr = (uint8_t *)(uintptr_t)OG_IMGH_COL13_ADDR;
+    p[n].old_value = OG_IMGH_STOCK;
+    p[n].new_value = OG_IMGH_FULL;
+    p[n].size = 4;
+    p[n].is_instruction = 0;
+    p[n].keep_rom_memtype = 1;
+    p[n].description = "ogate OutImageSize col13 full height";
+    n++;
+  }
+  if (n == 0) {
+    ogate_log("imgsize: no word was stock - refused\n");
+    NotifyBox(4000, "OG imgsize: words not stock");
+    return;
+  }
+
+  rc_res = mmu_reserve_pages_for_patches(p, (unsigned)n);
+  rc = apply_patches(p, (unsigned)n);
+  snprintf(b, sizeof(b),
+           "imgsize apply n=%d rc_res=%d rc=%d now: 0x%08X 0x%08X\n", n, rc_res,
+           rc, (unsigned)*(volatile uint32_t *)(uintptr_t)OG_IMGH_COL6_ADDR,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_IMGH_COL13_ADDR);
+  ogate_log(b);
+  if (rc == E_PATCH_OK) {
+    og_imgh_applied = 1;
+    NotifyBox(4000, "OG imgsize: %d word(s) -> %d", n, (int)OG_IMGH_FULL);
+  } else {
+    NotifyBox(3500, "OG imgsize failed rc=0x%x", (unsigned)rc);
+  }
+}
+
+int og_senwin_applied = 0;
+
+void ogate_senwin_apply(void *priv, int delta) {
+  struct patch p[2];
+  char b[220];
+  uint32_t w1, w2;
+  int rc, rc_res, n = 0;
+
+  (void)priv;
+  (void)delta;
+  if (og_senwin_applied) {
+    NotifyBox(2500, "OG: sensor window already patched");
+    return;
+  }
+  ogate_mode_line();
+
+  w1 = *(volatile uint32_t *)(uintptr_t)OG_SENWIN_W1_ADDR;
+  w2 = *(volatile uint32_t *)(uintptr_t)OG_SENWIN_W2_ADDR;
+  snprintf(b, sizeof(b),
+           "senwin stock: w1=0x%08X w2=0x%08X (want 0x%08X/0x%08X)\n",
+           (unsigned)w1, (unsigned)w2, (unsigned)OG_SENWIN_W1_OLD,
+           (unsigned)OG_SENWIN_W2_OLD);
+  ogate_log(b);
+
+  memset(p, 0, sizeof(p));
+  if (w1 == OG_SENWIN_W1_OLD) {
+    p[n].addr = (uint8_t *)(uintptr_t)OG_SENWIN_W1_ADDR;
+    p[n].old_value = OG_SENWIN_W1_OLD;
+    p[n].new_value = OG_SENWIN_W1_NEW;
+    p[n].size = 4;
+    p[n].keep_rom_memtype = 1;
+    p[n].description = "ogate sensor window w1 3368->4000";
+    n++;
+  }
+  if (w2 == OG_SENWIN_W2_OLD) {
+    p[n].addr = (uint8_t *)(uintptr_t)OG_SENWIN_W2_ADDR;
+    p[n].old_value = OG_SENWIN_W2_OLD;
+    p[n].new_value = OG_SENWIN_W2_NEW;
+    p[n].size = 4;
+    p[n].keep_rom_memtype = 1;
+    p[n].description = "ogate sensor window w2 3368->4000";
+    n++;
+  }
+  if (n == 0) {
+    ogate_log("senwin: no word was stock - refused\n");
+    NotifyBox(4000, "OG senwin: words not stock");
+    return;
+  }
+
+  rc_res = mmu_reserve_pages_for_patches(p, (unsigned)n);
+  rc = apply_patches(p, (unsigned)n);
+  snprintf(b, sizeof(b),
+           "senwin apply n=%d rc_res=%d rc=%d now: 0x%08X 0x%08X\n", n, rc_res,
+           rc, (unsigned)*(volatile uint32_t *)(uintptr_t)OG_SENWIN_W1_ADDR,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_SENWIN_W2_ADDR);
+  ogate_log(b);
+  if (rc == E_PATCH_OK) {
+    og_senwin_applied = 1;
+    NotifyBox(4000, "OG senwin: %d word(s) -> 4000 rows", n);
+  } else {
+    NotifyBox(3500, "OG senwin failed rc=0x%x", (unsigned)rc);
+  }
+}
+
+void ogate_apply(void *priv, int delta) {
+  struct patch p;
+  char b[256];
+  int before, after, rc, rc_res;
+  uint32_t enc = ogate_encode_movw(4u, (uint32_t)og_value);
+  (void)priv;
+  (void)delta;
+
+  if (og_applied) {
+    NotifyBox(2500, "OG: already applied (reboot to clear)");
+    return;
+  }
+  if (enc == 0 || (enc & 0xFFFF) != (0xF240u | (((og_value >> 11) & 1) << 10) |
+                                     ((og_value >> 12) & 0xF))) {
+    NotifyBox(3000, "OG: value 0x%x not encodable", og_value);
+    return;
+  }
+
+  ogate_mode_line();
+  before = ogate_vsize(2, 6);
+
+  memset(&p, 0, sizeof(p));
+  p.addr = (uint8_t *)(uintptr_t)OG_INSN_ADDR;
+  p.old_value = OG_INSN_OLD;
+  p.new_value = enc;
+  p.size = 4;
+  p.is_instruction = 1;
+  p.keep_rom_memtype = 1;
+  p.description = "ogate vsize constant";
+
+  rc_res = mmu_reserve_pages_for_patches(&p, 1);
+  rc = apply_patches(&p, 1);
+  after = ogate_vsize(2, 6);
+
+  snprintf(b, sizeof(b),
+           "apply rc_res=%d rc=%d old_insn=0x%08X new_insn=0x%08X target=%d "
+           "vsize %d -> %d irqoff=%dus\n",
+           rc_res, rc, (unsigned)OG_INSN_OLD, (unsigned)enc, og_value, before,
+           after, (int)mmu_patch_max_irqoff_us);
+  ogate_log(b);
+
+  if (rc == E_PATCH_OK) {
+    og_applied = 1;
+    snprintf(ogate_msg, sizeof(ogate_msg), "on (%d -> %d)", before, after);
+    NotifyBox(4000, "OG vsize: %d -> %d\n(reboot to clear)", before, after);
+  } else {
+    snprintf(ogate_msg, sizeof(ogate_msg), "fail rc=%d", rc);
+    NotifyBox(3500, "OG patch failed rc=0x%x", (unsigned)rc);
+  }
+}
+
+static uint32_t og_tbl_paddrs[OG_TBL_COUNT];
+static int og_tbl_np;
+
+void ogate_table_apply(void *priv, int delta) {
+  struct og_ae_cell cells[OG_TBL_COUNT];
+  char b[256];
+  int i, rc, rc_res = 0, row_count = 0;
+  (void)priv;
+  (void)delta;
+
+  if (og_tbl_applied) {
+    NotifyBox(2500, "OG: table already patched");
+    return;
+  }
+
+  ogate_mode_line();
+  /* The menu clamps og_th to 480..4320, but a hand-written OGATE.CFG (or a file
+   * from an older build) is not clamped: writing an absurd height into the
+   * 3840x2160 records would corrupt the size table. Clamp before use. */
+  if (og_th < 480 || og_th > 4320) {
+    int clamped = og_th < 480 ? 480 : 4320;
+    snprintf(b, sizeof(b),
+             "table: ogate.th=%d out of 480..4320, clamped to %d\n", og_th,
+             clamped);
+    ogate_log(b);
+    og_th = clamped;
+  }
+  memset(cells, 0, sizeof(cells));
+  /* A hardware run left ogate.rec = 0 in ML/SETTINGS/ogate.cfg, which aborted
+   * the whole 4K table patch ("out of range 7..13") even though the user asked
+   * for all seven records. Anything outside the record window now means "all".
+   */
+  if (og_rec != -1 && (og_rec < (int)OG_TBL_FIRST ||
+                       og_rec >= (int)(OG_TBL_FIRST + OG_TBL_COUNT))) {
+    ogate_log("table: ogate.rec outside 7..13, treating as all (-1)\n");
+    og_rec = -1;
+  }
+  for (i = 0; i < OG_TBL_COUNT; i++) {
+    uint32_t rec = OG_TBL_BASE + (uint32_t)(OG_TBL_FIRST + i) * OG_TBL_STRIDE;
+    if (og_rec != -1 && (int)(OG_TBL_FIRST + i) != og_rec) {
+      snprintf(b, sizeof(b), "table: skip rec[%d] (ogate.rec=%d)\n",
+               OG_TBL_FIRST + i, og_rec);
+      ogate_log(b);
+      continue;
+    }
+    uint32_t h = *(volatile uint32_t *)(rec + 4);
+    /* Never write a record whose height is not the stock 2160: a second
+     * apply, a different firmware or a half-reverted table must not be
+     * silently overwritten. Refuse the whole batch instead. */
+    if (h != 2160u || *(volatile uint32_t *)(rec + 0) != 3840u) {
+      snprintf(
+          b, sizeof(b),
+          "table: rec[%d] @0x%08X is %d x %d, expected 3840 x 2160 - refused\n",
+          OG_TBL_FIRST + i, (unsigned)rec, (int)*(volatile uint32_t *)(rec + 0),
+          (int)h);
+      ogate_log(b);
+      NotifyBox(4000, "OG table: record %d not stock", OG_TBL_FIRST + i);
+      return;
+    }
+    cells[row_count].addr = rec + 4u;
+    cells[row_count].stock = h;
+    cells[row_count].val = (uint32_t)og_th;
+    row_count++;
+    snprintf(b, sizeof(b), "  rec[%d] @0x%08X: %d -> %d\n", OG_TBL_FIRST + i,
+             (unsigned)(rec + 4), (int)h, og_th);
+    ogate_log(b);
+  }
+
+  if (row_count == 0) {
+    ogate_log("table: nothing selected\n");
+    return;
+  }
+  rc = ogate_apply_cells(cells, row_count, "ogate 4K table height",
+                         og_tbl_paddrs, &og_tbl_np, &rc_res, 0);
+
+  snprintf(b, sizeof(b),
+           "table apply rc_res=%d rc=%d count=%d target=%d rec=%d\n", rc_res,
+           rc, row_count, og_th, og_rec);
+  ogate_log(b);
+
+  if (rc == E_PATCH_OK) {
+    og_tbl_applied = 1;
+    NotifyBox(4000, "OG table: %d rec -> %d\n(reboot to clear)", row_count,
+              og_th);
+  } else {
+    NotifyBox(3500, "OG table patch failed rc=0x%x", (unsigned)rc);
+  }
+}
+
+void ogate_table_report(void *priv, int delta) {
+  char b[256];
+  int i;
+  (void)priv;
+  (void)delta;
+  ogate_mode_line();
+  ogate_log("table report:\n");
+  for (i = 0; i < 8; i++) {
+    uint32_t rec = OG_TBL_BASE + (uint32_t)i * OG_TBL_STRIDE;
+    snprintf(b, sizeof(b), "  rec[%d] %d x %d\n", i,
+             (int)*(volatile uint32_t *)(rec + 0),
+             (int)*(volatile uint32_t *)(rec + 4));
+    ogate_log(b);
+  }
+  NotifyBox(3000, "OG table logged");
+}
+
+int og_timing_applied = 0;
+/* Patch #15: col 13 timing for slot 0. 30p copies factory row 11 (T2 1244,
+ * T6 12192 us); 25/24p copy factory row 12 (T2 2068, T6 18281 us). */
+static const struct og_ae_cell og_r8_timing_slot0_cells[10] = {
+    {0xE138D180u, 0x08CF0000u,
+     0x08D10000u}, /* T0 VTOTAL fps2: 2255 -> 2257 (row 11/12) */
+    {0xE138D184u, 0x0B020A8Fu,
+     0x0B060A92u}, /* T0 VTOTAL fps3/4: 2703/2818 -> 2706/2822 (row 12) */
+    {0xE138D608u, 0x04960000u,
+     0x04DC0000u}, /* T2 RO_HD  fps2 (30p): 1174 -> 1244 (Canon row 11 fps2) */
+    {0xE138D60Cu, 0x04960496u,
+     0x08140814u}, /* T2 RO_HD  fps3/4 (25/24p): 1174 -> 2068 (proven row 12) */
+    {0xE138D84Cu, 0x00CA0000u, 0x00A90000u}, /* T3 START  fps2: 202 -> 169 */
+    {0xE138D850u, 0x00CA00CAu, 0x00A900A9u}, /* T3 START  fps3/4: 202 -> 169 */
+    {0xE138DA90u, 0x031F0000u, 0x031E0000u}, /* T4 HTOTAL fps2: 799 -> 798 */
+    {0xE138DA94u, 0x031F031Fu, 0x031E031Eu}, /* T4 HTOTAL fps3/4: 799 -> 798 */
+    {0xE138DF18u, 0x2DA60000u, 0x2FA00000u}, /* T6 ESYNC2 fps2 (30p): 11686 ->
+                                                12192 us (Canon row 11 fps2) */
+    {0xE138DF1Cu, 0x2DA62DA6u, 0x47694769u}, /* T6 RO_US  fps3/4 (25/24p): 11686
+                                                -> 18281 us (proven row 12) */
+};
+
+/* Row 6 (50/60p) -> slot 0 timing: 50p T2 1060 -> 1244, T6 -> 12192 us (factory
+ * row 11); 60p keeps T2 1060. Stock 1060 at 50p cut the readout at ~row 3564. */
+static const struct og_ae_cell og_r8_hfr_slot0_cells[5] = {
+    {0xE138D090u, 0x05470467u,
+     0x05490469u}, /* row6 T0 60p/50p: 1127/1351 -> 1129/1353 */
+    {0xE138D518u, 0x04240424u,
+     0x04DC0424u}, /* row6 T2 60p/50p: 1060/1060 -> 1060/1244 (50p slot0) */
+    {0xE138D75Cu, 0x00A800A8u,
+     0x00A900A9u}, /* row6 T3 60p/50p: 168 -> 169 (slot0) */
+    {0xE138D9A0u, 0x031F031Fu,
+     0x031E031Eu}, /* row6 T4 60p/50p: 799 -> 798 (slot0 HD-1=797) */
+    {0xE138DE28u, 0x2A5B2A5Bu,
+     0x2FA02A50u}, /* row6 T6 60p/50p: 10843 -> 10832/12192 us (50p slot0) */
+};
+
+uint32_t og_timing_paddrs[16];
+int og_timing_np;
+
+void ogate_timing_apply(void *priv, int delta) {
+  char b[160];
+  int rc, rc_res = 0;
+
+  (void)priv;
+  (void)delta;
+  if (og_timing_applied)
+    return;
+  rc = ogate_apply_cells(og_r8_timing_slot0_cells, 10, "ogate timing T0..T6",
+                         og_timing_paddrs, &og_timing_np, &rc_res, 0);
+  snprintf(b, sizeof(b),
+           "timing apply n=10 (%d slots) rc_res=%d rc=%d t2_30=0x%08X "
+           "t2=0x%08X t4=0x%08X t6_30=0x%08X t6=0x%08X\n",
+           og_timing_np, rc_res, rc,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D608u,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D60Cu,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DA94u,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DF18u,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DF1Cu);
+  ogate_log(b);
+  if (rc != E_PATCH_OK)
+    return;
+  if (og_allow_hfr) {
+    int hfr_n = 0, hfr_res = 0;
+    int hrc = ogate_apply_cells(
+        og_r8_hfr_slot0_cells, 5, "ogate row6 slot0 50/60p timing",
+        &og_timing_paddrs[og_timing_np], &hfr_n, &hfr_res, 0);
+    if (hrc == E_PATCH_OK)
+      og_timing_np += hfr_n;
+    snprintf(b, sizeof(b),
+             "timing: row6->slot0 50/60p rc=%d(res=%d,n=%d) t0=0x%08X "
+             "t2=0x%08X t4=0x%08X t6=0x%08X\n",
+             hrc, hfr_res, hfr_n,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D090u,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D518u,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138D9A0u,
+             (unsigned)*(volatile uint32_t *)(uintptr_t)0xE138DE28u);
+    ogate_log(b);
+  }
+  og_timing_applied = 1;
+}
+
+/* daf_mode 4 -> 2 for the 8 row-13 modes (0xE0C22778): slot 0 maps to row 1,
+ * whose col 4 has 0xFFFFFFFF sentinels (assert line 1757). One merged slot. */
+static const struct og_ae_cell og_r8_dafmode_cells[7] = {
+    {0xE0C2277Cu, 0xD03B2833u,
+     0xD0392833u}, /* mode 51 (0x33): beq -> movs r4,#2 */
+    {0xE0C227A4u, 0x3F35373Fu,
+     0x3F35353Fu}, /* mode 27 (0x1B) byte[1]: 0x37 -> 0x35 */
+    {0xE0C227ACu, 0x3F3F373Bu,
+     0x3F3F353Bu}, /* mode 35 (0x23) byte[1]: 0x37 -> 0x35 */
+    {0xE0C227B4u, 0x00353537u,
+     0x00353535u}, /* mode 42 (0x2A) byte[0]: 0x37 -> 0x35 */
+    {0xE0C227C4u, 0x181A1A18u,
+     0x18181A18u}, /* mode 54 (0x36) byte[2]: 0x1A -> 0x18 */
+    {0xE0C227E8u, 0x18221A1Au,
+     0x18221818u}, /* modes 88,89 (0x58,0x59) bytes[0..1]: 0x1A -> 0x18 */
+    {0xE0C227ECu, 0x1822181Au,
+     0x18221818u}, /* mode 92 (0x5C) byte[0]: 0x1A -> 0x18 */
+};
+
+static uint32_t og_dafcap_ram[(OG_DAFCAP_MAIN_CNT + OG_DAFCAP_FACT_CNT) * 3u]
+    __attribute__((aligned(32)));
+
+static uint32_t og_dafcap_paddrs[2];
+static int og_dafcap_np;
+static uint32_t og_slot_paddrs[2];
+static int og_slot_np;
+static uint32_t og_dafmode_paddrs[1];
+static int og_dafmode_np;
+
+static int ogate_is_row13_mode(uint32_t m) {
+  return m == 27u || m == 35u || m == 42u || m == 51u || m == 54u || m == 88u ||
+         m == 89u || m == 92u;
+}
+
+static int ogate_is_row6_mode(uint32_t m) {
+  return m == 28u || m == 43u || m == 44u || m == 52u || m == 55u || m == 91u;
+}
+
+static uint32_t ogate_patch_dafcap_table(uint32_t rom_base, uint32_t *dst,
+                                         uint32_t cnt) {
+  uint32_t i, hits = 0;
+
+  memcpy(dst, (const void *)(uintptr_t)rom_base, cnt * 12u);
+  for (i = 0; i < cnt; i++) {
+    uint32_t *e = dst + i * 3u;
+    if (ogate_is_row13_mode(e[0]) && e[1] == 4u) {
+      e[1] = 2u;
+      e[2] = 6u; /* Hadi=0: 6024x824 matching ImageSequenceParam slot0 col2 */
+      hits++;
+    } else if (og_allow_hfr && ogate_is_row6_mode(e[0]) && e[1] == 2u &&
+               e[2] == 4u) {
+      e[2] = 6u; /* row 6 (50/60p) -> slot 0 6024x824 matching
+                    ImageSequenceParam slot0 col2 */
+    }
+  }
+  return hits;
+}
+
+static void ogate_slot_remap_apply(void *priv, int delta) {
+  struct og_ae_cell cells[2], dc_cells[2];
+  char b[180];
+  int ncells = 0, rc, rc_res = 0, rc_dm, rc_res_dm = 0, rc_dc, rc_res_dc = 0;
+  uint32_t cur, cur6, hits0, hits1;
+  uint32_t *t0 = &og_dafcap_ram[0];
+  uint32_t *t1 = &og_dafcap_ram[OG_DAFCAP_MAIN_CNT * 3u];
+
+  (void)priv;
+  (void)delta;
+  if (og_slot_applied)
+    return;
+  cur = *(volatile uint32_t *)(uintptr_t)OG_SLOT_ROW13_ADDR;
+  if (cur != OG_SLOT_ROW13_OLD) {
+    snprintf(b, sizeof(b), "slot13: @0x%08X is %d not %d - refused\n",
+             (unsigned)OG_SLOT_ROW13_ADDR, (int)cur, (int)OG_SLOT_ROW13_OLD);
+    ogate_log(b);
+    NotifyBox(3500, "OG slot13: word not stock");
+    return;
+  }
+  if (og_allow_hfr) {
+    cur6 = *(volatile uint32_t *)(uintptr_t)OG_SLOT_ROW6_ADDR;
+    if (cur6 != OG_SLOT_ROW6_OLD) {
+      snprintf(b, sizeof(b), "slot6: @0x%08X is %d not %d - refused\n",
+               (unsigned)OG_SLOT_ROW6_ADDR, (int)cur6, (int)OG_SLOT_ROW6_OLD);
+      ogate_log(b);
+      NotifyBox(3500, "OG slot6: word not stock");
+      return;
+    }
+  }
+
+  hits0 = ogate_patch_dafcap_table(OG_DAFCAP_MAIN_BASE, t0, OG_DAFCAP_MAIN_CNT);
+  hits1 = ogate_patch_dafcap_table(OG_DAFCAP_FACT_BASE, t1, OG_DAFCAP_FACT_CNT);
+  if (hits0 != 8u || hits1 != 8u) {
+    snprintf(b, sizeof(b), "dafcap: bad hits %d/%d (expected 8/8)\n",
+             (int)hits0, (int)hits1);
+    ogate_log(b);
+    NotifyBox(3500, "OG dafcap: table mismatch");
+    return;
+  }
+  ogate_clean_ram_range((uint32_t)(uintptr_t)og_dafcap_ram,
+                        (uint32_t)sizeof(og_dafcap_ram));
+
+  dc_cells[0].addr = OG_DAFCAP_FACT_LIT;
+  dc_cells[0].stock = OG_DAFCAP_FACT_BASE;
+  dc_cells[0].val = (uint32_t)(uintptr_t)t1;
+  dc_cells[1].addr = OG_DAFCAP_MAIN_LIT;
+  dc_cells[1].stock = OG_DAFCAP_MAIN_BASE;
+  dc_cells[1].val = (uint32_t)(uintptr_t)t0;
+  rc_dc = ogate_apply_cells(dc_cells, 2, "ogate dafcap row13 col2->6",
+                            og_dafcap_paddrs, &og_dafcap_np, &rc_res_dc, 0);
+  snprintf(b, sizeof(b),
+           "dafcap apply n=2 (%d slots) rc_res=%d rc=%d dst=0x%08X\n",
+           og_dafcap_np, rc_res_dc, rc_dc, (unsigned)(uintptr_t)t0);
+  ogate_log(b);
+  if (rc_dc != E_PATCH_OK) {
+    NotifyBox(3500, "OG dafcap patch err %d", rc_dc);
+    return;
+  }
+
+  rc_dm = ogate_apply_cells(og_r8_dafmode_cells, 7, "ogate dafmode row13 4->2",
+                            og_dafmode_paddrs, &og_dafmode_np, &rc_res_dm, 1);
+  snprintf(b, sizeof(b),
+           "dafmode apply n=7 (%d slots) rc_res=%d rc=%d w0=0x%08X\n",
+           og_dafmode_np, rc_res_dm, rc_dm,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_DAFMODE_W0_ADDR);
+  ogate_log(b);
+  if (rc_dm != E_PATCH_OK) {
+    if (og_dafcap_np > 0) {
+      ogate_unpatch_addrs(og_dafcap_paddrs, og_dafcap_np);
+      og_dafcap_np = 0;
+    }
+    NotifyBox(3500, "OG dafmode patch err %d", rc_dm);
+    return;
+  }
+
+  if (og_allow_hfr) {
+    cells[ncells].addr = OG_SLOT_ROW6_ADDR;
+    cells[ncells].stock = OG_SLOT_ROW6_OLD;
+    cells[ncells].val = OG_SLOT_ROW6_NEW;
+    ncells++;
+  }
+  cells[ncells].addr = OG_SLOT_ROW13_ADDR;
+  cells[ncells].stock = OG_SLOT_ROW13_OLD;
+  cells[ncells].val = OG_SLOT_ROW13_NEW;
+  ncells++;
+  rc = ogate_apply_cells(cells, ncells,
+                         og_allow_hfr ? "ogate slot6+13->slot0"
+                                      : "ogate slot13 row13->slot0",
+                         og_slot_paddrs, &og_slot_np, &rc_res, 0);
+  snprintf(b, sizeof(b), "slot13 apply rc_res=%d rc=%d r6=%d r13=%d\n", rc_res,
+           rc, (int)*(volatile uint32_t *)(uintptr_t)OG_SLOT_ROW6_ADDR,
+           (int)*(volatile uint32_t *)(uintptr_t)OG_SLOT_ROW13_ADDR);
+  ogate_log(b);
+  if (rc != E_PATCH_OK) {
+    if (og_dafmode_np > 0) {
+      ogate_unpatch_addrs(og_dafmode_paddrs, og_dafmode_np);
+      og_dafmode_np = 0;
+    }
+    if (og_dafcap_np > 0) {
+      ogate_unpatch_addrs(og_dafcap_paddrs, og_dafcap_np);
+      og_dafcap_np = 0;
+    }
+    return;
+  }
+  og_slot_applied = 1;
+}
+
+/* Slot 0 entry point: RAW pipe first, then move row 13 onto factory slot 0. The
+ * CMOS/DIGIC RAM blobs are not written, so the INT-10h phase stays stock. */
+int og_slot_applied = 0;
+
+void ogate_slot0_apply(void *priv, int delta) {
+  char b[200];
+
+  (void)priv;
+  (void)delta;
+  if (og_slot_applied) {
+    NotifyBox(2500, "OG: slot 0 already patched");
+    return;
+  }
+  if (RECORDING) {
+    og_slot_pending = 0;
+    ogate_log("slot0: refused while RECORDING\n");
+    NotifyBox(3000, "OG: Stop recording first");
+    return;
+  }
+  if (!ogate_safe_point()) {
+    og_slot_pending = 1;
+    ogate_log("slot0: deferred until safe point (press MENU or Photo mode)\n");
+    NotifyBox(4000, "OG: Press Canon MENU or Photo mode to apply Slot0");
+    return;
+  }
+  og_slot_pending = 0;
+  ogate_mode_line();
+
+  if (!ogate_rawpipe_apply(og_slot_mode == 1))
+    return;
+  ogate_slot_remap_apply(0, 0);
+  if (!og_slot_applied)
+    return;
+
+  ogate_arm_mode_snapshot();
+  snprintf(b, sizeof(b),
+           "slot0 apply OK: r6=%d r13=%d (factory 6192x4120), timing=%d\n",
+           (int)*(volatile uint32_t *)(uintptr_t)OG_SLOT_ROW6_ADDR,
+           (int)*(volatile uint32_t *)(uintptr_t)OG_SLOT_ROW13_ADDR,
+           og_slot_mode == 1 ? 1 : 0);
+  ogate_log(b);
+  NotifyBox(4000, "OG Slot0 3:2 + RAW Pipe ON");
+}
+
+/* Undo the imgh patches; returns 1 if anything was reverted. */
+int ogate_imgh_revert(void) {
+  char b[256];
+  if (!og_imgh_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_IMGH_COL6_ADDR);
+  unpatch_memory((uintptr_t)OG_IMGH_COL13_ADDR);
+  og_imgh_applied = 0;
+  snprintf(b, sizeof(b), "revert imgsize now: 0x%08X 0x%08X\n",
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_IMGH_COL6_ADDR,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_IMGH_COL13_ADDR);
+  ogate_log(b);
+  return 1;
+}
+
+/* Undo the slot patches; returns 1 if anything was reverted. */
+int ogate_slot_revert(void) {
+  char b[256];
+  if (!og_slot_applied)
+    return 0;
+  ogate_unpatch_addrs(og_slot_paddrs, og_slot_np);
+  og_slot_np = 0;
+  if (og_dafmode_np > 0) {
+    ogate_unpatch_addrs(og_dafmode_paddrs, og_dafmode_np);
+    og_dafmode_np = 0;
+  }
+  if (og_dafcap_np > 0) {
+    ogate_unpatch_addrs(og_dafcap_paddrs, og_dafcap_np);
+    og_dafcap_np = 0;
+  }
+  og_slot_applied = 0;
+  snprintf(b, sizeof(b),
+           "revert slot13 now=%d dafmode=0x%08X dafcap=0x%08X\n",
+           (int)*(volatile uint32_t *)(uintptr_t)OG_SLOT_ROW13_ADDR,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_DAFMODE_W0_ADDR,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_DAFCAP_MAIN_LIT);
+  ogate_log(b);
+  return 1;
+}
+
+/* Undo the senwin patches; returns 1 if anything was reverted. */
+int ogate_senwin_revert(void) {
+  char b[256];
+  if (!og_senwin_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_SENWIN_W1_ADDR);
+  unpatch_memory((uintptr_t)OG_SENWIN_W2_ADDR);
+  og_senwin_applied = 0;
+  snprintf(b, sizeof(b), "revert senwin now: 0x%08X 0x%08X\n",
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_SENWIN_W1_ADDR,
+           (unsigned)*(volatile uint32_t *)(uintptr_t)OG_SENWIN_W2_ADDR);
+  ogate_log(b);
+  return 1;
+}
+
+/* Undo the vsize patches; returns 1 if anything was reverted. */
+int ogate_vsize_revert(void) {
+  char b[256];
+  if (!og_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_INSN_ADDR);
+  og_applied = 0;
+  snprintf(b, sizeof(b),
+           "revert vsize insn @0x%08X -> reads 0x%08X, vsize(2,6)=%d\n",
+           (unsigned)OG_INSN_ADDR,
+           (unsigned)*(volatile uint32_t *)OG_INSN_ADDR, ogate_vsize(2, 6));
+  ogate_log(b);
+  return 1;
+}
+
+/* Undo the timing patches; returns 1 if anything was reverted. */
+int ogate_timing_revert(void) {
+  if (!og_timing_applied)
+    return 0;
+  ogate_unpatch_addrs(og_timing_paddrs, og_timing_np);
+  og_timing_np = 0;
+  og_timing_applied = 0;
+  ogate_log("revert timing done\n");
+  return 1;
+}
+
+/* Undo the tbl patches; returns 1 if anything was reverted. */
+int ogate_tbl_revert(void) {
+  char b[256];
+  int i;
+  if (!og_tbl_applied)
+    return 0;
+  ogate_unpatch_addrs(og_tbl_paddrs, og_tbl_np);
+  og_tbl_np = 0;
+  og_tbl_applied = 0;
+  for (i = 0; i < OG_TBL_COUNT; i++) {
+    uint32_t rec = OG_TBL_BASE + (uint32_t)(OG_TBL_FIRST + i) * OG_TBL_STRIDE;
+    snprintf(b, sizeof(b), "revert rec[%d] height now %d\n", OG_TBL_FIRST + i,
+             (int)*(volatile uint32_t *)(rec + 4));
+    ogate_log(b);
+  }
+  return 1;
+}
