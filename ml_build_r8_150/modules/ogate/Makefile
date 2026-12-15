@@ -7,6 +7,13 @@ ifeq ($(OGATE_DIAG),1)
 OG_SRCS += og_diag.c
 endif
 MODULE_CFLAGS += -DOGATE_DIAG=$(OGATE_DIAG)
+# Thumb-2 like the R8 core (platform/R8.150: -mthumb, armv7-a): ~25% smaller
+# code. Other modules stay armv5te ARM. OGATE_ARM=1 builds the old way.
+OGATE_ARM ?= 0
+ifneq ($(OGATE_ARM),1)
+override MODULE_ARCH = armv7-a
+MODULE_CFLAGS += -mthumb
+endif
 OG_OBJS = $(addprefix $(BUILD_DIR)/,$(OG_SRCS:.c=.o))
 # The pieces are linked into one object whose og*/ogate* symbols are made local
 # again, so the module exports exactly what the single-file ogate.c exported.
