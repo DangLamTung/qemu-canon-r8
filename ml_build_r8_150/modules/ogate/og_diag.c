@@ -16,7 +16,7 @@ static int og_post_rec_ticks;
 static int og_dm_arm_window;
 
 /* thresholds currently all-level-1 */
-int og_dm_dump_pending;
+static int og_dm_dump_pending;
 
 /* NULL = LIVE_DM.LOG                        */
 static uint32_t og_dm_key_log_until;
@@ -71,7 +71,7 @@ static char og_cv_sum[112];
 
 /* Count a new REC exactly once, whichever of the 1 Hz CBR and the 40 ms watchdog sees the
  * RECORDING edge first. */
-void ogate_rec_track(void) {
+static void ogate_rec_track(void) {
   uint32_t fl = cli();
   if (RECORDING && !og_rec_live) {
     og_rec_live = 1;
@@ -182,7 +182,7 @@ static void ogate_heap_snap_ex(const char *tag, int blk, char *line, int cap,
   }
 }
 
-void ogate_heap_snap(const char *tag)
+static void ogate_heap_snap(const char *tag)
 {
   char b[300];
   /* the partition tables only on the snapshots the plan reads them from, so the rolling
@@ -304,8 +304,8 @@ static int og_dm_diag;
  * The keypress CBR sees the Canon REC/BGMT event (0x2D), the watchdog (200 ms) does the
  * freeze itself and writes a dedicated DMFAIL_<n>.LOG, because ogate_safe_point() is
  * false for the whole movie LiveView and a pending dump would never run. */
-int og_dm_recwatch;
-uint32_t og_dm_press_ms;
+static int og_dm_recwatch;
+static uint32_t og_dm_press_ms;
 
 /* get_ms_clock() at arm time                */
 static uint32_t og_dm_arm_seq;
@@ -320,8 +320,8 @@ static int og_dm_rec_seen;
 static const char *og_dm_out_path;
 
 /* key-event probe deadline (ms)         */
-volatile int og_wd_running;
-volatile int og_wd_stop;
+static volatile int og_wd_running;
+static volatile int og_wd_stop;
 static volatile int og_hud_active;
 static uint32_t og_hud_arm_seq;
 static uint32_t og_hud_start_ms;
@@ -338,7 +338,7 @@ static int ogate_dm_ready(void) {
   return ogate_ram_ptr_ok(p);
 }
 
-void ogate_dm_config_classes(int diag) {
+static void ogate_dm_config_classes(int diag) {
   uint32_t dm_obj = *(volatile uint32_t *)(uintptr_t)OG_DM_OBJ_PTR;
   int i;
   uint32_t o;
@@ -403,7 +403,7 @@ void ogate_dm_arm(void) {
                 og_orcadisp_applied, (int)video_mode_fps);
 }
 
-void ogate_dm_rec_mark(const char *tag, int sec) {
+static void ogate_dm_rec_mark(const char *tag, int sec) {
   if (!og_dmlog || !ogate_dm_ready())
     return;
   DryosDebugMsg(0, 15, "[OGATE] REC %s t=%ds fps=%d slot0=%d disp=%d",
@@ -411,7 +411,7 @@ void ogate_dm_rec_mark(const char *tag, int sec) {
                 og_orcadisp_applied);
 }
 
-void ogate_dm_auto_dump(void) {
+static void ogate_dm_auto_dump(void) {
   if (!og_dmlog || !ogate_dm_ready())
     return;
   if (!(og_slot_applied || og_encpool_applied))
@@ -500,7 +500,7 @@ void ogate_dm_dump_now(void *priv, int delta) {
   NotifyBox(2500, "OG: Canon DM log dumped");
 }
 
-void ogate_log_rec_tick(int sec) {
+static void ogate_log_rec_tick(int sec) {
   char rb[200];
   uint32_t mnav_act;
   if (!(og_encpool_applied || og_slot_applied))
@@ -1255,7 +1255,7 @@ static void ogate_rec_watch_poll(void) {
   }
 }
 
-void ogate_wd_ensure(void) {
+static void ogate_wd_ensure(void) {
   if (og_wd_running)
     return;
   og_wd_stop = 0;

@@ -29,10 +29,6 @@ CONFIG_INT("ogate.inh", og_inh, 0);
  * 2 = Univisium 2.00 (1920), 3 = Scope 2.39 (1608), 4 = XPan 2.70 (1424). */
 CONFIG_INT("ogate.video_ar", og_video_ar, 0);
 
-/* NOT a config: the patches only live in the remapped RAM page, so it is gone
- * after a reboot and must never be loaded as "already applied". */
-int og_applied;
-
 /* Live View 3:2 full-screen display window (.data RAM, 0 ROM slots).
  * Expands the 16:9 letterbox display rows (0x00022B84 LCD, 0x00022D64 EVF1,
  * 0x00022F44 EVF2) to full 3:2 (900x600 / 1024x682) when Open Gate is ON. */
@@ -94,7 +90,6 @@ void ogate_report(void *priv, int delta) {
             ogate_ceil_div(200000, ogate_vsize(2, 6)));
 }
 
-int og_mnav_applied;
 volatile int og_slot_pending;
 volatile int og_apply_pending;
 

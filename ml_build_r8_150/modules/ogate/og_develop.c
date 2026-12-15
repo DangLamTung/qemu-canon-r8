@@ -1,6 +1,11 @@
-/* ogate: develop path: scaler, PostDevelop, LV window, canvas, MvRaw, DevPath. */
+/* ogate: develop / post-develop (e12): scaler, PostDevelop, LV window, canvas, DevPath. */
 
 #include "ogate.h"
+
+int og_scaler_applied = 0;
+int og_canvas_applied = 0;
+int og_postdev_applied = 0;
+int og_devpath_applied = 0;
 
 static int og_dev_apply_v(uint8_t *rec, uint32_t b0, uint32_t b1, uint32_t outH,
                           int write);
@@ -12,7 +17,7 @@ static void ogate_postdev_refresh_ratio(uint32_t th, uint32_t inH);
 
 /* Set when ogate_scaler_apply() really patched the inH-1 word, so revert() does
  * not depend on the CURRENT value of ogate.inh. */
-int og_scaler_inh_patched;
+static int og_scaler_inh_patched;
 static uint8_t *og_dev_copy;
 static uint8_t *og_md_copy;
 
@@ -320,7 +325,6 @@ void ogate_scaler_upgrade_inh(void) {
 
 static uint8_t *og_post_copy;
 static uint8_t *og_crop_copy;
-static uint8_t *og_mvraw_copy;
 static uint8_t *og_devpath_copy;
 
 /* Patch #17: AF/face canvas. Stock else-branch @0xE066BF4A hard-codes 640x426;
@@ -333,8 +337,8 @@ static const struct og_ae_cell og_r8_canvas_cells[3] = {
     {0xE066BF50u, 0x71D5F44Fu, 0xBF003901u}, /* subs r1,#1 ; nop */
 };
 
-uint32_t og_canvas_paddrs[3];
-int og_canvas_np;
+static uint32_t og_canvas_paddrs[3];
+static int og_canvas_np;
 
 void ogate_canvas_apply(void *priv, int delta) {
   char b[170];
@@ -379,7 +383,7 @@ static const struct og_lv_win_row og_lv_win_rows[3] = {
     {0x00022F44u, 900u, 600u, 84u, 506u, 131u},
 };
 
-static int og_lv_win_applied;
+static int og_lv_win_applied = 0;
 
 static void ogate_lv_win_apply(uint32_t th) {
   int i;
@@ -426,7 +430,7 @@ static void ogate_lv_win_apply(uint32_t th) {
   ogate_log(b);
 }
 
-void ogate_lv_win_revert(void) {
+static void ogate_lv_win_revert(void) {
   int i;
   if (!og_lv_win_applied)
     return;
@@ -581,124 +585,6 @@ void ogate_postdev_apply(void *priv, int delta) {
   ogate_log(b);
 }
 
-void ogate_mvraw_apply(void *priv, int delta) {
-  static const uint32_t recs[3] = {0xE2243C8Cu, 0xE2243F98u, 0xE224409Cu};
-  static const uint32_t stg2_recs[2] = {0xE2243C8Cu, 0xE224409Cu};
-  static const uint32_t side_recs[2] = {0xE22452E4u, 0xE22453F8u};
-  static const struct og_cmos_cell edits[11] = {
-      {0x20u, 3496u, 4120u}, {0x3Cu, 102u, 98u},    {0x44u, 3388u, 4020u},
-      {0x4Cu, 1796u, 2108u}, {0x5Cu, 3496u, 4120u}, {0x68u, 102u, 98u},
-      {0x70u, 3388u, 4020u}, {0x80u, 3388u, 4020u}, {0x88u, 1694u, 2010u},
-      {0xA0u, 3387u, 4019u}, {0xB0u, 3388u, 4020u},
-  };
-  static const struct og_cmos_cell stg2_edits[11] = {
-      {0xB8u, 1u, 0u},
-      {0xC0u, 3384u, 4020u},
-      {0xC8u, 2u, 1u},
-      {0xD0u, 2u, 1u},
-      {0xD8u, 0x00020003u, 0x00010003u},
-      {0xDCu, 0x00030004u, 0x00030002u},
-      {0xE0u, 1u, 3u},
-      {0xE4u, 4016u, 2008u},
-      {0xE8u, 2256u, 1340u},
-      {0xF4u, 4016u, 2008u},
-      {0xF8u, 2256u, 1340u},
-  };
-  static const struct og_cmos_cell sub2_edits[11] = {
-      {0x1Cu, 4015u, 2007u},
-      {0x20u, 2255u, 1339u},
-      {0x28u, 0u, 2u},
-      {0x2Cu, 4016u, 2008u},
-      {0x30u, 2256u, 1336u},
-      {0x44u, 2007u, 1003u},
-      {0x48u, 1127u, 667u},
-      {0x54u, 2008u, 1004u},
-      {0x58u, 1128u, 668u},
-      {0x5Cu, 0x020F0202u, 0x010F0101u},
-      {0x60u, 0x0A010201u, 0x00010101u},
-  };
-  char b[180];
-  uint32_t base_dst, o;
-  int r, e;
-
-  (void)priv;
-  (void)delta;
-  if (og_mvraw_applied)
-    return;
-  if (!og_mvraw_copy)
-    og_mvraw_copy = malloc(OG_MVRAW_LEN);
-  if (!og_mvraw_copy) {
-    ogate_log("mvraw: malloc failed\n");
-    return;
-  }
-
-  base_dst = (uint32_t)(uintptr_t)og_mvraw_copy;
-  memcpy(og_mvraw_copy, (const void *)(uintptr_t)OG_MVRAW_LO, OG_MVRAW_LEN);
-  for (o = 0; o < OG_MVRAW_LEN; o += 4u) {
-    uint32_t *w = (uint32_t *)(void *)(og_mvraw_copy + o);
-    if (*w >= OG_MVRAW_LO && *w < OG_MVRAW_HI)
-      *w = (*w - OG_MVRAW_LO) + base_dst;
-  }
-
-  for (r = 0; r < 3; r++) {
-    for (e = 0; e < 11; e++) {
-      uint32_t *w =
-          (uint32_t *)(void *)(og_mvraw_copy +
-                               (recs[r] + edits[e].off - OG_MVRAW_LO));
-      if (*w != edits[e].stock) {
-        snprintf(b, sizeof(b), "mvraw: rec[%d]+0x%02X is %d not %d\n", r,
-                 (unsigned)edits[e].off, (int)*w, (int)edits[e].stock);
-        ogate_log(b);
-        return;
-      }
-      *w = edits[e].val;
-    }
-  }
-  for (r = 0; r < 2; r++) {
-    for (e = 0; e < 11; e++) {
-      uint32_t *w = (uint32_t *)(void *)(og_mvraw_copy +
-                                         (stg2_recs[r] + stg2_edits[e].off -
-                                          OG_MVRAW_LO));
-      if (*w != stg2_edits[e].stock) {
-        snprintf(b, sizeof(b), "mvraw: stg2[%d]+0x%02X is %d not %d\n", r,
-                 (unsigned)stg2_edits[e].off, (int)*w,
-                 (int)stg2_edits[e].stock);
-        ogate_log(b);
-        return;
-      }
-      *w = stg2_edits[e].val;
-    }
-  }
-  for (e = 0; e < 11; e++) {
-    uint32_t *w =
-        (uint32_t *)(void *)(og_mvraw_copy +
-                             (0xE2245A70u + sub2_edits[e].off - OG_MVRAW_LO));
-    if (*w != sub2_edits[e].stock) {
-      snprintf(b, sizeof(b), "mvraw: sub2+0x%02X is %d not %d\n",
-               (unsigned)sub2_edits[e].off, (int)*w, (int)sub2_edits[e].stock);
-      ogate_log(b);
-      return;
-    }
-    *w = sub2_edits[e].val;
-  }
-  for (r = 0; r < 2; r++) {
-    uint32_t *w =
-        (uint32_t *)(void *)(og_mvraw_copy + (side_recs[r] - OG_MVRAW_LO));
-    if (w[0x10u / 4u] != 7u || w[0x14u / 4u] != 6016u ||
-        w[0x18u / 4u] != 3374u) {
-      snprintf(b, sizeof(b), "mvraw: side[%d] mismatch y=%d %dx%d\n", r,
-               (int)w[4], (int)w[5], (int)w[6]);
-      ogate_log(b);
-      return;
-    }
-    w[0x10u / 4u] = 323u;
-  }
-
-  ogate_clean_ram_range(base_dst, OG_MVRAW_LEN);
-  ogate_apply_lit_patch(OG_MVRAW_LIT, OG_MVRAW_LO, base_dst,
-                        "ogate MvRawPro 3:2 table", "mvraw", &og_mvraw_applied);
-}
-
 void ogate_devpath_apply(void *priv, int delta) {
   struct patch p[4];
   char b[200];
@@ -793,4 +679,55 @@ void ogate_devpath_apply(void *priv, int delta) {
   ogate_log(b);
   if (rc == E_PATCH_OK)
     og_devpath_applied = 1;
+}
+
+/* Undo the postdev patches; returns 1 if anything was reverted. */
+int ogate_postdev_revert(void) {
+  int i;
+  if (!og_postdev_applied)
+    return 0;
+  for (i = 0; i < OG_POST_SLOTS_N; i++) {
+    *(volatile uint32_t *)(uintptr_t)og_post_slots[i] = og_post_stock[i];
+    ogate_clean_ram_u32(og_post_slots[i]);
+  }
+  ogate_lv_win_revert();
+  og_postdev_applied = 0;
+  ogate_log("revert postdev done\n");
+  return 1;
+}
+
+/* Undo the canvas patches; returns 1 if anything was reverted. */
+int ogate_canvas_revert(void) {
+  if (!og_canvas_applied)
+    return 0;
+  ogate_unpatch_addrs(og_canvas_paddrs, og_canvas_np);
+  og_canvas_np = 0;
+  og_canvas_applied = 0;
+  ogate_log("revert canvas done\n");
+  return 1;
+}
+
+/* Undo the devpath patches; returns 1 if anything was reverted. */
+int ogate_devpath_revert(void) {
+  if (!og_devpath_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_DEVPATH_LIT0);
+  unpatch_memory((uintptr_t)OG_DEVPATH_LIT1);
+  unpatch_memory((uintptr_t)OG_DEVPATH_LIT2);
+  unpatch_memory((uintptr_t)OG_DEVPATH_LIT3);
+  og_devpath_applied = 0;
+  ogate_log("revert devpath done\n");
+  return 1;
+}
+
+/* Undo the scaler patches; returns 1 if anything was reverted. */
+int ogate_scaler_revert(void) {
+  if (!og_scaler_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_DEV_LIT);
+  unpatch_memory((uintptr_t)OG_MD_LIT);
+  og_scaler_applied = 0;
+  og_scaler_inh_patched = 0;
+  ogate_log("revert scaler done\n");
+  return 1;
 }

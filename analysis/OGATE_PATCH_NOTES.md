@@ -43,7 +43,7 @@ entry names the source file and the symbol it documents.
  * 1 */
 ```
 
-## og_encoder.c: `og_r8_enc_hevc_uhd_extra_cells`
+## og_memory.c: `og_r8_enc_hevc_uhd_extra_cells`
 
 ```c
 /* The HEVC 10-bit UHD rows that the encpool groups above do NOT cover. They are still
@@ -57,7 +57,7 @@ entry names the source file and the symbol it documents.
  * kbps>=170000 and level<60. */
 ```
 
-## og_encoder.c: `og_r8_enc_suitea80_hfr10_cells`
+## og_memory.c: `og_r8_enc_suitea80_hfr10_cells`
 
 ```c
 /* 10-bit 50p: redirect Suite A to the 166.08 MiB heap-5 layout (kind 1 constructor).
@@ -68,7 +68,7 @@ entry names the source file and the symbol it documents.
  * at 0xE0770BCC is `bl 0xE076F78A` = word 0xFDDDF7FE; `bl 0xE076F8C4` = 0xFE7AF7FE. */
 ```
 
-## og_encoder.c: `og_r8_enc_ring_hfr_cells`
+## og_memory.c: `og_r8_enc_ring_hfr_cells`
 
 ```c
 /* HFR-only (50/60p) FULL STOCK Ring=7 + CME=10 encoder pool:
@@ -126,7 +126,7 @@ entry names the source file and the symbol it documents.
  *   4 = 2.70:1 XPan Video (3840x1424) */
 ```
 
-## og_modes.c: `ogate_run_boot_hooks`
+## og_presets.c: `ogate_run_boot_hooks`
 
 ```c
 /* Boot hooks are DEFERRED: a .RUN file on the card used to make this module
@@ -136,7 +136,7 @@ entry names the source file and the symbol it documents.
  * They now run ~4 s after boot from ogate_repatch_cbr. */
 ```
 
-## og_modes.c: `ogate_apply_height`
+## og_presets.c: `ogate_apply_height`
 
 ```c
 /* Apply an output height: revert whatever the previous height applied, then
@@ -464,7 +464,7 @@ entry names the source file and the symbol it documents.
  * merge into 1 MAX_PATCHES slot via ogate_apply_cells(..., is_insn=1). */
 ```
 
-## og_sensor.c: `og_r8_hivshd_tbl_cells`
+## og_rawfe.c: `og_r8_hivshd_tbl_cells`
 
 ```c
 /* Patch #17b (HIVSHD 3:2 calibration lookup on single ROM page 0xE0610000, 2
@@ -505,7 +505,7 @@ entry names the source file and the symbol it documents.
  */
 ```
 
-## og_sensor.c: `ogate_rawpipe_apply`
+## og_rawfe.c: `ogate_rawpipe_apply`
 
 ```c
 /* RAW-pipe prerequisites, applied BEFORE the sensor readout widens:

@@ -115,15 +115,12 @@ struct og_lv_win_row {
   uint32_t stk_h, stk_y;
 };
 
-/* config (og_menu.c) and shared state */
+/* og_menu.c: menu, config and module state */
 extern int og_value;
 extern int og_th;
 extern int og_rec;
 extern int og_inh;
 extern int og_video_ar;
-extern int og_applied;
-extern char ogate_msg[64];
-extern volatile int og_log_dirty;
 extern int og_lvfull;
 extern int og_shd_off;
 extern int og_shd_h;
@@ -132,84 +129,12 @@ extern int og_slot_mode;
 extern int og_orca_disp;
 extern int og_dmlog;
 extern int og_livelog;
-extern int og_pbidx_applied;
-extern int og_enccls_applied;
-extern int og_imgh_applied;
-extern int og_senwin_applied;
-extern int og_live_armed;
-extern uint32_t og_tbl_paddrs[OG_TBL_COUNT];
-extern int og_tbl_np;
-extern int og_tbl_applied;
-extern int og_lvl_applied;
-extern int og_scaler_applied;
-extern int og_scaler_inh_patched;
-extern int og_encpool_applied;
-extern int og_encsz_applied;
-extern int og_orcap_applied;
-extern int og_devpath_applied;
-extern int og_orcactrl_applied;
-extern int og_ae_applied;
-extern int og_canvas_applied;
-extern int og_postdev_applied;
-extern int og_timing_applied;
-extern int og_sapall_applied;
-extern int og_mvraw_applied;
-extern int og_sapio_applied;
-extern int og_obi_applied;
-extern int og_shditg_applied;
-extern int og_cshd_applied;
-extern int og_mnav_applied;
 extern volatile int og_slot_pending;
 extern volatile int og_apply_pending;
-extern volatile int og_defer_revert;
-extern int og_hivtbl_applied;
-extern int og_armed_valid;
-extern int og_allow_hfr;
-extern int og_hfr_10bit;
-extern volatile int og_mode_changed;
-extern int og_applied_th;
-extern int og_live_applied;
-extern uint32_t og_live_addr[8];
-extern uint32_t og_live_old[8];
-extern int og_live_n;
-extern int og_enclive_applied;
-extern uint32_t og_enclive_addr[16];
-extern uint32_t og_enclive_old[16];
-extern int og_enclive_n;
-extern int og_auto_return_lv;
-extern int og_safe_ticks;
-extern int og_slot_applied;
-extern int og_dm_dump_pending;
-extern int og_dm_recwatch;
-extern uint32_t og_dm_press_ms;
-extern volatile int og_wd_running;
-extern volatile int og_wd_stop;
-extern int og_orcadisp_applied;
-extern uint32_t og_ae_paddrs[14];
-extern int og_ae_np;
-extern uint32_t og_canvas_paddrs[3];
-extern int og_canvas_np;
-extern const uint32_t og_post_slots[OG_POST_SLOTS_N];
-extern const uint32_t og_post_stock[OG_POST_SLOTS_N];
-extern uint32_t og_encpool_paddrs[24];
-extern int og_encpool_np;
-extern uint32_t og_timing_paddrs[16];
-extern int og_timing_np;
-extern uint32_t og_sapall_paddrs[26];
-extern int og_sapall_np;
-extern uint32_t og_hivtbl_paddrs[4];
-extern int og_hivtbl_np;
-extern uint32_t og_cshd_paddrs[2];
-extern int og_cshd_np;
-extern uint8_t og_mnav_kind[10];
-extern uint32_t og_dafcap_paddrs[2];
-extern int og_dafcap_np;
-extern uint32_t og_slot_paddrs[2];
-extern int og_slot_np;
-extern uint32_t og_dafmode_paddrs[1];
-extern int og_dafmode_np;
+void ogate_report(void *priv, int delta);
 
-/* cross-file functions */
+/* og_core.c: shared helpers: logging, cache clean, patch helpers */
+extern volatile int og_log_dirty;
 int ogate_ceil_div(int a, int b);
 void ogate_mode_line(void);
 int ogate_vsize(int mode, int subarg);
@@ -219,33 +144,12 @@ uint32_t ogate_encode_movw(uint32_t rd, uint32_t imm);
 void ogate_log_ram(const char *s);
 void ogate_log_flush(int allow_rec);
 void ogate_log(const char *s);
-void ogate_sizeindex_apply(void *priv, int delta);
-void ogate_encsize_apply(void *priv, int delta);
-void ogate_imgsize_apply(void *priv, int delta);
-void ogate_senwin_apply(void *priv, int delta);
-void ogate_apply(void *priv, int delta);
-void ogate_table_apply(void *priv, int delta);
-void ogate_table_report(void *priv, int delta);
-void ogate_report(void *priv, int delta);
 uint32_t ogate_gcd(uint32_t a, uint32_t b);
 int og_cell32(uint8_t *base, uint32_t off, uint32_t val, int write);
-void ogate_scaler_apply(void *priv, int delta);
-void ogate_scaler_upgrade_inh(void);
-void ogate_enclevel_apply(void *priv, int delta);
-void ogate_arm_mode_snapshot(void);
-void ogate_encsize2_apply(void *priv, int delta);
-void ogate_live_apply(void *priv, int delta);
-void ogate_encsize_live_apply(void *priv, int delta);
 void ogate_record_ram_write(uint32_t *addrs, uint32_t *olds, int *n,
                                    int max_n, uint32_t addr, uint32_t oldv);
-void ogate_live_repatch(void);
 uint32_t ogate_rd32(uint32_t a);
-void ogate_rec_track(void);
-void ogate_heap_snap(const char *tag);
-void ogate_heap_snap_menu(void *priv, int delta);
-void ogate_orcaparam_apply(void *priv, int delta);
 uint32_t ogate_encode_cmp_r1_imm(uint32_t v);
-void ogate_orcactrl_apply(void *priv, int delta);
 int ogate_ram_ptr_ok(uint32_t v);
 int ogate_safe_point(void);
 int ogate_apply_cells(const struct og_ae_cell *cells, int count,
@@ -255,29 +159,118 @@ void ogate_unpatch_addrs(const uint32_t *addrs, int n);
 void ogate_apply_lit_patch(uint32_t lit_addr, uint32_t stock,
                                   uint32_t new_val, const char *desc,
                                   const char *tag, int *flag);
+int ogate_popcount32(uint32_t v);
+void ogate_pre_reserve_mmu(int want_og);
+
+/* og_sensor.c: sensor readout: image size, window, timing, slot remap */
+extern int og_applied;
+extern char ogate_msg[64];
+extern int og_imgh_applied;
+extern int og_senwin_applied;
+extern int og_tbl_applied;
+extern int og_timing_applied;
+extern int og_slot_applied;
+extern uint32_t og_timing_paddrs[16];
+extern int og_timing_np;
+void ogate_imgsize_apply(void *priv, int delta);
+void ogate_senwin_apply(void *priv, int delta);
+void ogate_apply(void *priv, int delta);
+void ogate_table_apply(void *priv, int delta);
+void ogate_table_report(void *priv, int delta);
+void ogate_slot0_apply(void *priv, int delta);
+int ogate_imgh_revert(void);
+int ogate_slot_revert(void);
+int ogate_senwin_revert(void);
+int ogate_vsize_revert(void);
+int ogate_timing_revert(void);
+int ogate_tbl_revert(void);
+void ogate_timing_apply(void *priv, int delta);
+
+/* og_rawfe.c: raw front-end (e00): AE, SAP, ObInteg, shading, MvRawPro */
+extern int og_ae_applied;
+extern int og_sapall_applied;
+extern int og_mvraw_applied;
+extern int og_sapio_applied;
+extern int og_obi_applied;
+extern int og_shditg_applied;
+extern int og_cshd_applied;
+extern int og_hivtbl_applied;
+int ogate_cshd_revert(void);
+int ogate_shditg_revert(void);
+int ogate_obi_revert(void);
+int ogate_sapio_revert(void);
+int ogate_mvraw_revert(void);
+int ogate_hivtbl_revert(void);
+int ogate_sapall_revert(void);
+int ogate_ae_revert(void);
+int ogate_rawpipe_apply(int with_timing);
+
+/* og_develop.c: develop / post-develop (e12): scaler, canvas, LV window, devpath */
+extern int og_scaler_applied;
+extern int og_devpath_applied;
+extern int og_canvas_applied;
+extern int og_postdev_applied;
+extern const uint32_t og_post_slots[OG_POST_SLOTS_N];
+extern const uint32_t og_post_stock[OG_POST_SLOTS_N];
+void ogate_scaler_apply(void *priv, int delta);
+void ogate_scaler_upgrade_inh(void);
 void ogate_canvas_apply(void *priv, int delta);
-void ogate_lv_win_revert(void);
 void ogate_postdev_apply(void *priv, int delta);
+void ogate_devpath_apply(void *priv, int delta);
+int ogate_postdev_revert(void);
+int ogate_canvas_revert(void);
+int ogate_devpath_revert(void);
+int ogate_scaler_revert(void);
+
+/* og_orca.c: Orca (YUV/display) patches */
+extern int og_orcap_applied;
+extern int og_orcactrl_applied;
+extern int og_orcadisp_applied;
+void ogate_orcaparam_apply(void *priv, int delta);
+void ogate_orcactrl_apply(void *priv, int delta);
+int ogate_orcadisp_revert(void);
+int ogate_orcactrl_revert(void);
+int ogate_orcap_revert(void);
+
+/* og_encoder.c: encoder: size index, level, live re-patch */
+extern int og_pbidx_applied;
+extern int og_enccls_applied;
+extern int og_live_armed;
+extern int og_lvl_applied;
+extern int og_encsz_applied;
+extern int og_live_applied;
+extern int og_enclive_applied;
+void ogate_sizeindex_apply(void *priv, int delta);
+void ogate_encsize_apply(void *priv, int delta);
+void ogate_enclevel_apply(void *priv, int delta);
+void ogate_encsize2_apply(void *priv, int delta);
+void ogate_live_apply(void *priv, int delta);
+void ogate_encsize_live_apply(void *priv, int delta);
+void ogate_live_repatch(void);
+int ogate_pbidx_revert(void);
+int ogate_enccls_revert(void);
+int ogate_lvl_revert(void);
+int ogate_enclive_revert(void);
+int ogate_live_revert(void);
+int ogate_encsz_revert(void);
+
+/* og_memory.c: memory: encoder pools, MemoryNavigator */
+extern int og_encpool_applied;
+extern int og_mnav_applied;
+extern uint8_t og_mnav_kind[10];
 void ogate_encpool_apply(void *priv, int delta);
-void ogate_orbit_ram_revert(void);
-void ogate_mvraw_apply(void *priv, int delta);
 void ogate_mnav_apply(void *priv, int delta);
 void ogate_mnav_recheck(void);
-void ogate_devpath_apply(void *priv, int delta);
-void ogate_slot0_apply(void *priv, int delta);
-void ogate_dm_config_classes(int diag);
-void ogate_dm_rec_mark(const char *tag, int sec);
-void ogate_dm_auto_dump(void);
-void ogate_dm_arm_next_rec(void *priv, int delta);
-void ogate_dm_dump_now(void *priv, int delta);
-void ogate_log_rec_tick(int sec);
-void ogate_hud_arm(void *priv, int delta);
-MENU_UPDATE_FUNC(ogate_hud_upd);
-int ogate_popcount32(uint32_t v);
-void ogate_wd_ensure(void);
 void ogate_restore_mnav_ram(void);
-void ogate_revert_impl(int force_ram);
-void ogate_revert(void *priv, int delta);
+int ogate_encpool_revert(void);
+
+/* og_presets.c: presets and enable-all */
+extern int og_armed_valid;
+extern int og_allow_hfr;
+extern int og_hfr_10bit;
+extern volatile int og_mode_changed;
+extern int og_applied_th;
+void ogate_arm_mode_snapshot(void);
 void ogate_apply_xpan_video(void *priv, int delta);
 void ogate_apply_scope_video(void *priv, int delta);
 void ogate_apply_univis_video(void *priv, int delta);
@@ -285,10 +278,23 @@ void ogate_apply_dci_video(void *priv, int delta);
 void ogate_apply_og32_video(void *priv, int delta);
 void ogate_apply_og32_hfr(void *priv, int delta);
 void ogate_apply_og32_hfr10(void *priv, int delta);
-void ogate_pre_reserve_mmu(int want_og);
 void ogate_enable_all(void *priv, int delta);
 void ogate_run_boot_hooks(void);
 
+/* og_revert.c: revert */
+extern volatile int og_defer_revert;
+extern int og_auto_return_lv;
+extern int og_safe_ticks;
+void ogate_revert_impl(int force_ram);
+void ogate_revert(void *priv, int delta);
+void ogate_auto_cycle_lv(void);
+
+/* og_diag.c: diagnostics (OGATE_DIAG=1 only) */
+void ogate_heap_snap_menu(void *priv, int delta);
+void ogate_dm_arm_next_rec(void *priv, int delta);
+void ogate_dm_dump_now(void *priv, int delta);
+void ogate_hud_arm(void *priv, int delta);
+MENU_UPDATE_FUNC(ogate_hud_upd);
 
 /* Diagnostics (og_diag.c) are only built with `make OGATE_DIAG=1`. Without it the
  * hooks below are empty and the Debug menu, ogate.dmlog and ogate.livelog are gone. */

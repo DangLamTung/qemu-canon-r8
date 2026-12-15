@@ -1,7 +1,9 @@
-/* ogate: ORCA scaler parameters and control. */
+/* ogate: Orca (YUV / display) patches: OrcaParam, OrcaCtrl, display path. */
 
 #include "ogate.h"
 
+int og_orcap_applied = 0;
+int og_orcactrl_applied = 0;
 int og_orcadisp_applied = 0;
 
 void ogate_orcaparam_apply(void *priv, int delta) {
@@ -183,4 +185,42 @@ void ogate_orcactrl_apply(void *priv, int delta) {
         og_orcadisp_applied = 1;
     }
   }
+}
+
+/* Undo the orcadisp patches; returns 1 if anything was reverted. */
+int ogate_orcadisp_revert(void) {
+  if (!og_orcadisp_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_ORCADISP_1_ADDR);
+  unpatch_memory((uintptr_t)OG_ORCADISP_2_ADDR);
+  og_orcadisp_applied = 0;
+  ogate_log("revert orcadisp done\n");
+  return 1;
+}
+
+/* Undo the orcactrl patches; returns 1 if anything was reverted. */
+int ogate_orcactrl_revert(void) {
+  if (!og_orcactrl_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_ORCAC_TBB);
+  unpatch_memory((uintptr_t)OG_ORCAC_C20);
+  unpatch_memory((uintptr_t)OG_ORCAC_C24);
+  unpatch_memory((uintptr_t)OG_ORCAC_C28);
+  unpatch_memory((uintptr_t)OG_ORCAC_C2C);
+  unpatch_memory((uintptr_t)OG_MOVREC1_H);
+  unpatch_memory((uintptr_t)OG_MOVREC2_LO);
+  unpatch_memory((uintptr_t)OG_MOVREC2_HI);
+  og_orcactrl_applied = 0;
+  ogate_log("revert orcactrl done\n");
+  return 1;
+}
+
+/* Undo the orcap patches; returns 1 if anything was reverted. */
+int ogate_orcap_revert(void) {
+  if (!og_orcap_applied)
+    return 0;
+  unpatch_memory((uintptr_t)OG_ORCAP_H);
+  og_orcap_applied = 0;
+  ogate_log("revert orcaparam done\n");
+  return 1;
 }
