@@ -53,6 +53,20 @@ RAW stays 6192 × 4120, so all ten tables stay as ogate [CONFIRMED same input].
 | D6 | LV window | RAM `0x00022B84…` | recompute for 2.385:1 | existing code |
 | D7 | DevPath | RAM copy of `0xE1042D58` / `0xE104B228` | check the width fields | [UNKNOWN] whether it holds W |
 
+**How Canon selects the 1:1 table [CONFIRMED, caller `0xE01F16C6..0xE01F174C`]:**
+- Each develop record (32 records, stride `0x57C`) has two fields: `+0x574` (threshold) and `+0x578` (index).
+- If the caller's argument is at or above `+0x574`, develop uses entry `+0x578` of the `0xE22D4800` table.
+- Otherwise it uses the record's own size blocks at `+0x4E8` / `+0x558`.
+
+| Records | Own block (normal) | 1:1 table entry (when switched) |
+|---|---|---|
+| 13–18 (inH 3374, 16:9 full width) | 6000×3374 → **3000×1687** (half size) | entries 0–5: **6000×3374 → 6000×3374**, band 3008 |
+| 23–28 | 3744×2106 → 3744×2106 | entries 6–11: 3744×2106 1:1 |
+| 19 (4K movie, ogate edits this) | 6000×3374 → 3840×2160 | none (index 13 = unused) |
+
+So the stock camera already switches develop to **6000-wide 1:1 output** in some state of records 13–18. [UNKNOWN] what the caller's argument is (it could be a zoom or magnify level).
+
+
 No new ROM slot is needed: ogate already copies both develop tables to RAM and redirects their literals. 6K only writes different values into those copies.
 
 **Open question for D1/D3:** crop where? There are two options:
