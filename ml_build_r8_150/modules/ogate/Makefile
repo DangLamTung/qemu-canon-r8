@@ -1,6 +1,17 @@
 MODULE_NAME = ogate
-MODULE_OBJS = $(BUILD_DIR)/ogate.o
+OG_SRCS = og_core.c og_sensor.c og_develop.c og_orca.c og_encoder.c og_diag.c og_modes.c og_menu.c
+OG_OBJS = $(addprefix $(BUILD_DIR)/,$(OG_SRCS:.c=.o))
+# The pieces are linked into one object whose og*/ogate* symbols are made local
+# again, so the module exports exactly what the single-file ogate.c exported.
+MODULE_OBJS = $(BUILD_DIR)/ogate_all.o
 TOP_DIR = ../..
 
 include $(TOP_DIR)/modules/Makefile
 .DEFAULT_GOAL := $(BUILD_DIR)/module_complete
+
+$(OG_OBJS): $(BUILD_DIR)/module_strings.h | $(BUILD_DIR)
+
+$(BUILD_DIR)/ogate_all.o: $(OG_OBJS)
+	$(LD) -r -o $@.tmp $(OG_OBJS)
+	$(OBJCOPY) -w --localize-symbol='og*' $@.tmp $@
+	rm -f $@.tmp
