@@ -2,6 +2,8 @@
 
 #include "ogate.h"
 
+int og_orcadisp_applied = 0;
+
 void ogate_orcaparam_apply(void *priv, int delta) {
   struct patch p[1];
   char b[200];

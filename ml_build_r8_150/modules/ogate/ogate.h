@@ -329,7 +329,6 @@ void ogate_mnav_recheck(void);
 void ogate_devpath_apply(void *priv, int delta);
 void ogate_slot0_apply(void *priv, int delta);
 void ogate_dm_config_classes(int diag);
-void ogate_dm_arm(void);
 void ogate_dm_rec_mark(const char *tag, int sec);
 void ogate_dm_auto_dump(void);
 void ogate_dm_arm_next_rec(void *priv, int delta);
@@ -339,7 +338,6 @@ void ogate_hud_arm(void *priv, int delta);
 MENU_UPDATE_FUNC(ogate_hud_upd);
 int ogate_popcount32(uint32_t v);
 void ogate_wd_ensure(void);
-void ogate_verify(void *priv, int delta);
 void ogate_restore_mnav_ram(void);
 void ogate_revert_impl(int force_ram);
 void ogate_revert(void *priv, int delta);
@@ -355,5 +353,25 @@ void ogate_apply_og50_tall(void *priv, int delta);
 void ogate_pre_reserve_mmu(int want_og, int want_sblob);
 void ogate_enable_all(void *priv, int delta);
 void ogate_run_boot_hooks(void);
+
+
+/* Diagnostics (og_diag.c) are only built with `make OGATE_DIAG=1`. Without it the
+ * hooks below are empty and the Debug menu, ogate.dmlog and ogate.livelog are gone. */
+#ifndef OGATE_DIAG
+#define OGATE_DIAG 0
+#endif
+#if OGATE_DIAG
+void ogate_verify(void *priv, int delta);
+void ogate_dm_arm(void);
+int ogate_diag_tick(void);
+void ogate_diag_rec_key(struct event *ev);
+void ogate_diag_deinit(void);
+#else
+static inline void ogate_verify(void *priv, int delta) { (void)priv; (void)delta; }
+static inline void ogate_dm_arm(void) {}
+static inline int ogate_diag_tick(void) { return 0; }
+static inline void ogate_diag_rec_key(struct event *ev) { (void)ev; }
+static inline void ogate_diag_deinit(void) {}
+#endif
 
 #endif

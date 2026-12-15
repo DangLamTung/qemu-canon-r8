@@ -89,15 +89,19 @@ CONFIG_INT("ogate.slot_mode", og_slot_mode, 1);
  * ogate.cfg. */
 CONFIG_INT("ogate.orca_disp", og_orca_disp, 0);
 
+#if OGATE_DIAG
 /* Capture Canon DryosDebugMsg (MovRec/CodecMgr/SensorDriver/Orca/BUF_A) in RAM
  * via dmstore/dmstart (zero SD I/O while recording) and dump via dumpf after
  * REC stops. */
 CONFIG_INT("ogate.dmlog", og_dmlog, 1);
+#endif
 
+#if OGATE_DIAG
 /* Optional continuous 1 Hz SD flush while RECORDING (default OFF because
  * FAT32 writes during REC can trigger tearing/INT-10h misses; turn ON only
  * to diagnose a hard freeze that produces no CRASHxx.LOG). */
 CONFIG_INT("ogate.livelog", og_livelog, 0);
+#endif
 
 void ogate_report(void *priv, int delta) {
   static const int modes[6] = {0, 2, 3, 5, 6, 7};
@@ -139,29 +143,6 @@ PROP_HANDLER(PROP_VIDEO_MODE) {
       og_mode_changed = 1;
   }
 }
-
-static volatile int og_rec_log_pending;
-
-static int og_was_rec;
-
-static int og_rec_secs;
-
-static int og_post_rec_dump;
-
-static int og_post_rec_ticks;
-
-/* forward declaration; real definition further down */
-/* One-shot window for a REC press that never reaches RECORDING ("record failed"):
- * the normal auto-dump only fires on a RECORDING -> idle transition, so a failed
- * attempt left no dump at all. The menu arms this, the CBR counts it down, and if the
- * body is still not recording when it expires the ring is flushed on purpose. */
-static int og_dm_arm_window;
-
-/* thresholds currently all-level-1 */
-int og_dm_dump_pending;
-
-/* NULL = LIVE_DM.LOG                        */
-static uint32_t og_dm_key_log_until;
 
 static int ogate_boot_hooks_pending;
 
@@ -225,80 +206,8 @@ static unsigned int ogate_repatch_cbr(unsigned int ctx) {
   }
   if (og_mnav_applied && ogate_safe_point())
     ogate_mnav_recheck();
-  /* The 40 ms watchdog takes the RS0 snapshot and runs the CVFULL detector; make sure it
-   * runs in movie LiveView even for a stock REC (plan step B0 measures b5sz on stock). */
-  if (is_movie_mode() && lv)
-    ogate_wd_ensure();
-  ogate_rec_track();
-  if (RECORDING) {
-    if (!og_was_rec) {
-      og_was_rec = 1;
-      og_rec_secs = 0;
-      og_post_rec_dump = 0;
-      og_post_rec_ticks = 0;
-      og_dm_arm_window = 0;   /* REC started: the normal stop path will dump */
-      ogate_dm_rec_mark("start", 0);
-      /* independent of any applied flag: a stock REC must log HEAP too (P1) */
-      ogate_heap_snap("RS1");
-    }
-    og_rec_secs++;
-    og_rec_log_pending = 0;
-    if (og_rec_secs == 2)
-      ogate_heap_snap("RS2");
-    if (og_rec_secs <= 30)
-      ogate_log_rec_tick(og_rec_secs);
-  } else {
-    if (og_was_rec) {
-      char sb[96];
-      og_was_rec = 0;
-      snprintf(sb, sizeof(sb), "REC stop after %ds (fps=%d lv=%d)\n",
-               og_rec_secs, (int)video_mode_fps, (int)lv);
-      ogate_log_ram(sb);
-      ogate_dm_rec_mark("stop", og_rec_secs);
-      ogate_heap_snap("ST1");
-      og_post_rec_dump = 1;
-      og_post_rec_ticks = 0;
-    }
-    if (og_post_rec_dump) {
-      /* ticks=1 is this same call (stop seen); ticks=4 is the 3rd tick after the stop:
-       * take ST3 there, then flush OGATE.LOG and run the auto dump, so both ST lines are on
-       * the card. */
-      og_post_rec_ticks++;
-      if (og_post_rec_ticks >= 2 && !RECORDING) {
-        og_post_rec_dump = 0;
-        og_post_rec_ticks = 0;
-        ogate_heap_snap("ST3");
-        ogate_log_flush(0);
-        ogate_dm_auto_dump();
-      }
-    } else if (og_dm_arm_window > 0) {
-      /* Freeze the ring (dmstop only, no SD I/O in LiveView) once the capture window
-       * closes. The actual dumpf happens at a safe point - during movie LiveView the
-       * body is tearing down/rebuilding the record path right then, which is the worst
-       * moment to add a large synchronous card write. */
-      og_dm_arm_window--;
-      if (og_dm_arm_window == 0) {
-        call("dmstop");
-        og_dm_dump_pending = 1;
-        ogate_log_ram("dmlog: diag capture frozen (dmstop), dump at next safe point\n");
-        ogate_log_flush(0);
-      }
-    } else if (og_dm_dump_pending && ogate_safe_point()) {
-      ogate_log_ram("dmlog: dumping frozen diagnostic ring at safe point\n");
-      call("dmstop");
-      call("dumpf");
-      ogate_dm_config_classes(0);
-      og_dm_dump_pending = 0;
-      call("dmstart");
-      ogate_log_flush(0);
-    } else if (og_log_dirty && ogate_safe_point()) {
-      ogate_log_flush(0);
-    }
-  }
-  if (og_rec_log_pending && !RECORDING) {
-    og_rec_log_pending = 0;
-    ogate_log_rec_tick(0);
-  }
+  if (!ogate_diag_tick() && !RECORDING && og_log_dirty && ogate_safe_point())
+    ogate_log_flush(0);
   ogate_live_repatch();
   return 0;
 }
@@ -317,21 +226,7 @@ static unsigned int ogate_keypress_cbr(unsigned int ctx) {
 
   if (ev && ev->param == OG_BGMT_REC) {
     ogate_live_repatch();
-    if (og_encpool_applied)
-      og_rec_log_pending = 1;
-    if (og_dm_recwatch && (int32_t)(og_dm_key_log_until - get_ms_clock()) > 0) {
-      char kb[96];
-      snprintf(kb, sizeof(kb), "key ev param=0x%X t=%d",
-               ev ? (unsigned)ev->param : 0u, (int)get_ms_clock());
-      ogate_log_ram(kb);
-    }
-    if (og_dm_recwatch && og_dm_press_ms == 0u) {
-      og_dm_press_ms = get_ms_clock();
-      DryosDebugMsg(0, 15, "[OGATE] REC key t=%dms fps=%d lv=%d slot=%d",
-                    (int)og_dm_press_ms, (int)video_mode_fps, (int)lv,
-                    og_slot_applied);
-      ogate_log_ram("dmlog: REC key seen, capture window 1.2s\n");
-    }
+    ogate_diag_rec_key(ev);
   }
   return 1;
 }
@@ -480,6 +375,7 @@ static struct menu_entry ogate_top_menu[] = {
                             MENU_EOL,
                         },
                 },
+#if OGATE_DIAG
                 {
                     .name = "Debug",
                     .select = menu_open_submenu,
@@ -548,6 +444,7 @@ static struct menu_entry ogate_top_menu[] = {
                             MENU_EOL,
                         },
                 },
+#endif
                 MENU_EOL,
             },
     },
@@ -575,12 +472,7 @@ static unsigned int ogate_init(void) {
 }
 
 static unsigned int ogate_deinit(void) {
-  if (og_wd_running) {
-    int w;
-    og_wd_stop = 1;
-    for (w = 0; w < 6 && og_wd_running; w++)
-      msleep(50);
-  }
+  ogate_diag_deinit();
   /* Never yank 64 ROM/RAM patches out from under an active recording or
    * live Movie sensor stream on power-off (causes crash on shutdown;
    * power-off resets RAM/MMU). */
@@ -632,6 +524,10 @@ MODULE_CONFIG(og_shd_h)
 MODULE_CONFIG(og_hfr60_t2)
 MODULE_CONFIG(og_hfr60_t6)
 MODULE_CONFIG(og_orca_disp)
+#if OGATE_DIAG
 MODULE_CONFIG(og_dmlog)
+#endif
+#if OGATE_DIAG
 MODULE_CONFIG(og_livelog)
+#endif
 MODULE_CONFIGS_END()

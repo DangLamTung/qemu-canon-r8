@@ -2,6 +2,29 @@
 
 #include "ogate.h"
 
+static volatile int og_rec_log_pending;
+
+static int og_was_rec;
+
+static int og_rec_secs;
+
+static int og_post_rec_dump;
+
+static int og_post_rec_ticks;
+
+/* forward declaration; real definition further down */
+/* One-shot window for a REC press that never reaches RECORDING ("record failed"):
+ * the normal auto-dump only fires on a RECORDING -> idle transition, so a failed
+ * attempt left no dump at all. The menu arms this, the CBR counts it down, and if the
+ * body is still not recording when it expires the ring is flushed on purpose. */
+static int og_dm_arm_window;
+
+/* thresholds currently all-level-1 */
+int og_dm_dump_pending;
+
+/* NULL = LIVE_DM.LOG                        */
+static uint32_t og_dm_key_log_until;
+
 static const char *ogate_heap_read(uint32_t suite, uint32_t refc, uint32_t h,
                                    uint32_t magic_ok, uint32_t *m,
                                    uint32_t *u, uint32_t *s, uint32_t *b);
@@ -276,7 +299,6 @@ static uint32_t ogate_dm_newest_seq(void)
     return ogate_ring_newest_seq(*(volatile uint32_t *)(uintptr_t)(dm_obj + 16u));
 }
 
-int og_slot_applied;
 
 static int og_dm_diag;
 
@@ -313,7 +335,6 @@ static uint32_t og_hud_arm_seq;
 
 static uint32_t og_hud_start_ms;
 
-int og_orcadisp_applied = 0;
 
 /* Canon DebugMsg RAM-ring capture + zero-SD-I/O REC telemetry (R8 1.5.0).
  * 0x00004D80 holds the DryOS DM manager object (verified @0xE086B3F4).
@@ -1906,4 +1927,117 @@ void ogate_verify(void *priv, int delta) {
   snprintf(b, sizeof(b), "==== VERIFY: %d/5 groups PATCHED ====\n", patched);
   ogate_log(b);
   NotifyBox(4000, "OG verify: %d/5 patched", patched);
+}
+
+/* Once per second from ogate_repatch_cbr: watchdog, REC start/stop telemetry,
+ * heap snapshots and the DebugMsg dump state machine. Returns 1 when it used
+ * this tick's idle slot (the caller then skips its own log flush). */
+int ogate_diag_tick(void) {
+  int consumed = 0;
+
+  /* The 40 ms watchdog takes the RS0 snapshot and runs the CVFULL detector; make sure it
+   * runs in movie LiveView even for a stock REC (plan step B0 measures b5sz on stock). */
+  if (is_movie_mode() && lv)
+    ogate_wd_ensure();
+  ogate_rec_track();
+  if (RECORDING) {
+    if (!og_was_rec) {
+      og_was_rec = 1;
+      og_rec_secs = 0;
+      og_post_rec_dump = 0;
+      og_post_rec_ticks = 0;
+      og_dm_arm_window = 0;   /* REC started: the normal stop path will dump */
+      ogate_dm_rec_mark("start", 0);
+      /* independent of any applied flag: a stock REC must log HEAP too (P1) */
+      ogate_heap_snap("RS1");
+    }
+    og_rec_secs++;
+    og_rec_log_pending = 0;
+    if (og_rec_secs == 2)
+      ogate_heap_snap("RS2");
+    if (og_rec_secs <= 30)
+      ogate_log_rec_tick(og_rec_secs);
+  } else {
+    if (og_was_rec) {
+      char sb[96];
+      og_was_rec = 0;
+      snprintf(sb, sizeof(sb), "REC stop after %ds (fps=%d lv=%d)\n",
+               og_rec_secs, (int)video_mode_fps, (int)lv);
+      ogate_log_ram(sb);
+      ogate_dm_rec_mark("stop", og_rec_secs);
+      ogate_heap_snap("ST1");
+      og_post_rec_dump = 1;
+      og_post_rec_ticks = 0;
+    }
+    consumed = 1;
+    if (og_post_rec_dump) {
+      /* ticks=1 is this same call (stop seen); ticks=4 is the 3rd tick after the stop:
+       * take ST3 there, then flush OGATE.LOG and run the auto dump, so both ST lines are on
+       * the card. */
+      og_post_rec_ticks++;
+      if (og_post_rec_ticks >= 2 && !RECORDING) {
+        og_post_rec_dump = 0;
+        og_post_rec_ticks = 0;
+        ogate_heap_snap("ST3");
+        ogate_log_flush(0);
+        ogate_dm_auto_dump();
+      }
+    } else if (og_dm_arm_window > 0) {
+      /* Freeze the ring (dmstop only, no SD I/O in LiveView) once the capture window
+       * closes. The actual dumpf happens at a safe point - during movie LiveView the
+       * body is tearing down/rebuilding the record path right then, which is the worst
+       * moment to add a large synchronous card write. */
+      og_dm_arm_window--;
+      if (og_dm_arm_window == 0) {
+        call("dmstop");
+        og_dm_dump_pending = 1;
+        ogate_log_ram("dmlog: diag capture frozen (dmstop), dump at next safe point\n");
+        ogate_log_flush(0);
+      }
+    } else if (og_dm_dump_pending && ogate_safe_point()) {
+      ogate_log_ram("dmlog: dumping frozen diagnostic ring at safe point\n");
+      call("dmstop");
+      call("dumpf");
+      ogate_dm_config_classes(0);
+      og_dm_dump_pending = 0;
+      call("dmstart");
+      ogate_log_flush(0);
+    } else {
+      consumed = 0;
+    }
+  }
+  if (og_rec_log_pending && !RECORDING) {
+    og_rec_log_pending = 0;
+    ogate_log_rec_tick(0);
+  }
+  return consumed;
+}
+
+/* REC key seen (from ogate_keypress_cbr). */
+void ogate_diag_rec_key(struct event *ev) {
+  if (og_encpool_applied)
+    og_rec_log_pending = 1;
+  if (og_dm_recwatch && (int32_t)(og_dm_key_log_until - get_ms_clock()) > 0) {
+    char kb[96];
+    snprintf(kb, sizeof(kb), "key ev param=0x%X t=%d",
+             ev ? (unsigned)ev->param : 0u, (int)get_ms_clock());
+    ogate_log_ram(kb);
+  }
+  if (og_dm_recwatch && og_dm_press_ms == 0u) {
+    og_dm_press_ms = get_ms_clock();
+    DryosDebugMsg(0, 15, "[OGATE] REC key t=%dms fps=%d lv=%d slot=%d",
+                  (int)og_dm_press_ms, (int)video_mode_fps, (int)lv,
+                  og_slot_applied);
+    ogate_log_ram("dmlog: REC key seen, capture window 1.2s\n");
+  }
+}
+
+/* Stop the watchdog task before the module goes away. */
+void ogate_diag_deinit(void) {
+  if (og_wd_running) {
+    int w;
+    og_wd_stop = 1;
+    for (w = 0; w < 6 && og_wd_running; w++)
+      msleep(50);
+  }
 }

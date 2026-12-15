@@ -1457,6 +1457,8 @@ static void ogate_slot_remap_apply(void *priv, int delta) {
  * factory Slot #0.  Nothing in the CMOS or DIGIC RAM blobs is written, so
  * Canon's SYNGEN1 (INT-10h) phase stays stock.
  */
+int og_slot_applied;
+
 void ogate_slot0_apply(void *priv, int delta) {
   char b[200];
 

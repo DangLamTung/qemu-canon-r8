@@ -703,8 +703,10 @@ void ogate_enable_all(void *priv, int delta) {
   og_applied_th = og_th;
   ogate_arm_mode_snapshot();
   ogate_verify(0, 0);
+#if OGATE_DIAG
   if (og_th > 2160 && og_dmlog)
     ogate_dm_arm();
+#endif
   if (og_th > 2160) {
     if ((og_sblob_applied || og_slot_applied) && og_imgh_applied &&
         og_scaler_applied && og_devpath_applied && og_postdev_applied &&
