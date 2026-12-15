@@ -105,7 +105,7 @@ Legend: `[P]` = ROM word patched in place, `[C]` = ROM table copied to RAM and t
 │              MvDevelopMultDirect 0xE22D9D50 (lit 0xE02138A8)      │
 │              in/out height → 2560                                 │
 │ [C] DevPath  0xE1042D58, 0xE104B228 (4 lits) 6 full-frame recs    │
-│ [R] PostDevelop 5 records RAM 0x0003D1C4..  ratio / crop            │
+│ [R] PostDevelop 5 records RAM 0x0003D1C4..  ratio / crop          │
 │ [R] LV window RAM 0x00022B84..  LV shows full height              │
 │ [P] AF canvas 0xE066BF48..  W × (W − H/2 − 1)                     │
 │ RAM: e12 in region 4: 19.5 M → 23.6 M × 3                         │
