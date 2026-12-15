@@ -3,13 +3,9 @@
 #include "ogate.h"
 
 static volatile int og_rec_log_pending;
-
 static int og_was_rec;
-
 static int og_rec_secs;
-
 static int og_post_rec_dump;
-
 static int og_post_rec_ticks;
 
 /* forward declaration; real definition further down */
@@ -309,7 +305,6 @@ static int og_dm_diag;
  * freeze itself and writes a dedicated DMFAIL_<n>.LOG, because ogate_safe_point() is
  * false for the whole movie LiveView and a pending dump would never run. */
 int og_dm_recwatch;
-
 uint32_t og_dm_press_ms;
 
 /* get_ms_clock() at arm time                */
@@ -326,13 +321,9 @@ static const char *og_dm_out_path;
 
 /* key-event probe deadline (ms)         */
 volatile int og_wd_running;
-
 volatile int og_wd_stop;
-
 static volatile int og_hud_active;
-
 static uint32_t og_hud_arm_seq;
-
 static uint32_t og_hud_start_ms;
 
 
@@ -652,15 +643,10 @@ static int ogate_livedm_append_ring(char *dst, int cap, int pos,
 }
 
 static char og_hud_line[112];
-
 static char og_hud_err[112];
-
 static char og_hud_rows[OG_HUD_NROWS][112];
-
 static uint32_t og_hud_row_seq[OG_HUD_NROWS];
-
 static uint8_t og_hud_row_lvl[OG_HUD_NROWS];
-
 static char og_hud_isr[2][112];
 
 static void ogate_hud_pad_line(char *dst, int cap, int width) {
@@ -993,7 +979,6 @@ MENU_UPDATE_FUNC(ogate_hud_upd) {
 /* CVFULL state per REC: 0 idle/scanning, 1 hit seen (let the table lines land), 2 dump built
  * and held in og_livedm_buf until REC is down, 3 written for this REC. */
 static int og_cvf_state;
-
 static int og_cvf_len;
 
 static void ogate_livedm_write(const char *path, int len)
@@ -1106,7 +1091,6 @@ static int og_cvf_hit_full;
 
 /* the "QueryCVram Full" line itself was seen         */
 static uint32_t og_cvf_hit_ms;
-
 static int og_cvf_rec = -1;
 
 static void ogate_cvf_reset(void) {

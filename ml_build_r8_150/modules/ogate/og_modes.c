@@ -6,43 +6,24 @@ static void ogate_auto_cycle_lv(void);
 static void ogate_apply_height(uint32_t th);
 static void ogate_apply_preset(int idx);
 int og_pbidx_applied;
-
 int og_enccls_applied;
-
 int og_tbl_applied;
-
 int og_scaler_applied;
-
 int og_encpool_applied;
-
 int og_encsz_applied;
-
 int og_orcap_applied;
-
 int og_devpath_applied;
-
 int og_orcactrl_applied;
-
 int og_canvas_applied;
-
 int og_postdev_applied;
-
 volatile int og_defer_revert;
-
 int og_armed_valid;
-
 int og_allow_hfr;
-
 int og_hfr_10bit;
-
 static int og_armed_crop;
-
 static int og_armed_res;
-
 static int og_armed_fps;
-
 volatile int og_mode_changed;
-
 int og_applied_th;
 
 void ogate_arm_mode_snapshot(void) {
@@ -54,7 +35,6 @@ void ogate_arm_mode_snapshot(void) {
 }
 
 int og_auto_return_lv;
-
 int og_safe_ticks;
 
 static void ogate_auto_cycle_lv(void) {
@@ -416,11 +396,8 @@ void ogate_revert(void *priv, int delta) {
 
 static const int og_video_ar_heights[5] = {2560, 2024, 1920, 1608, 1424};
 
-/* Apply an output height: revert whatever the previous height applied, then
- * run the full enable. ogate_revert() clears og_allow_hfr on purpose (a
- * plain revert must return to 24-30p), so the HFR guard the caller set is
- * saved and restored around the revert - otherwise enable_all() silently
- * takes the 24-30p timing and records at <= 30 fps. */
+/* Re-apply at a new output height: revert first, keeping the HFR guards the
+ * caller set (revert clears them), then run enable_all. */
 static void ogate_apply_height(uint32_t th) {
   int keep_hfr = og_allow_hfr;
   int keep_hfr10 = og_hfr_10bit;
@@ -641,11 +618,8 @@ void ogate_enable_all(void *priv, int delta) {
   }
 }
 
-/* Boot hooks are DEFERRED: a .RUN file on the card used to make this module
- * patch ROM and write ML/LOGS/OGATE.LOG from inside MODULE_INIT, i.e. while
- * Canon was still initialising the sensor - the INT-10h assert pattern
- * (Prima::SensorDriverState.c:2858, the crash lvlut hit the same way).
- * They now run ~4 s after boot from ogate_repatch_cbr. */
+/* Card .RUN test hooks. Deferred ~4 s after boot (or first key): running them in
+ * MODULE_INIT hit the INT-10h assert (SensorDriverState.c:2858). */
 void ogate_run_boot_hooks(void) {
   uint32_t sz = 0;
   if (FIO_GetFileSize("ML/SETTINGS/OGATE.RUN", &sz) == 0) {

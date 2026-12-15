@@ -116,18 +116,10 @@ void ogate_encsize_apply(void *priv, int delta) {
 /* Set once the live RAM values are managed (patch #9/#10); drives the 1 Hz
  * re-apply. */
 int og_live_armed;
-
 int og_lvl_applied;
 
-/* Patch #6 (experimental): raise low encoder levels to ogate.lvl.
- * Only records whose LEVEL is 51 or 52 are touched; 61/62 are left alone.
- *
- * R6 completeness fix (round 52): the original filter also required
- * MAXKBPS == 120000, which silently skipped the 4K rows at 230000 (IPB high)
- * and 60000 (IPB Light) - 7 of the 22 low-level rows. R6's og_enc_words bumps
- * EVERY 4K row to level 6.1 (IPB, IPB Light and 24p alike, because the limit
- * being fixed is MaxFS = 38,400 macroblocks, not the bitrate). Keeping the
- * bitrate filter would leave those variants unable to record 3840x2560. */
+/* Patch #6: raise every level-51/52 encoder record to ogate.lvl (3840x2560 =
+ * 38400 MB/frame needs level >= 6.0). The bitrate is not filtered. */
 void ogate_enclevel_apply(void *priv, int delta) {
   struct patch p[OG_ENC_N];
   char b[200];
@@ -280,11 +272,8 @@ void ogate_encsize2_apply(void *priv, int delta) {
 }
 
 int og_live_applied;
-
 uint32_t og_live_addr[8];
-
 uint32_t og_live_old[8];
-
 int og_live_n;
 
 void ogate_live_apply(void *priv, int delta) {
@@ -330,11 +319,8 @@ void ogate_live_apply(void *priv, int delta) {
 }
 
 int og_enclive_applied;
-
 uint32_t og_enclive_addr[16];
-
 uint32_t og_enclive_old[16];
-
 int og_enclive_n;
 
 void ogate_encsize_live_apply(void *priv, int delta) {
@@ -436,12 +422,8 @@ static const struct og_ae_cell og_r8_enc_r2_cells[1] = {
      0xF8C42105u}, /* R2 MovRecState: enc ring 7 -> 5 (matches R1) */
 };
 
-/* HFR-only (50/60p) FULL STOCK Ring=7 + CME=10 encoder pool:
- *   Keep M1 (105.50 MiB for 7 * 15.00 MiB) in Heap 5 (106.58 MiB total) and move
- *   M2 (13.00 MiB for 10 * 1.25 MiB) + M3 (6.75 MiB for 10 * 0.625 MiB) + M4 (100 KiB)
- *   to Heap 11 (482.38 MiB total), funded by -28 MiB on Pool 11 sl/sl2 (-8 MiB B1/B2 +
- *   -20 MiB M2..M4). C1/R1 (CodecMgr) and C2/R2 (MovRecState) stay completely stock
- *   (CME=10, Ring=7), preventing Frame 7 CvramPrmTable overflow (CodecMgr.c:653). */
+/* 50/60p encoder pool: Ring 7 / CME 10 stay stock; M1 (7 x 15 MiB) stays in
+ * Heap 5, M2..M4 move to Heap 11, funded by Pool 11. */
 static const struct og_ae_cell og_r8_enc_ring_hfr_cells[3] = {
     {0xE0902D1Cu, 0x1A16130Eu, 0x2116130Eu}, /* S8 ring TBB idx3 -> 8K slot */
     {0xE0902D60u, 0xF44F5600u, 0xF44F6670u}, /* S9 ring width 8192 -> 3840 */
@@ -461,12 +443,8 @@ static const struct og_ae_cell og_r8_enc_p11_hfr_cells[2] = {
     {0xE05AC4C0u, 0x08677D40u, 0x05A77D40u}, /* Pool 11 sl2: 134.47 -> 90.47 MiB (-44 MiB) */
 };
 
-/* 10-bit 50p: redirect Suite A to the 166.08 MiB heap-5 layout (kind 1 constructor).
- * Stock opener 0xE0770BA0: kind 0 -> bl 0xE076F78A (heap 5 = 106.58 MiB), kind 1 -> bl
- * 0xE076F8C4 (request 0x80 / template 0xE0F3FB28, heap 5 = 166.08 MiB). With 166 MiB in
- * Heap 5, Ring=7 (M1 105.00) + M2 13.00 + M3 6.75 + M4 0.10 = 124.85 MiB all fit there, so
- * 10-bit 50p can keep M2..M4 in Heap 5 as the working 10-bit 25p clip did. The instruction
- * at 0xE0770BCC is `bl 0xE076F78A` = word 0xFDDDF7FE; `bl 0xE076F8C4` = 0xFE7AF7FE. */
+/* 10-bit 50p: 0xE0770BCC bl 0xE076F78A -> bl 0xE076F8C4 opens Suite A with the
+ * kind-1 heap 5 (166.08 MiB instead of 106.58), so M1 + M2..M4 fit there. */
 static const struct og_ae_cell og_r8_enc_suitea80_hfr10_cells[1] = {
     {0xE0770BCCu, 0xFDDDF7FEu, 0xFE7AF7FEu},
 };
@@ -549,15 +527,9 @@ static const struct og_ae_cell og_r8_enc_hevc_cells[15] = {
     {0xE222AE74u, 85000u, 101000u}, /* UHD 24p IPB Light */
 };
 
-/* The HEVC 10-bit UHD rows that the encpool groups above do NOT cover. They are still
- * at HEVC level 5.1/5.2 in stock, and level 5.x MaxLumaPs is 8,912,896 while an open-gate
- * frame is 3840x2560 = 9,830,400, so any of these rows cannot encode 4K50 open gate. The
- * 50p/60p rows (139..142) and the 24/25/30p rows (143..151) are patched by
- * ogate_encpool_apply(), but these 30 HEVC rows with 4K-class bitrates (170..470 Mbit) were
- * left out, and there is no public mapping telling which of them Canon picks for a given
- * quality/fps pair. Raising them all costs ~7 patch slots after the merge in
- * ogate_apply_cells(). Generated from gang100.bin: rows where f8==1 (10-bit), f1==6,
- * kbps>=170000 and level<60. */
+/* HEVC 10-bit UHD rows (>= 170 Mbit) not covered by encpool. Level 5.x
+ * MaxLumaPs (8.9 Mpx) is below 3840x2560, so they are raised to level 6.x.
+ * Generated from gang100.bin: f8==1, f1==6, kbps>=170000, level<60. */
 static const struct og_ae_cell og_r8_enc_hevc_uhd_extra_cells[30] = {
     {0xE222A56Cu, 52u, 61u},  /* HEVC UHD row 103 */
     {0xE222A59Cu, 52u, 61u},  /* HEVC UHD row 104 */
@@ -603,7 +575,6 @@ static const struct og_ae_cell og_r8_enc_hfr_cells[8] = {
 };
 
 uint32_t og_encpool_paddrs[24];
-
 int og_encpool_np;
 
 void ogate_encpool_apply(void *priv, int delta) {

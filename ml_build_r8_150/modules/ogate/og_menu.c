@@ -25,12 +25,8 @@ CONFIG_INT("ogate.rec", og_rec, -1);
  * 1 = widen it to 4000 rows (only useful once the sensor reads 4000 rows). */
 CONFIG_INT("ogate.inh", og_inh, 0);
 
-/* Video Aspect Ratio preset for 3840-wide movie recording:
- *   0 = 3:2 Open Gate (3840x2560)
- *   1 = 1.90:1 DCI (3840x2024)
- *   2 = 2.00:1 Univisium (3840x1920)
- *   3 = 2.39:1 CinemaScope (3840x1608)
- *   4 = 2.70:1 XPan Video (3840x1424) */
+/* Video aspect preset: 0 = 3:2 (3840x2560), 1 = DCI 1.90 (2024),
+ * 2 = Univisium 2.00 (1920), 3 = Scope 2.39 (1608), 4 = XPan 2.70 (1424). */
 CONFIG_INT("ogate.video_ar", og_video_ar, 0);
 
 /* NOT a config: the patches only live in the remapped RAM page, so it is gone
@@ -42,22 +38,13 @@ int og_applied;
  * 0x00022F44 EVF2) to full 3:2 (900x600 / 1024x682) when Open Gate is ON. */
 CONFIG_INT("ogate.lvfull", og_lvfull, 1);
 
-/* Yellow-cast diagnostics for Open Gate 3:2. The 3:2 shading integration and
- * ColorCshd records are patched to a hard-coded 4020-row window while the rest
- * of the pipeline uses 4120 (see OGATE.LOG). A vertical shading mismatch shows
- * up as a colour cast (yellow/green) over the frame.
- *   ogate.shd_off = 1  -> skip the ShadingItg + ColorCshd patches entirely
- *   ogate.shd_h        -> height written into those records (default 4020)
- * Both are plain cfg values so one card cycle can tell which one is wrong. */
+/* Shading diagnostics: ogate.shd_off=1 skips the ShadingItg + ColorCshd patches;
+ * ogate.shd_h is the row count written into them (default 4020). */
 CONFIG_INT("ogate.shd_off", og_shd_off, 0);
 
 CONFIG_INT("ogate.shd_h", og_shd_h, 4020);
 
-/* Optional H.264 level bump (patch #6, experimental, default OFF).
- * 3840x2560 is 38400 macroblocks/frame, above MaxFS 36864 of level 5.1/5.2, so
- * the standard requires level >= 6.0 (MaxFS 139264). Set ogate.lvl to the
- * target level idc (e.g. 61) to raise every level-51/52 encoder record to it.
- */
+/* H.264 level bump for the 24-30p presets (0 = off, e.g. 61). 50/60p sets 61. */
 CONFIG_INT("ogate.lvl", og_lvl, 0);
 
 /* Direction A (R6 OG_LVCAP style): how 4K 24/25/30p (row 13) gets its 3:2
@@ -108,9 +95,7 @@ void ogate_report(void *priv, int delta) {
 }
 
 int og_mnav_applied;
-
 volatile int og_slot_pending;
-
 volatile int og_apply_pending;
 
 PROP_HANDLER(PROP_VIDEO_MODE) {
@@ -125,7 +110,6 @@ PROP_HANDLER(PROP_VIDEO_MODE) {
 }
 
 static int ogate_boot_hooks_pending;
-
 static int ogate_boot_hook_ticks;
 
 static unsigned int ogate_repatch_cbr(unsigned int ctx) {

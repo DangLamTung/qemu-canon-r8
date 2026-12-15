@@ -48,9 +48,7 @@ uint32_t ogate_encode_movw(uint32_t rd, uint32_t imm) {
 }
 
 static char ogate_buf[16384];
-
 static int og_log_rotated;
-
 volatile int og_log_dirty;
 
 void ogate_log_ram(const char *s) {
@@ -116,11 +114,9 @@ int og_cell32(uint8_t *base, uint32_t off, uint32_t val, int write) {
   return (*p == val) ? 0 : -1;
 }
 
-/* The live RAM values (patch #9/#10) are rebuilt by Canon when a movie mode is
- * (re)configured, so a one-shot write at boot is usually overwritten. Once Open
- * Gate is enabled we therefore re-apply them from a 1 Hz CBR: the writes only
- * happen while the value is still the stock one, so this is idempotent and
- * safe. */
+/* Canon rebuilds the live RAM values of patches #9/#10 whenever a movie mode is
+ * reconfigured, so they are re-applied from the 1 Hz CBR, only while the value
+ * is still stock (idempotent). */
 void ogate_record_ram_write(uint32_t *addrs, uint32_t *olds, int *n,
                                    int max_n, uint32_t addr, uint32_t oldv) {
   int j;
@@ -322,11 +318,9 @@ int ogate_popcount32(uint32_t v) {
   return n;
 }
 
-/* Pre-reserve all 64 kB ROM pages ogate_enable_all() will touch in ONE
- * mmu_reserve_pages_for_patches() call so patch_mmu allocates them in
- * 4-page blocks (~2.2 MB total) instead of ~20 separate 1-page calls
- * (~3.4 MB due to 64 kB alignment padding per call, which caused
- * System::Memory.c:278 [MEM] NG AllocateMemory on 4K 50p). */
+/* Reserve every ROM page enable_all touches in ONE mmu_reserve call (4-page
+ * blocks, ~2.2 MB). Twenty 1-page calls cost ~3.4 MB and failed with
+ * System::Memory.c:278 AllocateMemory on 4K 50p. */
 void ogate_pre_reserve_mmu(int want_og) {
   static const uint32_t base_pages[8] = {
       0xE0B195DCu, /* pbidx */

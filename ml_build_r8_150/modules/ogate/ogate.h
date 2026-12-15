@@ -1,23 +1,11 @@
-/** Open Gate prototype for Canon EOS R8 1.5.0 — ONE 4-byte instruction.
+/* ogate: 4K Open Gate (3840x2560, 3:2) and widescreen movie presets for the
+ * Canon EOS R8, firmware 1.5.0.
  *
- * Prima::ShootVsizeSetting.c has a pure lookup at 0xE0C9C0EA: (mode, subarg) ->
- * vertical-size constant. For mode 2 with subarg 6 it returns 4096, and that is
- * the only place the 4K-width value appears:
- *
- *   e0c9c108  cmp  r1, #6
- *   e0c9c10a  beq.n 0xE0C9C110
- *   e0c9c10c  mov  r4, r2          ; 3111
- *   e0c9c10e  b    0xE0C9C132
- *   e0c9c110  mov.w r4, #4096      ; <-- this instruction, 4 bytes: 4F F4 80 54
- *
- * This module rewrites only those 4 bytes (imm8 of the MOVW), through the
- * multi-page MMU pool, and prints the lookup result before and after so the
- * effect is measurable on the camera. Nothing else is touched.
- *
- * Deliberately tiny blast radius: earlier attempts that patched the whole
- * 6000x3368 JPEG size set (18 words across two ROM pages) hung the camera in
- * ImgScheStateShootNormal.c:1350, because the DIGIC X coupled tables
- * (sensor blob / MemoryNavigator / SAP / develop / encoder) disagreed.
+ * The sensor reads the full 6192x4120 through factory slot 0 (og_sensor.c), the
+ * develop, ORCA and encoder sizes are raised to 3840 x ogate.th (og_develop.c,
+ * og_orca.c, og_encoder.c), and og_modes.c applies and reverts the groups in
+ * order. ROM addresses live in og_rom_r8_150.h; design notes in
+ * analysis/OGATE_PATCH_NOTES.md.
  */
 
 /* ogate: shared declarations between the ogate source files. */
@@ -55,13 +43,6 @@ extern int num_patches;
 #define OG_ENC_REC 48u
 #define OG_ENC_N 37u
 #define OG_ENC_LEVEL_OFS 20u
-#define OG_ENC_MAXKBPS_OFS 28u
-/* ML allows MAX_PATCHES = 32 total. The five mandatory groups already use 13
- * slots (1 + 1 + 7 + 2 + 2), so this optional group may add at most 19.
- * Only the 4K-style records (MAX_KBPS == 120000) are touched: 15 of them, so
- * 13 + 15 = 28 fits. Patching all 22 level-51/52 records returned
- * E_PATCH_TOO_MANY_PATCHES (4) when combined with the other groups. */
-#define OG_ENC_KBPS_4K 120000u
 #define OG_DEV_STRIDE 0x57Cu
 #define OG_DEV_COUNT 32u
 #define OG_DEV_SIZE (OG_DEV_COUNT * OG_DEV_STRIDE)
@@ -69,13 +50,8 @@ extern int num_patches;
 #define OG_MD_LIT_OFF 0x20u
 #define OG_MD_REC0_OFF 0x30u
 #define OG_MD_SIZE 0x1428u
-/* Patch #9 (V3.3, R6 method): patch the LIVE DRAM copy of the sensor readout
- * window instead of the ROM table. The hardware ogprobe run found the live copy
- * at RAM 0x0033E8xx: needle 0x0D2816C8 (5832x3368, the 16:9 movie window) is
- * present twice, next to 0x0FA016C8 (5832x4000, the full window). Patching the
- * ROM table at 0xE10349D0 did nothing because Canon reads this RAM copy.
- * This is a plain RAM write: it uses ZERO MAX_PATCHES slots and is revertible.
- */
+/* Patch #9: live DRAM copy of the sensor readout window at 0x0033E8xx
+ * (5832x3368 -> 5832x4000). Canon reads this copy, not the ROM table. */
 #define OG_LIVE_LO 0x0033E000u
 #define OG_LIVE_HI 0x0033F000u
 #define OG_ENC_LIVE_W 3840u
@@ -89,26 +65,11 @@ extern int num_patches;
 #define OG_BGMT_REC 0x2Du
 #define OG_ORCADISP_2_HI                                                       \
   0xD1030000u /* preserve bne.n 0xE09E8160 at 0xE09E8156      */
-/* Patch #14 (V4.1, R6 og_ae_words 1:1 port — 7 ROM slots):
- * R8 16:9 4K AE 24x16 block grid & window @ 0xE13AB650..0xE13AB68C, matched to
- * Canon's own 3:2 4000-row entry immediately above it @ 0xE13AB610..0xE13AB64C:
- *   0xE13AB654: grid y     428  -> 108
- *   0xE13AB65C: grid H     3360 -> 4000
- *   0xE13AB670: block H1   210  -> 250
- *   0xE13AB674: block H2   210  -> 250
- *   0xE13AB678: block H3   210  -> 250
- *   0xE13AB684: win  y     420  -> 108
- *   0xE13AB68C: win  H     3376 -> 4000
- * On R6 (og_r6_190.h.txt:244-259), leaving the 16:9 AE window shorter than the
- * 3:2 sensor readout overflowed the HEAD buffer (BUF_A -> Err 70). */
+/* Patch #14: 16:9 4K AE grid/window @0xE13AB650..0xE13AB68C set to the 3:2
+ * 4000-row entry above it; a short AE window overflowed BUF_A (Err 70). */
 #define OG_CELL_MERGE_GAP 0x100u
-/* Patch #21 (Dot 2 — R6 OG_POST_* + OG_CROP_TBL 1:1 port, 0 ROM patch slots):
- * R8 MvPostDevelop .data pointer table in live RAM:
- *   slots 0..3 @ { 0x0003D1C4, 0x0003D1C8, 0x0003D1CC, 0x0003D1D4 } (Digital IS
- * OFF) slot  4    @   0x0003D1D8 (p=5, Digital IS Standard: 4264x2400 ->
- * 4264x2844) stock ROM  = { 0xE22636C4, 0xE22637D4, 0xE22638E4, 0xE22656A4,
- * 0xE22657B4 } (0x110 B each) display crop tables: 0xE2262FE4 (slots 0..2) and
- * 0xE2263444 (slots 3..4), 0xA0 B each. */
+/* Patch #21: MvPostDevelop pointer table in RAM (slots 0..4 @0x0003D1C4..D8)
+ * and the display crop tables, re-pointed to edited RAM copies. */
 #define OG_POST_SLOTS_N 5
 #define OG_POST_REC_LEN 0x110u
 #define OG_CROP_LEN 0xA0u
@@ -121,7 +82,6 @@ extern int num_patches;
 #define OG_OBI_LEN (OG_OBI_CNT * 8u)
 #define OG_SHDITG_LEN 1432u
 #define OG_MNAV_M7_OFS 0x1388u
-#define OG_MNAV_E00_OFS (OG_MNAV_M7_OFS + 0x00u * 16u)
 #define OG_MNAV_E01_OFS (OG_MNAV_M7_OFS + 0x01u * 16u)
 #define OG_MNAV_E12_OFS (OG_MNAV_M7_OFS + 0x12u * 16u)
 #define OG_MNAV_E01_R3_OFS 0x05000000u /* 15.00M x 3 = 45.00M in reg 3 (end 0x07D00000 <= 0x07F50000) */
@@ -147,11 +107,8 @@ struct og_cmos_cell {
   uint32_t off, stock, val;
 };
 
-/* Live View LCD/EVF 16:9 letterbox window rows in .data RAM (0 ROM slots).
- * Same verified addresses as xpan_mmu.c lv_rows_alt:
- *   0x00022B84 LCD  (900x600 area, stock 506 @ y=47)
- *   0x00022D64 EVF1 (1024x682 area, stock 576 @ y=53)
- *   0x00022F44 EVF2 (900x600 area, stock 506 @ y=131, y_pad=84) */
+/* Live View 16:9 letterbox rows in RAM (same as xpan_mmu.c): LCD 0x00022B84,
+ * EVF1 0x00022D64, EVF2 0x00022F44. */
 struct og_lv_win_row {
   uint32_t addr;
   uint16_t win_w, area_h, y_pad;

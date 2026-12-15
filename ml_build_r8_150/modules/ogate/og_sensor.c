@@ -20,7 +20,6 @@ static uint32_t ogate_patch_dafcap_table(uint32_t rom_base, uint32_t *dst,
 static void ogate_slot_remap_apply(void *priv, int delta);
 
 char ogate_msg[64] = "idle";
-
 int og_imgh_applied;
 
 void ogate_imgsize_apply(void *priv, int delta) {
@@ -202,7 +201,6 @@ void ogate_apply(void *priv, int delta) {
 }
 
 uint32_t og_tbl_paddrs[OG_TBL_COUNT];
-
 int og_tbl_np;
 
 void ogate_table_apply(void *priv, int delta) {
@@ -309,32 +307,19 @@ void ogate_table_report(void *priv, int delta) {
 }
 
 int og_ae_applied;
-
 int og_timing_applied;
-
 int og_sapall_applied;
-
 int og_mvraw_applied;
-
 int og_sapio_applied;
-
 int og_obi_applied;
-
 int og_shditg_applied;
-
 int og_cshd_applied;
-
 static uint8_t *og_sapio_copy;
-
 static uint8_t *og_obi_copy;
-
 int og_hivtbl_applied;
 
-/* RAW-pipe prerequisites, applied BEFORE the sensor readout widens:
- * OutImageSize 4120, AE 24x16 grid, SAP/HIVSHD, MvRawPro, SapInOut, ObInteg,
- * MemoryNavigator m7 and the 3:2 scaler upgrade. with_timing adds the T0..T6
- * timing bump (ogate.slot_mode=1). On failure everything done here is rolled
- * back. */
+/* RAW-pipe prerequisites, applied before the readout widens (OutImageSize, AE,
+ * SAP/HIVSHD, MvRawPro, SapInOut, ObInteg, mnav, scaler); rolled back on error. */
 static int ogate_rawpipe_apply(int with_timing) {
   int did_imgh = 0, did_ae = 0, did_timing = 0, did_sapall = 0;
   int did_mvraw = 0, did_sapio = 0, did_obi = 0;
@@ -465,7 +450,6 @@ static const struct og_ae_cell og_r8_ae_cells[14] = {
 };
 
 uint32_t og_ae_paddrs[14];
-
 int og_ae_np;
 
 static void ogate_ae_grid_apply(void *priv, int delta) {
@@ -488,14 +472,8 @@ static void ogate_ae_grid_apply(void *priv, int delta) {
     og_ae_applied = 1;
 }
 
-/* Patch #15 (V4.2): R8 Sensor Timing T0..T6 for col 13 (4K 30p/25p/24p, fps
- * 2,3,4). slot 0 (Dir A):
- *     - fps2 (30p): copy Canon factory row 11 (Slot #0 30p mode) timing:
- *       T0=2257, T2=1244 (18.38 ms, 844 HD V-blank), T3=169, T4=798,
- *       T6=12192 us (12.19 ms + 17.5 ms PostDev = 29.69 ms < 33.35 ms).
- *     - fps3/4 (25p/24p): copy Canon factory row 12 (Photo 3:2 LV, Slot #0)
- *       timing: T0=2706/2822, T2=2068, T3=169, T4=798, T6=18281 us (proven).
- */
+/* Patch #15: col 13 timing for slot 0. 30p copies factory row 11 (T2 1244,
+ * T6 12192 us); 25/24p copy factory row 12 (T2 2068, T6 18281 us). */
 static const struct og_ae_cell og_r8_timing_slot0_cells[10] = {
     {0xE138D180u, 0x08CF0000u,
      0x08D10000u}, /* T0 VTOTAL fps2: 2255 -> 2257 (row 11/12) */
@@ -515,15 +493,8 @@ static const struct og_ae_cell og_r8_timing_slot0_cells[10] = {
                                                 -> 18281 us (proven row 12) */
 };
 
-/* Row 6 -> factory slot 0 (6192x4120, readout >= 1199 HD; Canon row 11 uses
- * T2=1244 HD = 18.38 ms, T6=12192 us) 50/60p timing:
- *   - T0: 60p 1127 -> 1129, 50p 1351 -> 1353 (exact 50.00/59.94 at T4=798)
- *   - T2: 60p kept 1060 (< T0=1129), 50p 1060 -> 1244 (factory row 11 slot 0;
- *         fits inside T0=1353 with 109 HD V-blank; stock 1060 cut off slot 0
- *         readout at ~row 3564 -> ISP miss=0x52 -> SensorDriverState.c:2858)
- *   - T3: 168 -> 169 (slot 0), T4: 799 -> 798 (slot 0 HD-1=797)
- *   - T6: 60p 10843 -> 10832 us (T2=1060), 50p 10843 -> 12192 us (factory
- *         row 11 slot 0: 3000 + 1244*(798/54)/2) */
+/* Row 6 (50/60p) -> slot 0 timing: 50p T2 1060 -> 1244, T6 -> 12192 us (factory
+ * row 11); 60p keeps T2 1060. Stock 1060 at 50p cut the readout at ~row 3564. */
 static const struct og_ae_cell og_r8_hfr_slot0_cells[5] = {
     {0xE138D090u, 0x05470467u,
      0x05490469u}, /* row6 T0 60p/50p: 1127/1351 -> 1129/1353 */
@@ -538,7 +509,6 @@ static const struct og_ae_cell og_r8_hfr_slot0_cells[5] = {
 };
 
 uint32_t og_timing_paddrs[16];
-
 int og_timing_np;
 
 static void ogate_timing_apply(void *priv, int delta) {
@@ -620,15 +590,8 @@ static const struct og_ae_cell og_r8_defmk_cells[3] = {
     {0xE1F61B14u, 312u, 0u},     /* DefMk2 id=15 yCrop */
 };
 
-/* Patch #17b (HIVSHD 3:2 calibration lookup on single ROM page 0xE0610000, 2
- * merged slots): Prima::HivshdPath.c calls LvVOffset (0xE0614FF6, TBB
- * @0xE061500A) and VIR (0xE0615124, TBB @0xE0615136) with row (r2 = row - 6).
- * Stock row 6 & row 13 select 224-entry 16:9 tables (0x06), causing knot #56
- * overrun (purple stripe @ y=2227) when knot counts are raised to 264.
- * Redirecting row 6 & row 13 to the row 11/12 3:2 264-entry tables (LvVOffset
- * 0x14 -> 0x001071A0, VIR 0x13 -> 0x00107490) removes the purple stripe with
- * HIVSHD bypass OFF (keeping Canon factory shading active, zero yellow cast).
- */
+/* Patch #17b: HIVSHD LvVOffset/VIR lookups for rows 6 and 13 use the 3:2
+ * 264-entry tables, which removes the purple stripe at y=2227. */
 static const struct og_ae_cell og_r8_hivshd_tbl_cells[4] = {
     {0xE0615008u, 0x0E06F002u,
      0x0E14F002u}, /* LvVOffset TBB row6:  0x06 -> 0x14 (264-knot 3:2) */
@@ -641,13 +604,9 @@ static const struct og_ae_cell og_r8_hivshd_tbl_cells[4] = {
 };
 
 uint32_t og_sapall_paddrs[26];
-
 int og_sapall_np;
-
 uint32_t og_hivtbl_paddrs[4];
-
 int og_hivtbl_np;
-
 static int og_orbit_ram_patched;
 
 void ogate_orbit_ram_revert(void) {
@@ -890,7 +849,6 @@ static struct og_ae_cell og_r8_cshd_cells[2] = {
 };
 
 uint32_t og_cshd_paddrs[2];
-
 int og_cshd_np;
 
 static void ogate_cshd_apply(void *priv, int delta) {
@@ -969,12 +927,8 @@ static void ogate_rawpipe_rollback(int did_imgh, int did_ae, int did_timing,
   }
 }
 
-/* Remap 0xE0C22778 (called via 0xE0731454) daf_mode 4 -> 2 for all 8 row 13
- * modes (27, 35, 42, 51, 54, 88, 89, 92). In ImageSequenceParam.c, slot 0
- * maps to row 1 (0xE0B7067E), where col 4 has 0xFFFFFFFF sentinels (assert at
- * line 1757) while col 2 is Canon's factory 3:2 LV table (zero sentinels).
- * All 7 words span 116 bytes on page 0xE0C20000 (gap <= 36B < 0x100) and
- * merge into 1 MAX_PATCHES slot via ogate_apply_cells(..., is_insn=1). */
+/* daf_mode 4 -> 2 for the 8 row-13 modes (0xE0C22778): slot 0 maps to row 1,
+ * whose col 4 has 0xFFFFFFFF sentinels (assert line 1757). One merged slot. */
 static const struct og_ae_cell og_r8_dafmode_cells[7] = {
     {0xE0C2277Cu, 0xD03B2833u,
      0xD0392833u}, /* mode 51 (0x33): beq -> movs r4,#2 */
@@ -996,15 +950,10 @@ static uint32_t og_dafcap_ram[(OG_DAFCAP_MAIN_CNT + OG_DAFCAP_FACT_CNT) * 3u]
     __attribute__((aligned(32)));
 
 uint32_t og_dafcap_paddrs[2];
-
 int og_dafcap_np;
-
 uint32_t og_slot_paddrs[2];
-
 int og_slot_np;
-
 uint32_t og_dafmode_paddrs[1];
-
 int og_dafmode_np;
 
 static int ogate_is_row13_mode(uint32_t m) {
@@ -1144,11 +1093,8 @@ static void ogate_slot_remap_apply(void *priv, int delta) {
   og_slot_applied = 1;
 }
 
-/* Direction A entry point: RAW pipe first
- * (OutImageSize/AE/SAP/MvRaw/SapIO/OBI/ MNav/scaler), then move row 13 onto
- * factory Slot #0.  Nothing in the CMOS or DIGIC RAM blobs is written, so
- * Canon's SYNGEN1 (INT-10h) phase stays stock.
- */
+/* Slot 0 entry point: RAW pipe first, then move row 13 onto factory slot 0. The
+ * CMOS/DIGIC RAM blobs are not written, so the INT-10h phase stays stock. */
 int og_slot_applied;
 
 void ogate_slot0_apply(void *priv, int delta) {

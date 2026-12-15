@@ -13,9 +13,7 @@ static void ogate_postdev_refresh_ratio(uint32_t th, uint32_t inH);
 /* Set when ogate_scaler_apply() really patched the inH-1 word, so revert() does
  * not depend on the CURRENT value of ogate.inh. */
 int og_scaler_inh_patched;
-
 static uint8_t *og_dev_copy;
-
 static uint8_t *og_md_copy;
 
 /* Self-checking 73-field vertical develop rule for PprchMvDevelop rec[19]. */
@@ -321,28 +319,12 @@ void ogate_scaler_upgrade_inh(void) {
 }
 
 static uint8_t *og_post_copy;
-
 static uint8_t *og_crop_copy;
-
 static uint8_t *og_mvraw_copy;
-
 static uint8_t *og_devpath_copy;
 
-/* Patch #17 (V4.4, R6 og_canvas_words 1:1 port - 1 merged ROM slot):
- * R6 header: Canon puts AF area / AF frame / face+eye frames in FaceYuv
- * coordinates and maps them onto a canvas that is (3H/2, H) when 3H > 2W,
- * else a HARD-CODED 640x426 - so a 640x360 movie FaceYuv is squeezed into the
- * middle 360 of 426 and faces were drawn up to 15 px low. R6's else branch
- * makes the canvas (W, W - H/2 - 1): 640x360 -> 640x459.
- *
- * R8 stock else branch @ 0xE066BF4A (module = the E066Bxxx FaceYuv/DAF
- * cluster): e066bf4a  mov.w r1,#640       (0x7120F44F) e066bf4e  strh
- * r1,[r0,#0] e066bf50  mov.w r1,#426       (0x71D5F44F) e066bf54  strh
- * r1,[r0,#2] R8 patch (verified by objdump simulation, identical semantics to
- * R6): e066bf48  b.n + ; strh r2,[r0]        strh r2,[r0] e066bf4c  sub.w
- * r1,r2,r1,lsr #1       H = W - H/2 e066bf50  subs r1,#1 ; nop            ...
- * -
- * 1 */
+/* Patch #17: AF/face canvas. Stock else-branch @0xE066BF4A hard-codes 640x426;
+ * R6's fix makes it (W, W - H/2 - 1) so face frames are not drawn low. */
 static const struct og_ae_cell og_r8_canvas_cells[3] = {
     {0xE066BF48u, 0xF44FE004u,
      0x8002E004u}, /* strh r2,[r0]  (canvas W = frame W) */
@@ -352,7 +334,6 @@ static const struct og_ae_cell og_r8_canvas_cells[3] = {
 };
 
 uint32_t og_canvas_paddrs[3];
-
 int og_canvas_np;
 
 void ogate_canvas_apply(void *priv, int delta) {
