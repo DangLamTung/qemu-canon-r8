@@ -113,6 +113,13 @@ Tags: **P** = ROM word patched in place, **C** = ROM table copied to RAM and the
 - Develops RAW → YUV and scales 6000 → 3840. Scaler record `{3840, 6000, 2160, 3374, 1924, …}` at `0xE22CAB9C`. Develop runs as **2 vertical bands** [CONFIRMED].
 - PostDevelop (lens correction, …) takes 3.8–4.35 ms with lens correction off and 18.5 ms with it on [CONFIRMED, log MVI_7554].
 
+**Where the "6K oversampled 4K" happens [CONFIRMED from the records ogate edits]:** in this stage, inside the develop hardware, driven by record 19 of `PprchMvDevelop` (`0xE22C3E80`, stride `0x57C`) and record 0 of `MvDevelopMultDirect` (`0xE22D9D50`).
+- Stock 4K: the sensor reads 6192 × 3496 (slot 6). The develop input is about **6000 × 3374**, and it outputs **3840 × 2160**. That is a scale of **1.5625 in both directions** (6000/3840 = 3374/2160).
+- The vertical input is split into 2 bands, b0 = 1840 and b1 = 1534 rows (sum 3374). The 73 derived fields (`og_dev_apply_v`) are the filter phases/steps for that downscale.
+- Nothing before develop is downscaled: RAW is full resolution. Nothing after develop is downscaled either: Orca and the encoder get 3840 wide.
+- Ogate keeps the same 1.5625 ratio: input **6000 × 4000** (bands 2176 + 1824) → output **3840 × 2560**. That happens in `ogate_scaler_upgrade_inh`, run at the end of `ogate_rawpipe_apply`.
+- For 6K there is **no downscale**: 6000 → 5952 is a 1:1 crop. That is why the 6K plan uses the 1:1 6000 → 6000 records at `0xE22D4800` instead of this one.
+
 | ogate patch | Address | Change | Without it |
 |---|---|---|---|
 | Scaler (`ogate_scaler_apply`, patch #7) | `PprchMvDevelop 0xE22C3E80`, `MvDevelopMultDirect 0xE22D9D50` (copied to RAM, literals `0xE021370C`, `0xE02138A8` redirected) | develop in/out height → 2560 | Develop outputs only 2160 rows |
