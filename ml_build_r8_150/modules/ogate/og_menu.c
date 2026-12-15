@@ -4,7 +4,6 @@
 
 static unsigned int ogate_repatch_cbr(unsigned int ctx);
 static unsigned int ogate_keypress_cbr(unsigned int ctx);
-static MENU_UPDATE_FUNC(ogate_upd);
 static MENU_UPDATE_FUNC(ogate_status_upd);
 static unsigned int ogate_init(void);
 static unsigned int ogate_deinit(void);
@@ -38,16 +37,10 @@ CONFIG_INT("ogate.video_ar", og_video_ar, 0);
  * after a reboot and must never be loaded as "already applied". */
 int og_applied;
 
-CONFIG_INT("ogate.aspect", og_aspect, 7);
-
 /* Live View 3:2 full-screen display window (.data RAM, 0 ROM slots).
  * Expands the 16:9 letterbox display rows (0x00022B84 LCD, 0x00022D64 EVF1,
  * 0x00022F44 EVF2) to full 3:2 (900x600 / 1024x682) when Open Gate is ON. */
 CONFIG_INT("ogate.lvfull", og_lvfull, 1);
-
-/* Default 0 = keep Canon hardware HIVSHD shading active (prevents yellow cast
- * in LV + MP4). Set 1 only if vertical shading knots ever misbehave. */
-CONFIG_INT("ogate.hivshd_byp", og_hivshd_byp, 0);
 
 /* Yellow-cast diagnostics for Open Gate 3:2. The 3:2 shading integration and
  * ColorCshd records are patched to a hard-coded 4020-row window while the rest
@@ -231,8 +224,6 @@ static unsigned int ogate_keypress_cbr(unsigned int ctx) {
   return 1;
 }
 
-static MENU_UPDATE_FUNC(ogate_upd) { MENU_SET_VALUE("%s", ogate_msg); }
-
 static MENU_UPDATE_FUNC(ogate_status_upd) {
   int n = (og_pbidx_applied ? 1 : 0) + (og_enccls_applied ? 1 : 0) +
           (og_imgh_applied ? 1 : 0) + (og_tbl_applied ? 1 : 0) +
@@ -299,17 +290,6 @@ static struct menu_entry ogate_top_menu[] = {
                                         "when Open Gate is ON.",
                             },
                             {
-                                .name = "HIVSHD bypass",
-                                .priv = &og_hivshd_byp,
-                                .min = 0,
-                                .max = 1,
-                                .choices = CHOICES("OFF (natural color)",
-                                                   "ON (bypass shading)"),
-                                .help = "OFF keeps Canon shading active "
-                                        "(fixes yellow cast). Set before "
-                                        "enabling OG.",
-                            },
-                            {
                                 .name = "Orca DISP (Cumulo)",
                                 .priv = &og_orca_disp,
                                 .min = 0,
@@ -332,12 +312,6 @@ static struct menu_entry ogate_top_menu[] = {
                                             .select = ogate_apply_og32_30p,
                                             .help = "Old sblob path; 24-30p "
                                                     "now uses slot0 row11.",
-                                        },
-                                        {
-                                            .name = "4K50 Tall 3840x2384 (exp)",
-                                            .select = ogate_apply_og50_tall,
-                                            .help = "Tall 50p variant for "
-                                                    "row6 T2=1240.",
                                         },
                                         MENU_EOL,
                                     },
@@ -395,14 +369,6 @@ static struct menu_entry ogate_top_menu[] = {
                                 .help = "Live Canon DM milestones on LCD (zero "
                                         "SD writes). Exit menu & press REC; "
                                         "photograph frozen LCD.",
-                            },
-                            {
-                                .name = "Exp: HFR encode flag 0x67 -> 0",
-                                .select = ogate_hfrflag_apply,
-                                .help = "4K50/60p only ROM difference: force the "
-                                        "VCE encode flag to 0 so 50p takes the "
-                                        "same path as the working 25p. Reboot to "
-                                        "undo.",
                             },
                             {
                                 .name = "Canon DM log (dumpf)",
@@ -510,13 +476,11 @@ MODULE_INFO_END()
 
 MODULE_CONFIGS_START()
 MODULE_CONFIG(og_value)
-MODULE_CONFIG(og_hivshd_byp)
 MODULE_CONFIG(og_th)
 MODULE_CONFIG(og_lvl)
 MODULE_CONFIG(og_rec)
 MODULE_CONFIG(og_inh)
 MODULE_CONFIG(og_video_ar)
-MODULE_CONFIG(og_aspect)
 MODULE_CONFIG(og_lvfull)
 MODULE_CONFIG(og_slot_mode)
 MODULE_CONFIG(og_shd_off)

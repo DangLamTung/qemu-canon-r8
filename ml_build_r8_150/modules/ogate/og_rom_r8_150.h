@@ -307,10 +307,6 @@
 #define OG_R8_DIGIC_PTR 0x00009388u
 #define OG_R8_CMOS_ROWS_OLD 0x03690001u
 #define OG_R8_CMOS_ROWS_NEW 0x04050001u
-/* Prima::HivshdPath.c @ 0xE0D75E66 ("imcg_sap_hivshd_bypass"):
- *   RAM 0x00021F3C (0x00021F34 + 8) = 1 bypasses HIVSHD vertical shading (0 ROM
- * slots). */
-#define OG_HIVSHD_BYPASS_RAM 0x00021F3Cu
 /* Prima::OrbitParam.c (SAP Orbit stage) reads its register-write blob from
  * live RAM .data at 0x00022674 (copied from ROM 0xE2336F0C, delta 0xE2314898).
  * Entry 1 (row 6 / row 13, 0x0002269C) clips SAP to 3496 rows via

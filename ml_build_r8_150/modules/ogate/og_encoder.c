@@ -3,8 +3,6 @@
 #include "ogate.h"
 
 static int ogate_mnav_patch_sub(uint32_t m, int s);
-static void ogate_level61_quick(void *priv, int delta);
-
 void ogate_sizeindex_apply(void *priv, int delta) {
   struct patch p[3];
   char b[200];
@@ -414,46 +412,6 @@ void ogate_live_repatch(void) {
       *(volatile uint32_t *)(uintptr_t)a = nv;
       ogate_clean_ram_u32(a);
     }
-  }
-}
-
-/* armed, waiting for the REC key            */
-/* 4K50/60p only ROM-proven difference on the record path: encdrwrapSetH26XEncodeParam
- * (0xE05ACEE4) writes [CVramParam+0x78] = 0x67 when the width is 3840/4096 AND fps is
- * 50000/60000 (0xE05ACFE8..E05AD032); at 24/25/30p the same field is 0. Stock only ever
- * pairs that flag with 2160 lines. Forcing it to 0 makes 50p take the same encode-param
- * path as the working 25p, which is the decisive experiment from
- * analysis/CLAUDE_4K50_REC_ROUND3.md section 5.2. */
-static int og_hfr_flag_applied;
-
-void ogate_hfrflag_apply(void *priv, int delta) {
-  struct patch p[1];
-  int rc, rc_res;
-  (void)priv;
-  (void)delta;
-  if (og_hfr_flag_applied) {
-    NotifyBox(2500, "OG: hfr flag already patched");
-    return;
-  }
-  memset(p, 0, sizeof(p));
-  p[0].addr = (uint8_t *)(uintptr_t)0xE05AD030u;
-  p[0].old_value = 0x2067E003u; /* b.n + movs r0,#0x67 */
-  p[0].new_value = 0x2000E003u; /* b.n + movs r0,#0    */
-  p[0].size = 4;
-  p[0].keep_rom_memtype = 1;
-  p[0].description = "ogate hfr encode flag 0x67 -> 0";
-  rc_res = mmu_reserve_pages_for_patches(p, 1);
-  rc = apply_patches(p, 1);
-  {
-    char b[128];
-    snprintf(b, sizeof(b), "hfrflag apply @0xE05AD030 rc_res=%d rc=%d\n", rc_res, rc);
-    ogate_log(b);
-  }
-  if (rc == E_PATCH_OK) {
-    og_hfr_flag_applied = 1;
-    NotifyBox(3500, "OG: HFR flag 0x67 -> 0 (test)\nrevert needs reboot");
-  } else {
-    NotifyBox(3500, "OG: hfr flag patch failed rc=%d", rc);
   }
 }
 
@@ -1000,21 +958,3 @@ void ogate_restore_mnav_ram(void) {
   }
 }
 
-/* 1-click fallback if REC hits Err70 / H.264 MaxFS limit: bump level
- * to 6.1. Frees the 7-slot 0xE1F80BAC table first if needed to stay under
- * MAX_PATCHES.
- */
-static void ogate_level61_quick(void *priv, int delta) {
-  (void)priv;
-  (void)delta;
-  if (og_tbl_applied && num_patches + 15 > MAX_PATCHES) {
-    ogate_unpatch_addrs(og_tbl_paddrs, og_tbl_np);
-    og_tbl_np = 0;
-    og_tbl_applied = 0;
-    ogate_log("level61: freed table slot to fit MAX_PATCHES\n");
-  }
-  if (og_lvl < 61)
-    og_lvl = 61;
-  ogate_enclevel_apply(0, 0);
-  ogate_verify(0, 0);
-}

@@ -48,7 +48,6 @@ extern void dcache_clean_multicore(uint32_t addr, uint32_t size);
  * camera. */
 extern int num_patches;
 
-#define OG_PROP_IMAGE_ASPECT 0x80040054u
 #define OG_IMGH_FULL 4120u
 #define OG_TBL_STRIDE 20u
 #define OG_TBL_FIRST 7 /* first 3840x2160 record */
@@ -173,9 +172,7 @@ extern int og_video_ar;
 extern int og_applied;
 extern char ogate_msg[64];
 extern volatile int og_log_dirty;
-extern int og_aspect;
 extern int og_lvfull;
-extern int og_hivshd_byp;
 extern int og_shd_off;
 extern int og_hfr60_t2;
 extern int og_hfr60_t6;
@@ -275,8 +272,6 @@ uint32_t ogate_encode_movw(uint32_t rd, uint32_t imm);
 void ogate_log_ram(const char *s);
 void ogate_log_flush(int allow_rec);
 void ogate_log(const char *s);
-int ogate_prop_get(uint32_t prop, void **ptr, uint32_t *len);
-void ogate_aspect_test(void *priv, int delta);
 void ogate_sizeindex_apply(void *priv, int delta);
 void ogate_encsize_apply(void *priv, int delta);
 void ogate_imgsize_apply(void *priv, int delta);
@@ -302,7 +297,6 @@ uint32_t ogate_rd32(uint32_t a);
 void ogate_rec_track(void);
 void ogate_heap_snap(const char *tag);
 void ogate_heap_snap_menu(void *priv, int delta);
-void ogate_hfrflag_apply(void *priv, int delta);
 void ogate_orcaparam_apply(void *priv, int delta);
 uint32_t ogate_encode_cmp_r1_imm(uint32_t v);
 void ogate_orcactrl_apply(void *priv, int delta);
@@ -321,7 +315,6 @@ void ogate_canvas_apply(void *priv, int delta);
 void ogate_lv_win_revert(void);
 void ogate_postdev_apply(void *priv, int delta);
 void ogate_encpool_apply(void *priv, int delta);
-void ogate_hivshd_bypass_revert(void);
 void ogate_orbit_ram_revert(void);
 void ogate_mvraw_apply(void *priv, int delta);
 void ogate_mnav_apply(void *priv, int delta);
@@ -349,7 +342,6 @@ void ogate_apply_og32_video(void *priv, int delta);
 void ogate_apply_og32_30p(void *priv, int delta);
 void ogate_apply_og32_hfr(void *priv, int delta);
 void ogate_apply_og32_hfr10(void *priv, int delta);
-void ogate_apply_og50_tall(void *priv, int delta);
 void ogate_pre_reserve_mmu(int want_og, int want_sblob);
 void ogate_enable_all(void *priv, int delta);
 void ogate_run_boot_hooks(void);

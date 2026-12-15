@@ -6,8 +6,6 @@ static void ogate_auto_cycle_lv(void);
 static void ogate_finish_deferred_revert(void);
 static void ogate_apply_height(uint32_t th);
 static void ogate_apply_preset(int idx);
-static void ogate_video_ar_select(void *priv, int delta);
-
 int og_pbidx_applied;
 
 int og_enccls_applied;
@@ -262,7 +260,6 @@ void ogate_revert_impl(int force_ram) {
   }
 
   if (og_sapall_applied) {
-    ogate_hivshd_bypass_revert();
     ogate_orbit_ram_revert();
     ogate_unpatch_addrs(og_sapall_paddrs, og_sapall_np);
     og_sapall_np = 0;
@@ -439,11 +436,6 @@ void ogate_revert(void *priv, int delta) {
 
 static const int og_video_ar_heights[5] = {2560, 2024, 1920, 1608, 1424};
 
-static const char *const og_video_ar_names[5] = {
-    "3:2 OpenGate (2560)", "1.90:1 DCI (2024)",  "2.00:1 Univis (1920)",
-    "2.39:1 Scope (1608)", "2.70:1 XPan (1424)",
-};
-
 /* Apply an output height: revert whatever the previous height applied, then
  * run the full enable. ogate_revert() clears og_allow_hfr on purpose (a
  * plain revert must return to 24-30p), so the HFR guard the caller set is
@@ -477,15 +469,6 @@ static void ogate_apply_preset(int idx) {
     idx = 0;
   og_video_ar = idx;
   ogate_apply_height(og_video_ar_heights[idx]);
-}
-
-static void ogate_video_ar_select(void *priv, int delta) {
-  int idx = og_video_ar;
-  (void)priv;
-  idx = (idx + (delta < 0 ? 4 : 1)) % 5;
-  og_video_ar = idx;
-  og_th = og_video_ar_heights[idx];
-  NotifyBox(2500, "Video Aspect: %s", og_video_ar_names[idx]);
 }
 
 void ogate_apply_xpan_video(void *priv, int delta) {
@@ -571,22 +554,6 @@ void ogate_apply_og32_hfr10(void *priv, int delta) {
     og_lvl = 61;
   ogate_log("preset: Open Gate 50/60p 10-bit (ring7/cme10, SuiteA 0x80 heap5=166M, M2..M4 heap5)\n");
   ogate_apply_preset(0);
-}
-
-/* 4K50 "Tall" preset (experiment): see CLAUDE_REVIEW_4K50_PLAN.md */
-void ogate_apply_og50_tall(void *priv, int delta) {
-  (void)priv;
-  (void)delta;
-  if (og_sblob_applied || (og_slot_applied && !og_allow_hfr)) {
-    NotifyBox(3000, "OG: Disable / Revert first");
-    return;
-  }
-  og_force_sblob = 0;
-  og_allow_hfr = 1;
-  if (og_lvl < 61)
-    og_lvl = 61;
-  ogate_log("preset: 4K50 Tall 3840x2384 (slot0 row6->0)\n");
-  ogate_apply_height(2384u);
 }
 
 /* 1-click enable: applies the verified Open Gate / Video Aspect groups,
@@ -846,10 +813,5 @@ void ogate_run_boot_hooks(void) {
     ogate_table_report(0, 0);
     ogate_revert(0, 0);
     og_rec = -1;
-  }
-  if (FIO_GetFileSize("ML/SETTINGS/OGATE_ASPECT.RUN", &sz) == 0) {
-    ogate_log("aspect-test: start\n");
-    ogate_aspect_test(0, 0);
-    ogate_log("aspect-test: done\n");
   }
 }

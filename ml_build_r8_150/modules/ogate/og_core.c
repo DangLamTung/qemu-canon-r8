@@ -98,11 +98,6 @@ void ogate_log(const char *s) {
     ogate_log_flush(0);
 }
 
-int ogate_prop_get(uint32_t prop, void **ptr, uint32_t *len) {
-  typedef int (*t)(uint32_t, void **, uint32_t *);
-  return ((t)(OG_FN_PROP_GET | 1u))(prop, ptr, len);
-}
-
 uint32_t ogate_gcd(uint32_t a, uint32_t b) {
   while (b != 0u) {
     uint32_t t = a % b;

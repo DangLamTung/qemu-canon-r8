@@ -2,11 +2,9 @@
 
 #include "ogate.h"
 
-static int ogate_aspect_read(void);
 static int ogate_rawpipe_apply(int with_timing);
 static void ogate_ae_grid_apply(void *priv, int delta);
 static void ogate_timing_apply(void *priv, int delta);
-static void ogate_hivshd_bypass_apply(void);
 static void ogate_sap_all_apply(void *priv, int delta);
 static void ogate_sapinout_apply(void *priv, int delta);
 static void ogate_obinteg_apply(void *priv, int delta);
@@ -22,38 +20,6 @@ static uint32_t ogate_patch_dafcap_table(uint32_t rom_base, uint32_t *dst,
 static void ogate_slot_remap_apply(void *priv, int delta);
 
 char ogate_msg[64] = "idle";
-
-/* Returns the live aspect value, or -1 when the property is absent. */
-static int ogate_aspect_read(void) {
-  void *ptr = 0;
-  uint32_t len = 0;
-  int rc = ogate_prop_get(OG_PROP_IMAGE_ASPECT, &ptr, &len);
-  if (rc != 0 || !ptr || len < 4)
-    return -1;
-  return (int)(*(volatile uint32_t *)((uint32_t)ptr & ~0x40000000u));
-}
-
-void ogate_aspect_test(void *priv, int delta) {
-  char b[200];
-  int before = ogate_aspect_read();
-  int want = og_aspect;
-  int after;
-  typedef int (*set_t)(int *);
-  int vr;
-
-  (void)priv;
-  (void)delta;
-  if (want < 0 || want > 15) {
-    snprintf(ogate_msg, sizeof(ogate_msg), "aspect %d out of 0..15", want);
-    return;
-  }
-  vr = ((set_t)(OG_FN_LV_SET_MULTI_ASPECT | 1u))(&want);
-  after = ogate_aspect_read();
-  snprintf(b, sizeof(b), "aspect: before=%d want=%d returned=%d after=%d\n",
-           before, want, vr, after);
-  ogate_log(b);
-  snprintf(ogate_msg, sizeof(ogate_msg), "aspect %d -> %d", before, after);
-}
 
 int og_imgh_applied;
 
@@ -926,35 +892,6 @@ uint32_t og_hivtbl_paddrs[4];
 
 int og_hivtbl_np;
 
-static uint32_t og_hivshd_bypass_orig;
-
-static int og_hivshd_bypass_patched;
-
-static void ogate_hivshd_bypass_apply(void) {
-  char b[120];
-  if (!og_hivshd_byp) {
-    ogate_log("hivshd_bypass: OFF (Canon HIVSHD shading kept active)\n");
-    return;
-  }
-  if (og_hivshd_bypass_patched)
-    return;
-  og_hivshd_bypass_orig = *(volatile uint32_t *)(uintptr_t)OG_HIVSHD_BYPASS_RAM;
-  *(volatile uint32_t *)(uintptr_t)OG_HIVSHD_BYPASS_RAM = 1u;
-  ogate_clean_ram_u32(OG_HIVSHD_BYPASS_RAM);
-  og_hivshd_bypass_patched = 1;
-  snprintf(b, sizeof(b), "hivshd_bypass: @0x%08X %d -> 1 (0 ROM)\n",
-           (unsigned)OG_HIVSHD_BYPASS_RAM, (int)og_hivshd_bypass_orig);
-  ogate_log(b);
-}
-
-void ogate_hivshd_bypass_revert(void) {
-  if (!og_hivshd_bypass_patched)
-    return;
-  *(volatile uint32_t *)(uintptr_t)OG_HIVSHD_BYPASS_RAM = og_hivshd_bypass_orig;
-  ogate_clean_ram_u32(OG_HIVSHD_BYPASS_RAM);
-  og_hivshd_bypass_patched = 0;
-}
-
 static int og_orbit_ram_patched;
 
 void ogate_orbit_ram_revert(void) {
@@ -1008,7 +945,6 @@ static void ogate_sap_all_apply(void *priv, int delta) {
     og_hivtbl_applied = 1;
   }
   og_sapall_applied = 1;
-  ogate_hivshd_bypass_apply();
   snprintf(b, sizeof(b),
            "sapall apply n=27 (%d slots) rc_res=%d rc=%d hiv=%d "
            "hivtbl=(0x%08X,0x%08X)\n",
