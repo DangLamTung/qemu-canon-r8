@@ -43,130 +43,13 @@ This is the most common source of confusion, so it comes first.
 
 The word "row" also has two meanings: a **mode row** (e.g. row 13 = 4K 24/25/30p, row 6 = 4K 50/60p), which indexes the slot and timing tables, and an **image row** (a line of pixels). Below, "row 13" always means the mode row.
 
-### 1.2 How a movie mode picks its tables
+### 1.2 Full pipeline
 
-```
- movie mode (4K 25p, imager_mode 0x36)
-   │ Mode2Row 0xE0B26EB8
-   ▼
- mode row 13 ──┬── row→slot table 0xE1393C9C ──► sensor slot 6 ──[ogate: 0]──► slot 0
-               ├── timing table 0xE138D… (col 13, fps 2/3/4) ──[ogate: copy row 11/12 values]
-               ├── COL[mode] 0xE138DFE4 ──► OutImageSize col 13 0xE1F647F8 ──[ogate: H 3496→4120]
-               ├── daf_mode table 0xE0C22778 ──[ogate: 4 → 2]
-               └── HIVSHD table select 0xE0615008 ──[ogate: 16:9 224-knot → 3:2 264-knot]
-```
+![R8 movie pipeline: what ogate patches at each stage](R8_MOVIE_PIPELINE.svg)
 
-Row 6 (50/60p) goes through the same tables (`0xE1393CB4`, `og_r8_hfr_slot0_cells`, OutImageSize col 6 `0xE1F64788`).
+Tags: **P** = ROM word patched in place, **C** = ROM table copied to RAM and the literal that points to it redirected, **R** = live RAM value written. Values are stock → ogate 4K. The orange line in each box is what 6K needs on top. A PNG copy is in `R8_MOVIE_PIPELINE.png`; the generator is `scripts/gen_pipeline_diagram.py`.
 
-### 1.3 Full pipeline, with every table ogate changes
-
-Legend: `[P]` = ROM word patched in place, `[C]` = ROM table copied to RAM and the literal that points to it redirected, `[R]` = live RAM value written. Numbers are stock → ogate 4K. The last line of each box is what 6K needs.
-
-```
-┌─ ① SENSOR READOUT ─────────────────────────────── og_sensor.c ────┐
-│ Canon: CMOS 6192×4120. The sensor slot decides the window and     │
-│        rows; the timing table decides how long one frame takes.   │
-│ [P] row→slot 0xE1393CD0 (row 13), 0xE1393CB4 (row 6)   6 → 0      │
-│ [P] timing col 13  0xE138D180..  T0/T2/T6 = factory row 11/12     │
-│ [P] timing row 6   0xE138D090..  50p T2 1060 → 1244               │
-│ [P] daf_mode       0xE0C2277C, 0xE0C227A4               4 → 2     │
-│ [C] DAF capture    0xE1397E48, 0xE1398244 (lit 0xE0731A14/18B0)   │
-│ [P] readout window 0xE10349D0/D4   {5832,3368} → {5832,4000}      │
-│ [P] rec size table 0xE1F80BAC rec 7..13  3840×2160 → 3840×2560    │
-│ 6K: same slot 0; add a 5952×2496 record; (optional) find the      │
-│     vertical-window register to read ~2600 rows                   │
-└───────────────────────────────┬───────────────────────────────────┘
-                                │ RAW 6192 × 4120
-┌─ ② RAW FRONT-END ─────────────────────────────── og_rawfe.c ──────┐
-│ Canon: each block keeps its own copy of the frame size            │
-│        (3496 or 3388 rows).                                       │
-│ [P] OutImageSize   0xE1F64788 (col 6), 0xE1F647F8 (col 13)        │
-│                    H 3496 → 4120            (og_sensor.c)         │
-│ [P] AE grid        0xE13AB650.., 0xE13ABCD0..    3360 → 4000      │
-│ [P] SAP ×10 + DefMk 0xE1F61F2C..0xE1F64AB4, 0xE1F61B0C            │
-│                    3496 → 4120                                    │
-│ [P] HIVSHD select  0xE0615008..   224-knot → 264-knot tables      │
-│ [R] Orbit blob     RAM 0x0002269C.. clip 3495 → 4119              │
-│ [C] SapInOut       0xE1F6C6C8, 0xE1F6CAC4  6048×3388 → ×4020      │
-│ [C] ObInteg        0xE222C83C (lit 0xE0CB40C4)  3388 → 4020       │
-│ [C] ShadingItg     0xE22AB9B0 (lit 0xE0CC3138)  3388 → 4020       │
-│ [P] ColorCshd      0xE1F7251C   3388 → ogate.shd_h, yOff 102→98   │
-│ [C] MvRawPro       0xE22434E0.. (lit 0xE0C0BA50) → 4120/4020      │
-│ RAM: e00 RAW ring in region 3 (MemoryNavigator *0x88BC)           │
-│      42.4 M × 3 → 40 M × 2                    (og_memory.c)       │
-│ 6K: nothing if full readout; redo all of the above if the         │
-│     vertical window is cut                                        │
-└───────────────────────────────┬───────────────────────────────────┘
-                                │ RAW 6048 × 4020 (active)
-┌─ ③ DEVELOP / PostDevelop ─────────────────────── og_develop.c ────┐
-│ Canon: demosaic + lens corr + NR, scaler 6000 → 3840 in two       │
-│        vertical bands. Record {3840,6000,2160,3374,1924,..}       │
-│ [C] scaler   PprchMvDevelop 0xE22C3E80 (lit 0xE021370C)           │
-│              MvDevelopMultDirect 0xE22D9D50 (lit 0xE02138A8)      │
-│              in/out height → 2560                                 │
-│ [C] DevPath  0xE1042D58, 0xE104B228 (4 lits) 6 full-frame recs    │
-│ [R] PostDevelop 5 records RAM 0x0003D1C4..  ratio / crop          │
-│ [R] LV window RAM 0x00022B84..  LV shows full height              │
-│ [P] AF canvas 0xE066BF48..  W × (W − H/2 − 1)                     │
-│ RAM: e12 in region 4: 19.5 M → 23.6 M × 3                         │
-│ 6K: replace the 3840 oversample record by a 1:1 record built      │
-│     from 0xE22D4800 (6000→6000, band 3008) → 5952×2496            │
-└───────────────────────────────┬───────────────────────────────────┘
-                                │ YUV 3840 × 2560  (6K: 5952 × 2496)
-                                ▼  written to e01 (region 3): 12.75 M×3 → 15 M×2
-┌─ ④ ORCA ──────────────────────────────────────── og_orca.c ───────┐
-│ Canon: OrcaDS_Start 0xE018181A reads e01 once and writes all      │
-│        outputs in one run; then OrcaMain → 1stOrcaCodec →         │
-│        2ndOrcaCodec (sequential per frame).                       │
-│ [P] OrcaParam H   0xE017E888  mov #2160 → ogate.th                │
-│ [P] OrcaCtrl H    0xE09D1C08..2C  switch → ogate.th               │
-│ [P] Orca display  0xE09E7A88, 0xE09E8154  cmp #2160               │
-│        ├──► LCD / EVF / waveform  (LV, no encoder needed)         │
-│        └──► CVRAM slot from CodecMgr ─────────────┐               │
-│ 6K: W at 0xE017E8B4 3840 → 5952; 8K resize branch  │              │
-│     0xE09C0854; e01 22.5 M × 2 (tight) or × 3      │              │
-└────────────────────────────────────────────────────┼──────────────┘
-                                                     ▼
-┌─ ⑤ ENCODER ───────────────────── og_encoder.c + og_memory.c ──────┐
-│ Canon: EncDrvWrapperH26X maps W → size class                      │
-│        (3840→3, 7680→5, 8192→6); CodecMgr gives the frame ring    │
-│        (M1) per class from Heap 5.                                │
-│ [P] size class   0xE05ADABC  bne → nop (any height = class 3)     │
-│ [P] size switch  0xE05CF0AC..D0  returns 3840 × ogate.th          │
-│ [P] level        recs 0xE2229208..  L5.1/5.2 → L6.1               │
-│ [R] live sizes   RAM 0x00023604..  5 {w,h} pairs                  │
-│ [P] CodecMgr S8  0xE0902D1C  class 3 → 8K entry                   │
-│ [P] CodecMgr S9/S10 0xE0902D60/64  8192×4320 → 3840×2560          │
-│ [P] ring depth R1 0xE0902D7C, R2 0xE053BBB4   7 → 5               │
-│ [P] M2/M3 0xE0902C80/88, M1/M4 0xE09030D4/D8, CVrmCalc 0xE05E77F8 │
-│ [P] Heap 5 kind 1  0xE0770BCC  106.58 → 166.08 MiB (10-bit 50p)   │
-│ 6K: S9/S10 → 5952×2496, class must accept W 5952                  │
-│     (0xE05ADA54..), heap kind 1 required (~141 MiB)               │
-└───────────────────────────────┬───────────────────────────────────┘
-                                │ HEVC / H.264 bitstream
-┌─ ⑥ BITSTREAM ─────────────────────────────────── og_memory.c ─────┐
-│ [P] B1/B2  0xE05AC300/304   21.3/17 M → 25/20 M                   │
-│ [P] Pool 11 0xE05AC4A0/C0   −8 MB                                 │
-│ [P] bitrate H.264 0xE222996C.., HEVC 0xE222ACEC..                 │
-│ 6K: B1/B2 ≈ 37/30 M                                               │
-└───────────────────────────────┬───────────────────────────────────┘
-                                ▼
-┌─ ⑦ MovieRecorder → MP4 → SD ──────────────────────────────────────┐
-│ [P] MovieRecorder H 0xE07BCDE0, 0xE07BD134/38 (in og_orca.c)      │
-│     MP4 width list 0xE06CAC60.. (Writer), 0xE06B4824.. (Sender)   │
-│     640/1280/1920/2048/3840/4096/7680/8192, else return 3         │
-│ 6K: MUST patch 0xE06CAC88 + 0xE06B4846 → 5952,                    │
-│     MovieRecorder W 0xE07BCE14 / 0xE07BD16A                       │
-└───────────────────────────────┬───────────────────────────────────┘
-                                ▼
-┌─ ⑧ PLAYBACK (in camera) ─────────────────────── og_encoder.c ─────┐
-│ [P] 0xE0B195DC GetMovieSize, 0xE0B19EB6 GetMovieSizeIndex         │
-│     (else ASSERT 5203), 0xE0B15C98 CheckCompatiTable              │
-│ 6K: let W 5952 through                                            │
-└───────────────────────────────────────────────────────────────────┘
-```
-
-### 1.4 Two kinds of RAM
+### 1.3 Two kinds of RAM
 
 | | LV RAM | REC RAM |
 |---|---|---|
