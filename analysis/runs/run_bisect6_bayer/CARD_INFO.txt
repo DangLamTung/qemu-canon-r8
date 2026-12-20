@@ -1,0 +1,48 @@
+Run: bisect = 6 (live 25fps 12-bit Bayer DMA breakthrough on ch=3)
+Date: 2026-12-20 23:28 (+07:00)
+
+Artifacts on SD card:
+- /Volumes/EOS_DIGITAL/DCIM/100CANON/MVI_7776.DAT: 0 bytes (2026-12-20 23:28)
+- CRASH18.LOG: NONE (0 new crashes; last crash is CRASH17.LOG from bisect=5 at 22:41)
+- /Volumes/EOS_DIGITAL/ML/LOGS/CRM.LOG (4447 bytes)
+- /Volumes/EOS_DIGITAL/ML/LOGS/R8DIAG.LOG (370 bytes)
+- /Volumes/EOS_DIGITAL/ML/SETTINGS/crm_exp.cfg (194 bytes)
+- lcd_bisect6_bayer.jpg (copied from uploaded LCD photo media_1797783286674_88fb4cd5.jpg)
+
+Binaries MD5:
+- autoexec.bin: e29e989fa59e6967ce1d98a1e82e246c
+- crm_exp.mo:   7012c9e8334acddaafea17c1408a8a38
+
+Config (crm_exp.cfg):
+- crm.enable = 1
+- crm.outw = 3728
+- crm.outh = 2100
+- crm.rawpath = 1
+- crm.rawpro_unlock = 1
+- crm.rawpro_bisect = 6
+- crm.small_p20 = 1
+- crm.quiet = 2
+
+R8DIAG.LOG highlights:
+- [LATE] r8diag: row=13 slot=6 mv=1 res=0 fps=25 crop=1 pch=30/96
+- rp_cfg: m=17/0 md=1/3 ch=111/1/3 e=1/0
+- r8rp: rp=0/7 r1=0/2 rs=0/8 ol=0/3 isp=20000001/56/56 vd=1
+
+Exact transcription of lcd_bisect6_bayer.jpg:
+CRM[EXP] t=312ms en=1 p22=152448K p10=140276K p11=10448K p21=22541K
+ST st8=0 st18=1 s60=1 rf=03 edw=0CAFA000 ck=3 p0a=132/254/127/127 F=0K/0K
+LV cur=0 prv=1 fc=500 c0C=1 exp=493 lf=500 s0=500:00000000 s1=499:00000000
+BY st=222222 w=0 bs=0/0 B0=1393EC00:FC81263B u=512/8AB9
+B1=15013A00:13B2241C u=512/9281 B2=34A22417 u=512/88A6 gC8=021E0000
+DM se=0 ce=1 we=1 ws=0 gb=1 id=0 ec=0 bw=0 bf=2 al=0 cr3=0
+SIT=107F0249 ctl=00000000 CRW=00000000/00000000/00000000 gC8=021E0000
+RP m=17/0 ch=111/1/3 md=1/3 6c=0 sl=22M p=10 IH=0/0
+ED e4=3 s128=1 f110=0 e30=0 cb28=E053B21D sm=0
+D3 n=1B6C8C20 sz=7D8A020 5640x2116 ef=0/2 m=0 WC=56/2000005
+C:10464:23962.097 c210 l3 [MOV][WAI]:%d %d %d
+C:10465:23985.541 c33 l38 bayer full [%d](%d)
+C:10468:24002.022 c210 l3 [MOV][WAI]:%d %d %d
+C:10471:24025.529 c33 l38 bayer full [%d](%d)
+C:10477:24040.393 c33 l3 mvrStartWriteStreamCBR
+T0:10475:24040.351 c20 l3 @MovWriter_1 DelayFlush(B:/DCIM/100CANON/MVI_777...
+T0:10476:24040.382 c20 l3 @MovWriter_1 CFeChooseTempLimitType(B:/DCIM/100C...

@@ -1,0 +1,57 @@
+== FULL SETUP: preset=0 (3728x2100) unlock=1 bpool=10 sl=23379K safety=OK(CROP m=17 md1=3 ch2=3 sl=22M P10) ==
+== pool-remap: already applied (boot/MODULE_INIT) ==
+== prop0a master hook ON: 0xE08519EE(0xA,0)->0x014F9A20 val=0 3E04=(0,0) hits=0 ilr=01E325D0 ==
+== write rawmovie table: 3728x2100 -> block0, idx=4 ==
+  entry w0..w5: 3760 2116 16 8 3743 2107  tail C0/C4: 932 525
+  prop 0x17 write sent (len=208), ack=1
+  manager=0x013FB4B8 block0=[3760 2116 16 8 3743 2107] tails C0=932 C4=525 C8=0 CC=0 idx=4 (ram=0 prop=1)
+== hang-watch: task will be started after log write ==
+CRM probe v2: enable=1 autotest=0 container=3 bpp=12 rawidx=4 moviesize=-1 gop=-1 quality=-1 field=-1 chroma=-1 fps=-1 filefps=-1 mode(movie=1 lv=1 rec=0) propwrite=1
+== properties ==
+PROP_MOVIE_MODE_DX (800000C7) len=16: fps=2500 filefps=2500 MovieSize=5 Gop=3 Container=1(MP4) Quality=0 FrameField=0 Chroma=1 BitDepth=8 pad=0
+PROP_MOVIE_CONTROL_PARAM (800000CC) len=52: fps=2500 filefps=2500 MovieSize=5 Gop=3 Container=1(MP4) Quality=0 FrameField=0 Chroma=1 BitDepth=8 pad=0 m28=0 rawidx(+2C)=4 m2d=0 m2e=0 m30=1 m31=1 m32=0 m33=0
+  raw52:
+   +00: C4 09 00 00 C4 09 00 00 05 03 01 00 00 01 08 00
+   +10: B5 0B 00 00 00 03 01 00 00 01 08 00 6A 17 00 00
+   +20: 00 03 01 00 00 01 08 00 00 00 00 00 04 00 00 00
+   +30: 01 01 00 00
+== extra MVR props ==
+prop 0x17 rawmovie define: len=208 blk0=3760 2116 16 8 3743 2107 tailC0=932 525 tailC8=0 0
+prop 0x12 mechaless define: len=288 first=6192 4120 6192 4120
+PROP_MECHALESS (80020061): len=4 value=0
+GuiParam: 13F(mechaless)=0 0=3 12F=0 116=0 DB=0  word@E07CFC0C=0xF240B510  word@E040B1A4=0xF842F000
+arm-gate word@E0CA13E8=0xF629F68F
+pool-remap word@E076EA80=0x4E292C29 [patch on], word@E076EA88=0x412C3B38 [patch on]
+pool-remap patch: applied: 0x4E2F2C29 -> 0x4E292C29 (readback 0x4E292C29), 0x413E3B38 -> 0x412C3B38 (readback 0x412C3B38)
+rawpath words: D714=0201F042 D9B8=4689E057 4078=2001BF00 4084=F6D0BF00 19EC=BF008FF0 19F0=F000F8DF 19F4=01E2AC88 p0a_en=1 m=6 hits=18(j21=9 arm=12 s60=6 c9=6 sns=12 pri=12 oth=0) lr=E0143CA7 ilr=E0CA13E8 [patch on]
+rawpath patch: applied: 0201F042 4689E057 2001BF00 F6D0BF00 BF008FF0 F000F8DF 01E2AC88 BD70D107 FCCABD70
+res_preset=0 (3728x2100) slot=016D4DE0(23379K) bpool=10 rawpro_unlock=1 (applied bs=6 np=4 md1b=2104E032 grd=BD70D107 k1=68E0D01D d8m=3 r7c2=3 bsel=E00742A0) md1b=2104E032 grd=BD70D107 k1=68E0D01D m17=8/0 m34=8/0 m0=0/0 m25=0/0 RP m=17/0 ch=111/1/3 md=1/3 6c=0 safety=OK(CROP m=17 md1=3 ch2=3 sl=22M P10)
+skip-algs word@E05B0BB0=0xF6C9F07C
+small-p20 word@E05AF500=0x2C04B2E4 [patch on]
+small-p20 patch: applied: p20=2C04B2E4 p21=F0DB2015 p22sz=0A000000 k1=47902003 k2=20034401 p21a=F0DC2015 p21b=F8CD2015
+evlog word@E0C686C0=0x21064603
+LvEncodeController *(0x8E60)=0x014FABA4 rawflag(+6C)=0x02 st(+8)=1 st(+18)=0 st(+1C)=1 st(+24)=0 st(+28)=-531531615 glob8E7C=1
+  sensorstate@16030: 01976768 00000001 00000001 00000001 00000000 0011C8F0 0011C878 0011C968
+  stateobj@01976768: E22EB35C E22FF880 00000000 E084526F E1389900 0000001C 00000036 00000007 | 01976758 019767E0 00000058 00000000
+  state: 0xE0773E04(0)=0x0 (1)=0x0  armgate 0xE073103E(1)=0  stateobj p0=0x2620009 p1=0x2610008
+== mvr ==
+  manager=0x013FB4B8 row+374: u32=000009C4 bytes+378: 05 03 03 00 | 00 01 0C 00 => kind(+37A)=03(CRM) bpp(+37E)=0C
+  mvrparam@15ACC: +0=0 +4=0 +8=0 +C=0 +10=0
+  movctl copy mgr+39C: b0A(Container)=1 b0E(BitDepth)=8 b2C(rawidx)=4 b08=5 b09=3 b0B=0 fps=2500 filefps=2500 | m560=0 mechdef+65C=6192 4120 6192 4120
+  idx(+338)=0x4 m4FC(+4FC)=0x0 m658(+658)=0 ctx0(+28)=0x13FBEC0 ctx1(+2C)=0x13FE708
+  ctx[0]=0x013FBEC0: kind(+2A8)=0x0 bpp(+2AC)=0x0 codec(+23CC)=0x0 +25C=0x0 +264=0x0 +274=0x0 +2A0=0x0 +678=0x0
+    cvram/edw: edw(+267C)=0x0 +2704=0x0 +2708=0x0 +2458=0x0 +244C=0x0 +2450=0x0 +2454=0x0
+    CRM block +2650: 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+  ctx[1]=0x013FE708: kind(+2A8)=0x0 bpp(+2AC)=0x0 codec(+23CC)=0x0 +25C=0x0 +264=0x0 +274=0x0 +2A0=0x0 +678=0x0
+    cvram/edw: edw(+267C)=0x0 +2704=0x0 +2708=0x0 +2458=0x0 +244C=0x0 +2450=0x0 +2454=0x0
+    CRM block +2650: 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+  rawmovie table manager+780 (8 blocks x 6 words, tails +C0/+C8):
+   blk0: 3760 2116 16 8 3743 2107
+   blk1: 0 0 0 0 0 0
+   blk2: 0 0 0 0 0 0
+   blk3: 0 0 0 0 0 0
+   blk4: 0 0 0 0 0 0
+   blk5: 0 0 0 0 0 0
+   blk6: 0 0 0 0 0 0
+   blk7: 0 0 0 0 0 0
+   tails: +C0=932 +C4=525 +C8=0 +CC=0

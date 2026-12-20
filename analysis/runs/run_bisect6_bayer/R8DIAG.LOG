@@ -1,0 +1,6 @@
+[BOOT] r8diag: row=8 slot=8 mv=0 res=0 fps=0 crop=0 pch=0/96
+r8diag: sd=1976768 1 0 1 sdrs=(st=0 last=5) r6=(5470467/4240424/2a5b2a5b)
+[LATE] r8diag: row=13 slot=6 mv=1 res=0 fps=25 crop=1 pch=30/96
+r8diag: sd=1976768 1 1 1 sdrs=(st=0 last=7) r6=(5470467/4240424/2a5b2a5b)
+rp_cfg: m=17/0 md=1/3 ch=111/1/3 e=1/0
+r8rp: rp=0/7 r1=0/2 rs=0/8 ol=0/3 isp=20000001/56/56 vd=1
