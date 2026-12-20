@@ -243,6 +243,13 @@ void ogate_encpool_apply(void *priv, int delta) {
     const char *desc = grps[i].desc;
     int is_insn = grps[i].is_insn;
 
+    /* A/B test for the HEVC 64-row stripes: ogate.cvrm=0 leaves CVrmCalc stock
+     * (2560 takes the h/8 branch), 1 = the h/4 patch (default, as before). */
+    if (i == 8 && !og_cvrm) {
+      ogate_log("encpool: CVrmCalc CMEReduct skipped (ogate.cvrm=0)\n");
+      continue;
+    }
+
     if (og_tw == (int)OG_6K_W && !og_allow_hfr) {
       if (i == 0) {
         cells = og_r8_enc_m23_6k_cells;

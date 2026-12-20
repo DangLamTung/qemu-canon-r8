@@ -127,6 +127,7 @@ extern int og_shd_h;
 extern int og_lvl;
 extern int og_slot_mode;
 extern int og_orca_disp;
+extern int og_cvrm;
 extern int og_dmlog;
 extern int og_livelog;
 extern volatile int og_slot_pending;

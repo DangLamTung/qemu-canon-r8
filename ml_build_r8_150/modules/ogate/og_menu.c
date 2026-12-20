@@ -54,6 +54,10 @@ CONFIG_INT("ogate.slot_mode", og_slot_mode, 1);
  * ogate.cfg. */
 CONFIG_INT("ogate.orca_disp", og_orca_disp, 0);
 
+/* CVrmCalc HeightCMEReduct patch (0xE05E77F8): 1 = h/4 for 2560 (default, as
+ * before), 0 = Canon stock (h/8). A/B switch for the HEVC 64-row stripes. */
+CONFIG_INT("ogate.cvrm", og_cvrm, 1);
+
 #if OGATE_DIAG
 /* Capture Canon DryosDebugMsg (MovRec/CodecMgr/SensorDriver/Orca/BUF_A) in RAM
  * via dmstore/dmstart (zero SD I/O while recording) and dump via dumpf after
@@ -264,6 +268,15 @@ static struct menu_entry ogate_top_menu[] = {
                                         "enabling OG.",
                             },
                             {
+                                .name = "CME reduce (CVrm)",
+                                .priv = &og_cvrm,
+                                .min = 0,
+                                .max = 1,
+                                .choices = CHOICES("Stock h/8", "Patched h/4"),
+                                .help = "HEVC stripe A/B test. Set before enabling "
+                                        "Open Gate (Revert first).",
+                            },
+                            {
                                 .name = "6K experiment",
                                 .select = menu_open_submenu,
                                 .help = "5952x2496 test ladder (feat/6k-experiment). "
@@ -461,6 +474,7 @@ MODULE_CONFIG(og_slot_mode)
 MODULE_CONFIG(og_shd_off)
 MODULE_CONFIG(og_shd_h)
 MODULE_CONFIG(og_orca_disp)
+MODULE_CONFIG(og_cvrm)
 #if OGATE_DIAG
 MODULE_CONFIG(og_dmlog)
 #endif
