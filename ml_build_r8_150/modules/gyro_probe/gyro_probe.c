@@ -405,7 +405,11 @@ static volatile uint32_t sync_sens_n;
 #define EIS1_HOOK_ADDR 0xE0A0E4B8u
 #define EIS_HOOK_W0_OLD 0x43FEE92Du   /* push.w {r1-r8,sb,lr} */
 #define EIS_HOOK_W1_OLD 0x46074688u   /* mov r8,r1 ; mov r7,r0 */
-#define EIS_HOOK_W0_NEW 0xF000F8DFu   /* ldr.w pc,[pc,#0] */
+/* EIS0 (0xE0A0E2F6) is 2 mod 4: ldr.w pc,[pc,#0] would read the literal at
+ * Align(PC,4) = EIS0+2, i.e. the middle of our own words.  [pc,#2] reads EIS0+4,
+ * the second patched word (same +2 rule as patch_mmu.c for 2-mod-4 sites). */
+#define EIS0_HOOK_W0_NEW 0xF002F8DFu  /* ldr.w pc,[pc,#2] */
+#define EIS1_HOOK_W0_NEW 0xF000F8DFu  /* ldr.w pc,[pc,#0] (EIS1 is 0 mod 4) */
 #define EIS0_RESUME_ADDR 0xE0A0E2FEu
 #define EIS1_RESUME_ADDR 0xE0A0E4C0u
 #define EIS_STATE_ADDR  0x0000502Cu
@@ -567,7 +571,7 @@ static int eis_hook_install(void)
     struct patch ps[4];
     memset(ps, 0, sizeof(ps));
     ps[0].addr = (uint8_t *)(uintptr_t)EIS0_HOOK_ADDR;
-    ps[0].old_value = EIS_HOOK_W0_OLD; ps[0].new_value = EIS_HOOK_W0_NEW;
+    ps[0].old_value = EIS_HOOK_W0_OLD; ps[0].new_value = EIS0_HOOK_W0_NEW;
     ps[0].size = 4; ps[0].is_instruction = 1; ps[0].keep_rom_memtype = 1;
     ps[0].description = "gyroprb: EIS timer0 ldr.w pc";
     ps[1].addr = (uint8_t *)(uintptr_t)(EIS0_HOOK_ADDR + 4);
@@ -575,7 +579,7 @@ static int eis_hook_install(void)
     ps[1].size = 4; ps[1].is_instruction = 0; ps[1].keep_rom_memtype = 1;
     ps[1].description = "gyroprb: EIS timer0 target";
     ps[2].addr = (uint8_t *)(uintptr_t)EIS1_HOOK_ADDR;
-    ps[2].old_value = EIS_HOOK_W0_OLD; ps[2].new_value = EIS_HOOK_W0_NEW;
+    ps[2].old_value = EIS_HOOK_W0_OLD; ps[2].new_value = EIS1_HOOK_W0_NEW;
     ps[2].size = 4; ps[2].is_instruction = 1; ps[2].keep_rom_memtype = 1;
     ps[2].description = "gyroprb: EIS timer1 ldr.w pc";
     ps[3].addr = (uint8_t *)(uintptr_t)(EIS1_HOOK_ADDR + 4);
@@ -590,8 +594,8 @@ static int eis_hook_install(void)
         eis_hook_rc = rc ? -10 - rc : -20;
         return eis_hook_rc;
     }
-    if (*(volatile uint32_t *)(uintptr_t)EIS0_HOOK_ADDR != EIS_HOOK_W0_NEW ||
-        *(volatile uint32_t *)(uintptr_t)EIS1_HOOK_ADDR != EIS_HOOK_W0_NEW)
+    if (*(volatile uint32_t *)(uintptr_t)EIS0_HOOK_ADDR != EIS0_HOOK_W0_NEW ||
+        *(volatile uint32_t *)(uintptr_t)EIS1_HOOK_ADDR != EIS1_HOOK_W0_NEW)
     {
         eis_hook_rc = -5;
         return -5;
@@ -640,7 +644,7 @@ static int sensor_install(void)
     if (p < 0x01000000u || p >= 0x80000000u) return 0;
     struct r8_state_object *o = (struct r8_state_object *)(uintptr_t)p;
     const char *type = *(const char **)(uintptr_t)o;
-    if (!type || strcmp(type, "StateObject") != 0) return 0;
+    if ((uint32_t)(uintptr_t)type < 0xE0000000u || strcmp(type, "StateObject") != 0) return 0;
     void *orig = *(void **)((uint8_t *)o + 0x0c);
     if (!orig || orig == (void *)sensor_spy) return 0;
     sensor_obj = o;
@@ -835,7 +839,7 @@ static volatile uint32_t *fst_resolve(void)
     uint32_t p = *(volatile uint32_t *)(uintptr_t)R8_SENSOR_DRIVER_STATE_GLOBAL;
     if (p < 0x01000000u || p >= 0x80000000u || (p & 3u)) return 0;
     const char *type = *(const char **)(uintptr_t)p;
-    if (!type || strcmp(type, "StateObject") != 0) return 0;
+    if ((uint32_t)(uintptr_t)type < 0xE0000000u || strcmp(type, "StateObject") != 0) return 0;
     uint32_t max_states = *(volatile uint32_t *)(uintptr_t)(p + 0x18u);
     uint32_t cur = *(volatile uint32_t *)(uintptr_t)(p + 0x1cu);
     if (max_states == 0 || max_states > 255u || cur >= max_states) return 0;
