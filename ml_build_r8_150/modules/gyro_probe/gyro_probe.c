@@ -757,7 +757,8 @@ static void FAST sync_imu_overrun(int last_expiry, void *unused)
     (void)unused;
     sync_overruns++;
     if (sync_active)
-        SetHPTimerAfterNow(gp_sync_us, sync_imu_cbr, sync_imu_overrun, 0);
+        SetHPTimerAfterNow((gp_sync_us < 50) ? 50 : (gp_sync_us > 1000 ? 1000 : gp_sync_us),
+                           sync_imu_cbr, sync_imu_overrun, 0);
 }
 
 /* REC-state poller.  Runs in a normal task (prop_read_int is a synchronous
@@ -780,9 +781,23 @@ static int rec_poll(struct sync_rec *r)
     r->t_us = (uint32_t)(t_start - sync_t0);
 
     if (r->ok33) return (v33 >= 2) ? 2 : (v33 == 1 ? 1 : 0);
-    if (r->ok05) return (v05 > 0) ? 2 : 0;
+    /* PROP_REC_TIME is "time remaining" (non-zero while idle too), so it is
+     * logged but never used as a REC state. */
     if (r->ok02) return (v02 != 0) ? 2 : 0;
     return -1;
+}
+
+/* auto_rec poll: one PropMgr message (MVR_REC_START) per call instead of four. */
+static int rec_poll_fast(struct sync_rec *r)
+{
+    int v33 = 0;
+    uint64_t t_start = get_us_clock();
+    memset(r, 0, sizeof(*r));
+    r->ok33 = (uint8_t)prop_read_int(PROP_MVR_REC_START, &v33);
+    r->v33 = v33;
+    r->t_us = (uint32_t)(t_start - sync_t0);
+    if (!r->ok33) return -1;
+    return (v33 >= 2) ? 2 : (v33 == 1 ? 1 : 0);
 }
 
 static void sync_rec_task(void *arg)
@@ -889,7 +904,8 @@ static int sync_start_impl(int quiet)
         ml_lv_tick_start();         /* fallback: R8 software CBR_VSYNC tick */
     sync_imu_last_timer = GET_DIGIC_TIMER();
     sync_imu_us_acc = 0;
-    int tid = SetHPTimerAfterNow(gp_sync_us, sync_imu_cbr, sync_imu_overrun, 0);
+    int tid = SetHPTimerAfterNow((gp_sync_us < 50) ? 50 : (gp_sync_us > 1000 ? 1000 : gp_sync_us),
+                                 sync_imu_cbr, sync_imu_overrun, 0);
     if (tid & 1)
     {
         sync_active = 0;
@@ -1171,7 +1187,7 @@ static void auto_rec_task(void *arg)
         }
 
         struct sync_rec r;
-        int st = rec_poll(&r);
+        int st = rec_poll_fast(&r);
         if (!in_rec)
         {
             if (st == 2)
@@ -1199,7 +1215,7 @@ static void auto_rec_task(void *arg)
             sync_rec[sync_rec_n++] = r;
             last_state = st; last_t = r.t_us;
         }
-        if (st == 2 || st == 1) { idle = 0; continue; }
+        if (st != 0) { idle = 0; continue; }   /* 1/2 = recording, -1 = read failed: never stop on it */
         if (++idle < 10) continue;
         msleep(1500);               /* let Canon finish closing the MP4 */
         auto_names(csv, log, sizeof(csv));

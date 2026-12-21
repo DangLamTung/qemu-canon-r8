@@ -2437,7 +2437,13 @@ def plan_sync(args: argparse.Namespace, timing: "VideoTiming", path: str) -> Syn
     sens_ends = sorted(r["t_us"] for r in sl.sens if r["input"] == 10)
     # FST: polled current_state changes; 5->6 = readout done (no readout-start event,
     # so start = done - readout).
-    fst_ends = sorted(r["t_us"] for r in sl.fst if r["old"] == 5 and r["new"] == 6)
+    # Any exit from state 5 counts: if state 6 is shorter than one poll (125 us) the ISR
+    # sees 5->7 instead of 5->6; the exit time is still readout done (+- one poll).
+    fst_ends = sorted(r["t_us"] for r in sl.fst if r["old"] == 5 and r["new"] != 5)
+    _fst_odd = sum(1 for r in sl.fst if r["old"] == 5 and r["new"] not in (5, 6))
+    if _fst_odd:
+        warn(f"SYNC.LOG: {_fst_odd} FST exits from state 5 went to a state other than 6 "
+             "(state 6 shorter than the poll period?); counted as readout done")
     mode = args.sync_mode
     if mode == "auto":
         if sl.eis:
@@ -2478,7 +2484,7 @@ def plan_sync(args: argparse.Namespace, timing: "VideoTiming", path: str) -> Syn
         measured = _median(readouts) if readouts else None
     elif mode == "fst":
         if not fst_ends:
-            raise ToolError(f"SYNC.LOG has no FST 5->6 rows (got {len(sl.fst)} FST rows); "
+            raise ToolError(f"SYNC.LOG has no FST exits from state 5 (got {len(sl.fst)} FST rows); "
                             "check gyro_probe.sync_fst=1 or use --sync-mode pts")
         if args.readout_ms is None:
             args.readout_ms = _default_readout_us(frame_us) / 1000.0
