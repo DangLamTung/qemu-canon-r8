@@ -1278,7 +1278,9 @@ static struct menu_entry gyro_menu[] = {
         .select = gyro_canon_accel,
         .help = "Call ISManager StartGyroCardRec(mode=2): writes B:/GyroRec_<n>.csv on SD (blocks ~n*10ms+0.5s).",
     },
-    MENU_EOL,
+    /* NO top-level MENU_EOL: menu_add() strips the terminator only while the target
+     * menu is empty (menu.c `if (!head) count--`); "Debug" is already populated, so
+     * an EOL entry (name NULL) hits ASSERT(new_entry->name) at menu.c:1384. */
 };
 
 static unsigned int gyro_init(void)
