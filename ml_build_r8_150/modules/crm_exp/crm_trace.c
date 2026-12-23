@@ -6,7 +6,9 @@
  * involved and copies the raw 80-byte entries, which also hold the argument values
  * (0xE011FEB4). Decode them with analysis/rom_emulation/crm_ring_decode.py.
  *
- * Nothing is written to the card and nothing is drawn while the trace runs.
+ * The camera can freeze for good right after REC. Then the LCD is the only output that is left,
+ * so the state, the checkpoints and the last messages are drawn during the trace. Nothing is
+ * written to the card until the trace is over.
  */
 
 #include <dryos.h>
@@ -33,6 +35,7 @@
 extern int mmu_reserve_pages_for_patches(const struct patch *patches, uint32_t count);
 extern const char *get_assert_msg(void);
 extern void dcache_clean_multicore(uint32_t addr, uint32_t size);
+extern void refresh_yuv_from_rgb(void);
 
 static int boot_run;
 
@@ -346,25 +349,118 @@ static const struct { char id[4]; const char *text; } checkpoints[] = {
 };
 
 static int checkpoint_hits[COUNT(checkpoints)];
+static int checkpoint_ms[COUNT(checkpoints)];       /* time of the last hit */
 
-static void count_checkpoints(void)
+static int find_checkpoint(const char *text)
 {
-    memset(checkpoint_hits, 0, sizeof(checkpoint_hits));
-    for (int i = 0; i < entry_count; i++)
-    {
-        const char *text = (const char *) entries + i * ENTRY_SIZE + 11;
-        for (int k = 0; k < COUNT(checkpoints); k++)
-        {
-            if (strncmp(text, checkpoints[k].text, strlen(checkpoints[k].text)) == 0)
-            {
-                checkpoint_hits[k]++;
-                break;
-            }
-        }
-    }
+    for (int k = 0; k < COUNT(checkpoints); k++)
+        if (strncmp(text, checkpoints[k].text, strlen(checkpoints[k].text)) == 0) return k;
+    return -1;
 }
 
-/* ---- result -------------------------------------------------------------- */
+/* ---- decoding of an entry ------------------------------------------------- */
+
+/* +0 u32 number, +4 u32 time in us, +8 0xFF, +9 class, +10 level, +11 text. The arguments are
+ * stored from the end of the text area backwards, 4 bytes each or 8 for %ll. The ROM drops the
+ * values that would touch the text (0xE011FEB4). Same rules as crm_ring_decode.py. */
+#define TEXT_OFS    11
+#define TEXT_SIZE   (ENTRY_SIZE - TEXT_OFS)
+
+static int is_digit(char c) { return c >= '0' && c <= '9'; }
+
+static void decode_entry(const uint8_t *entry, char *out, int size)
+{
+    const char *text = (const char *) entry + TEXT_OFS;
+    int end = TEXT_SIZE, len = 0, decode = 1;
+
+    for (int i = 0; i < TEXT_SIZE && text[i] && len < size - 1; )
+    {
+        if (text[i] != '%' || !decode)
+        {
+            char c = text[i++];
+            out[len++] = c >= 0x20 && c < 0x7F ? c : ' ';
+            continue;
+        }
+        int j = i + 1, bytes = 4;
+        if (text[j] == '#') j++;
+        if (text[j] == '+') j++;
+        if (text[j] == '0' || text[j] == ' ') j++;
+        if (is_digit(text[j])) j++;
+        if (is_digit(text[j])) j++;
+        if (text[j] == 'l') { j++; if (text[j] == 'l') { j++; bytes = 8; } }
+
+        char c = text[j];
+        int letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (!letter || j >= end - bytes - 1)
+        {
+            decode = 0;             /* no value stored: print the rest as it is */
+            continue;
+        }
+        end -= bytes;
+        uint32_t value;             /* the low word is enough for the screen */
+        memcpy(&value, text + end, 4);
+        len += snprintf(out + len, size - len, c == 'x' || c == 'X' || c == 'p' ? "%X" : "%d", value);
+        if (len > size - 1) len = size - 1;
+        i = j + 1;
+    }
+    out[len] = 0;
+}
+
+/* ---- live screen --------------------------------------------------------- */
+
+#define COLS        74
+#define KEY_ROWS    10          /* last checkpoint and error messages */
+#define TAIL_ROWS   6           /* last messages of any kind */
+#define DRAW_MS     50
+
+static char key_rows[KEY_ROWS][COLS + 1], tail_rows[TAIL_ROWS][COLS + 1];
+static int digested;            /* entries that were already looked at */
+static uint32_t start_us;
+
+static void push_row(char rows[][COLS + 1], int count, const char *line)
+{
+    memmove(rows[0], rows[1], (count - 1) * (COLS + 1));
+    snprintf(rows[count - 1], COLS + 1, "%s", line);
+}
+
+static void reset_screen(void)
+{
+    memset(checkpoint_hits, 0, sizeof(checkpoint_hits));
+    memset(key_rows, 0, sizeof(key_rows));
+    memset(tail_rows, 0, sizeof(tail_rows));
+    digested = 0;
+    start_us = 0;
+}
+
+/* Returns 1 if a checkpoint was reached for the first time */
+static int digest_entries(void)
+{
+    int news = 0;
+
+    for (; digested < entry_count; digested++)
+    {
+        const uint8_t *entry = entries + digested * ENTRY_SIZE;
+        const char *text = (const char *) entry + TEXT_OFS;
+        int cls = entry[9], level = entry[10];
+        int k = find_checkpoint(text);
+        uint32_t us;
+        memcpy(&us, entry + 4, 4);
+        int ms = (int)(us - start_us) / 1000;
+
+        if (k >= 0)
+        {
+            if (!checkpoint_hits[k]++) news = 1;
+            checkpoint_ms[k] = ms;
+        }
+
+        char line[COLS + 1];
+        int len = snprintf(line, sizeof(line), "%d %s ", ms, k >= 0 ? checkpoints[k].id : "-");
+        decode_entry(entry, line + len, sizeof(line) - len);
+        if (k >= 0 || level >= 6) push_row(key_rows, KEY_ROWS, line);
+        else if (cls == 33 || cls == 34 || cls == 63 || cls == 156) push_row(tail_rows, TAIL_ROWS, line);
+    }
+    return news;
+}
 
 static const char *assert_text(void)
 {
@@ -374,6 +470,84 @@ static const char *assert_text(void)
 
 static char test_report[1024];      /* R5 */
 static int  test_report_len;
+
+static void draw_row(int row, int color, const char *text, int len)
+{
+    char line[COLS + 1];
+    for (int i = 0; i < COLS; i++)
+    {
+        char c = i < len ? text[i] : ' ';
+        line[i] = c >= 0x20 && c < 0x7F ? c : ' ';
+    }
+    line[COLS] = 0;
+    bmp_printf(FONT(FONT_MONO_12, color, COLOR_BLACK), 28, 10 + row * 14, "%s", line);
+}
+
+/* Draws up to `rows` rows of a text with line breaks, and wraps long lines */
+static void draw_text(int row, int rows, int color, const char *text)
+{
+    while (rows-- > 0)
+    {
+        int len = 0;
+        while (text[len] && text[len] != '\n' && len < COLS) len++;
+        draw_row(row++, color, text, len);
+        text += len;
+        if (*text == '\n') text++;
+    }
+}
+
+static void draw_screen(const char *title, int ms)
+{
+    char line[128];
+    int row = 0, len;
+    static const struct sample none;
+    const struct sample *s = sample_count ? &samples[sample_count - 1] : &none;
+
+    len = snprintf(line, sizeof(line), "RUN%d t=%d REC=%d/%d q=%d slots=%s jobs=%d/%d algs=%d %d%d%d full=%d lost=%d",
+                   boot_run, ms, s->rec[0], s->rec[1], s->queue, s->slots[0] ? s->slots : "-", s->jobs, s->jobs_done,
+                   s->algs, s->algs_hold, s->algs_full, s->algs_memory, s->card_full, entries_lost);
+    draw_row(row++, COLOR_WHITE, line, MIN(len, COLS));
+    draw_text(row, 2, COLOR_RED, assert_text()[0] ? assert_text() : "no assert");
+    row += 2;
+
+    /* one cell per checkpoint: hits and time of the last one */
+    memset(line, ' ', sizeof(line));
+    int cell = 0;
+    for (int k = 0; k < COUNT(checkpoints); k++)
+    {
+        int hits = 0, last = 0, seen = 0;
+        for (int i = 0; i < COUNT(checkpoints); i++)
+        {
+            if (strcmp(checkpoints[i].id, checkpoints[k].id) != 0) continue;
+            if (i < k) seen = 1;
+            if (checkpoint_hits[i] && (!hits || checkpoint_ms[i] > last)) last = checkpoint_ms[i];
+            hits += checkpoint_hits[i];
+        }
+        if (seen) continue;
+        char text[24];
+        len = hits ? snprintf(text, sizeof(text), "%s %d@%d", checkpoints[k].id, hits, last)
+                   : snprintf(text, sizeof(text), "%s -", checkpoints[k].id);
+        memcpy(line + cell * 12, text, MIN(len, 11));
+        if (++cell == 6)
+        {
+            draw_row(row++, COLOR_CYAN, line, COLS);
+            memset(line, ' ', sizeof(line));
+            cell = 0;
+        }
+    }
+    if (cell) draw_row(row++, COLOR_CYAN, line, COLS);
+
+    if (test_report_len) draw_text(row, KEY_ROWS, COLOR_YELLOW, test_report);
+    else for (int i = 0; i < KEY_ROWS; i++) draw_row(row + i, COLOR_YELLOW, key_rows[i], strlen(key_rows[i]));
+    row += KEY_ROWS;
+    for (int i = 0; i < TAIL_ROWS; i++) draw_row(row + i, COLOR_WHITE, tail_rows[i], strlen(tail_rows[i]));
+    row += TAIL_ROWS;
+
+    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK), 28, 14 + row * 14, "%s", title);
+    refresh_yuv_from_rgb();
+}
+
+/* ---- result -------------------------------------------------------------- */
 
 static void write_text(FILE *f, const char *trigger, int stopped_ms)
 {
@@ -412,38 +586,13 @@ static void write_text(FILE *f, const char *trigger, int stopped_ms)
     }
 }
 
-static void show_result(const char *title)
-{
-    int y = 20;
-    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK), 20, y, "%s", title);
-    y += font_large.height;
-    bmp_printf(FONT(FONT_MED, COLOR_YELLOW, COLOR_BLACK), 20, y, "%s ", assert_text()[0] ? "ASSERT, see log" : "no assert");
-    y += font_med.height;
-
-    /* the furthest checkpoint of the normal path, and every failure message */
-    int last = -1;
-    for (int k = 0; k < COUNT(checkpoints); k++)
-        if (checkpoint_hits[k] && !strchr(checkpoints[k].id, 'x')) last = k;
-    bmp_printf(FONT(FONT_MED, COLOR_CYAN, COLOR_BLACK), 20, y, "LAST %s: %s x%d ",
-               last < 0 ? "-" : checkpoints[last].id, last < 0 ? "nothing" : checkpoints[last].text,
-               last < 0 ? 0 : checkpoint_hits[last]);
-    y += font_med.height;
-    for (int k = 0; k < COUNT(checkpoints); k++)
-    {
-        if (!checkpoint_hits[k] || !strchr(checkpoints[k].id, 'x')) continue;
-        bmp_printf(FONT(FONT_MED, COLOR_RED, COLOR_BLACK), 20, y, "%s x%d ", checkpoints[k].text, checkpoint_hits[k]);
-        y += font_med.height;
-    }
-}
-
 static void save(const char *trigger, int stopped_ms)
 {
     char name[40];
     uint32_t size;
     int n = 1;
 
-    count_checkpoints();
-    show_result("SAVING...        ");
+    draw_screen("SAVING...             ", stopped_ms);     /* stays there if the card does not answer */
 
     for (; n < 99; n++)
     {
@@ -468,7 +617,7 @@ static void save(const char *trigger, int stopped_ms)
     snprintf(name, sizeof(name), ok ? "CRM LOG SAVED %d_%02d " : "CRM LOG FAILED %d_%02d ", boot_run, n);
     for (int i = 0; i < 20; i++)        /* Canon redraws its own screen over ours */
     {
-        show_result(name);
+        draw_screen(name, stopped_ms);
         msleep(500);
     }
 }
@@ -500,19 +649,29 @@ static void trace(const char *trigger)
     int t0 = get_ms_clock(), ms = 0, assert_ms = -1;
     int old_assert = assert_text()[0] != 0;     /* from before the recording */
 
+    int draw_ms = -DRAW_MS;
+
     entry_count = entries_lost = sample_count = 0;
+    reset_screen();
     poll_rings(1, 0);
     while (!task_stop)
     {
         ms = get_ms_clock() - t0;
         take_sample(ms);
         poll_rings(0, 0);
+        if (!start_us && entry_count) memcpy(&start_us, entries + (entry_count - 1) * ENTRY_SIZE + 4, 4);
+        if (digest_entries() || ms >= draw_ms + DRAW_MS)
+        {
+            draw_screen("TRACING...            ", ms);
+            draw_ms = ms;
+        }
         if (assert_ms < 0 && !old_assert && assert_text()[0]) assert_ms = ms;
         if (assert_ms >= 0 && ms >= assert_ms + AFTER_ASSERT_MS) break;
         if ((manual_trigger && manual_done) || (boot_run != CRM_RUN_ALONE && ms >= TRACE_MS)) break;
         msleep(SAMPLE_MS);
     }
     poll_rings(0, 1);
+    digest_entries();
     save(trigger, ms);
 }
 
@@ -646,6 +805,11 @@ static int encode_frame(uint64_t src, int w, int h, int mbps, int report)
     desc[10] = mbps;
     desc[11] = 2500;
 
+    if (report)
+    {
+        add_report("%d Mbps: StartEncode called\n", mbps);
+        msleep(2 * DRAW_MS);        /* on the screen before a possible freeze */
+    }
     encode_handle = 0;
     int t0 = get_ms_clock();
     if (((uint32_t (*)(const void *, uint32_t, void *, void *)) ALGS_START)(desc, 1, encode_cb, 0) & 1)
@@ -705,6 +869,8 @@ static void encoder_test_task(void)
     }
     else
     {
+        add_report("PrepareEncode called\n");
+        msleep(2 * DRAW_MS);
         ((void (*)(void *, void *)) ALGS_REGIST)(usage_cb, 0);
         ((void (*)(uint32_t)) ALGS_PREPARE)(CODEC_CRM);
         if (encode_frame(src, w, h, 900, 1) >= 0 && encode_frame(src, w, h, 287, 1) >= 0)
