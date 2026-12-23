@@ -7,10 +7,8 @@
  * (0xE011FEB4). Decode them with analysis/rom_emulation/crm_ring_decode.py.
  *
  * The camera can freeze for good after REC. Then the LCD is the only output that is left, so the
- * result is drawn at a few fixed times during the trace. One drawing takes 10-20 ms of CPU time:
- * drawing all the time during a CRM recording starves Canon's tasks (run 54, and the R1 run of
- * 2026-12-23 stopped at 93 ms), so nothing is drawn before 300 ms. Nothing is written to the card
- * until the trace is over.
+ * result is drawn at a few fixed times during the trace, see logger_task(). Nothing is written to
+ * the card until the trace is over.
  */
 
 #include <dryos.h>
@@ -477,7 +475,7 @@ static void decode_entry(const uint8_t *entry, char *out, int size)
 #define TAIL_ROWS   3           /* last messages of any kind */
 #define TEST_DRAW_MS 250        /* R5 only */
 
-static const uint16_t draw_times[] = { 300, 600, 1000, 2000 };
+static const uint16_t draw_times[] = { 100, 200, 300, 400, 600, 1000, 2000 };
 
 static char key_rows[KEY_ROWS][COLS + 1], tail_rows[TAIL_ROWS][COLS + 1];
 static struct { uint8_t state, event; uint16_t ms; } events[EVENTS];
@@ -687,8 +685,6 @@ static void save(const char *trigger, int stopped_ms)
     uint32_t size;
     int n = 1;
 
-    draw_screen("SAVING...             ", stopped_ms);     /* stays there if the card does not answer */
-
     for (; n < 99; n++)
     {
         snprintf(name, sizeof(name), "ML/LOGS/CRMR%d_%02d.TXT", boot_run, n);
@@ -719,9 +715,6 @@ static void save(const char *trigger, int stopped_ms)
 
 /* ---- logger task --------------------------------------------------------- */
 
-/* With a lower priority something keeps this task from running soon after REC: a task of priority
- * 0x1E stood still in run 44, and one of 0x15 at 93 ms in R1. Bisect 6 drew its screen at 312 ms
- * with 0x0A. So keep the work per pass small. */
 #define TRACE_PRIO      0x0A
 #define TRACE_MS        3500
 #define AFTER_ASSERT_MS 300
@@ -743,7 +736,8 @@ static int rec_started(void)
     return 0;
 }
 
-static void trace(const char *trigger)
+/* Returns the time at which it stopped */
+static int trace(const char *trigger)
 {
     int t0 = get_ms_clock(), ms = 0, assert_ms = -1;
     int old_assert = assert_text()[0] != 0;     /* from before the recording */
@@ -779,7 +773,62 @@ static void trace(const char *trigger)
     }
     poll_rings(0, 1);
     digest_entries();
-    save(trigger, ms);
+    return ms;
+}
+
+/* Canon runs nearly all of its tasks on CPU 0; CPU 1 is almost idle. The logger runs there: it is
+ * not kept waiting by a busy task on CPU 0, and its drawing (about 30 ms) does not delay Canon's.
+ * On CPU 0 one drawing at priority 0x0A made the next sensor frame late, which ended in the assert
+ * SensorDriverState.c 2858 (R5, 2026-12-23). File access and menus stay on CPU 0. */
+static volatile int logger_cpu = 1;
+static volatile int logger_beat;            /* counts the passes of the logger */
+static volatile const char *save_trigger;   /* set by the logger, cleared after saving */
+static int save_ms;
+
+static void logger_task(void *cpu)
+{
+    while (!task_stop && logger_cpu == (int) cpu)
+    {
+        for (int i = 0; i < 2; i++) idle_state[i] = state_of(recorder(i), 0x0C);
+        while (!task_stop && !manual_trigger && (boot_run == CRM_RUN_ALONE || !rec_started()))
+        {
+            logger_beat++;
+            msleep(SAMPLE_MS);
+            if (logger_cpu != (int) cpu) return;
+        }
+        if (task_stop) break;
+
+        const char *trigger = manual_trigger ? (const char *) manual_trigger : "REC";
+        task_state = "tracing";
+        save_ms = trace(trigger);
+        draw_screen("SAVING...             ", save_ms);     /* stays there if the card does not answer */
+        manual_trigger = 0;
+        save_trigger = trigger;
+        while (!task_stop && (save_trigger || rec_started())) msleep(100);
+    }
+}
+
+/* From DryOS, as task_create_ex() (0xE086C198) calls it, but with our own stack */
+#define CREATE_TASK_EX  0xE010ADC9u
+#define FLAG_CPU        8
+extern int start_task_internal(int task_id);
+
+static int start_logger(int cpu)
+{
+    uint32_t options[2] = { 0, cpu };
+    uint8_t *stack = malloc(0x2000 + 8);    /* never freed */
+    if (!stack) return 0;
+    stack = (uint8_t *)(((uint32_t) stack + 7) & ~7);
+
+    logger_cpu = cpu;
+    int id = ((int (*)(void *, void *, void *, uint32_t, uint32_t, uint32_t, const char *, uint32_t *))
+              CREATE_TASK_EX)(logger_task, (void *) cpu, stack, 0x2000, TRACE_PRIO, FLAG_CPU, "crm_log", options);
+    if (id == -1) return 0;
+    start_task_internal(id);
+
+    int beat = logger_beat;
+    for (int i = 0; i < 20 && logger_beat == beat; i++) msleep(50);
+    return logger_beat != beat;
 }
 
 static void trace_task(void)
@@ -793,45 +842,40 @@ static void trace_task(void)
         entries = fio_malloc(entry_max * ENTRY_SIZE);
     }
 
-    if (samples && entries)
+    if (!samples || !entries) task_state = "NO MEMORY";
+    else if (!start_logger(1) && !start_logger(0)) task_state = "NO LOGGER";
+    else
     {
         set_log_levels();
+        task_state = "ready";
 #ifdef CRM_TRACE_SELFTEST       /* QEMU cannot record: run the logger once without a recording */
         if (boot_run == CRM_RUN_ALONE) crm_trace_encoder_test();
         else manual_trigger = "selftest";
 #endif
+        int menu = 0;
         while (!task_stop)
         {
-            for (int i = 0; i < 2; i++) idle_state[i] = state_of(recorder(i), 0x0C);
-            task_state = "ready";
-            int menu = 0;
-            while (!task_stop && !manual_trigger && (boot_run == CRM_RUN_ALONE || !rec_started()))
+            msleep(50);
+            if (save_trigger)
             {
-                msleep(SAMPLE_MS);
-                if (gui_menu_shown()) menu = 1;
-                else if (menu)      /* drawn once: still there if the camera stops before 300 ms */
-                {
-                    menu = 0;
-                    msleep(500);
-                    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK), 28, 340, "RUN%d READY, PRESS REC ", boot_run);
-                    refresh_yuv_from_rgb();
-                }
+                save((const char *) save_trigger, save_ms);
+                task_state = "saved";
+                save_trigger = 0;
             }
-            if (task_stop) break;
-
-            task_state = "tracing";
-            trace(manual_trigger ? (const char *) manual_trigger : "REC");
-            manual_trigger = 0;
-            task_state = "saved";
-            while (!task_stop && rec_started()) msleep(100);
+            if (gui_menu_shown()) menu = 1;
+            else if (menu && !manual_trigger && boot_run != CRM_RUN_ALONE && !rec_started())
+            {
+                /* drawn once: still there if the camera stops before the first drawing */
+                menu = 0;
+                msleep(500);
+                bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK), 28, 340,
+                           logger_cpu ? "RUN%d READY, PRESS REC " : "RUN%d: NO CPU1, DO NOT REC ", boot_run);
+                refresh_yuv_from_rgb();
+            }
         }
     }
-    else task_state = "NO MEMORY";
 
-    if (entries) fio_free(entries);
-    if (samples) free(samples);
-    entries = 0;
-    samples = 0;
+    /* the buffers are not freed: the logger may still use them */
     task_alive = 0;
 }
 
@@ -862,7 +906,7 @@ void crm_trace_tick(void)
     if (boot_run == CRM_RUN_OFF || task_alive || task_stop) return;
     if (++seconds < 3) return;          /* let LiveView start first */
     task_alive = 1;
-    if (!task_create_own_stack("crm_trace", TRACE_PRIO, 0x2000, trace_task, 0, &trace_stack))
+    if (!task_create_own_stack("crm_trace", 0x1a, 0x2000, trace_task, 0, &trace_stack))
     {
         task_alive = 0;
         task_state = "NO TASK";
@@ -879,7 +923,7 @@ void crm_trace_status(char *buf, int size)
 {
     int free_size, largest;
     stack_pool_info(&free_size, &largest);
-    snprintf(buf, size, "%s, patches %s, stacks %d/%dK", task_state, patch_note, largest / 1024, free_size / 1024);
+    snprintf(buf, size, "%s, CPU%d, patches %s, stacks %d/%dK", task_state, logger_cpu, patch_note, largest / 1024, free_size / 1024);
 }
 
 /* The patched words as the CPU sees them now */
@@ -887,8 +931,8 @@ void crm_trace_words(char *buf, int size)
 {
     int free_size, largest;
     stack_pool_info(&free_size, &largest);
-    int len = snprintf(buf, size, "run=%d stack pool: %d free, largest %d; patches: %s;",
-                       boot_run, free_size, largest, patch_note);
+    int len = snprintf(buf, size, "run=%d logger on CPU%d, stack pool: %d free, largest %d; patches: %s;",
+                       boot_run, logger_cpu, free_size, largest, patch_note);
     for (int i = 0; i < COUNT(run_patches) && len < size; i++)
         len += snprintf(buf + len, size - len, " %X=%08X", run_patches[i].addr, RD32(run_patches[i].addr));
 }
@@ -991,9 +1035,14 @@ static void encoder_test_task(void)
     msleep(1000);
 
     raw_lv_request();
+    int raw_ok = 0;                 /* the first call after a change of size always fails */
+    for (int i = 0; i < 40 && !raw_ok; i++)
+    {
+        msleep(50);
+        raw_ok = raw_update_params();
+    }
     raw_lv_request_bpp(12);
     wait_lv_frames(3);
-    int raw_ok = raw_update_params();
     int w = MIN(raw_info.width, 3728) & ~15, h = MIN(raw_info.height, 2100) & ~3;
     uint64_t src = cpu_to_ibus(raw_info.buffer);
 
@@ -1007,7 +1056,7 @@ static void encoder_test_task(void)
     msleep(100);
 
     if (!encode_done) encode_done = create_named_semaphore("crm_enc", SEM_CREATE_LOCKED);
-    if (!raw_ok || w < 1024 || !IBUS_DRAM_CH(src) || !RD32(ALGSMGR) || patch_count == 0)
+    if (!raw_info.buffer || w < 1024 || !IBUS_DRAM_CH(src) || !RD32(ALGSMGR) || patch_count == 0)
     {
         add_report("not started\n");
     }
