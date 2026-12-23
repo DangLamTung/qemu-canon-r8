@@ -37,7 +37,7 @@ So the claims "`StartRawEncode` never sends" and "the recorder is stuck" are bot
 - **Thresholds, no ROM patch.** One byte per class at `[0x4D80] + 0x38 + class*3`. Set classes 33 (recorder, encoder manager), 34 (file writer),
   63 (AlgsMgr, encoder) and 156 (LiveView side) to 1, classes 47 and 149 to 3, the rest to 6. `ogate.c` already does the same on the camera.
 - **Raw ring copy.** Copy every new entry of the task and interrupt rings to RAM (up to 6144). Write them to the card only at the end.
-  Decode on the PC with `code/crm_ring_decode.py`; its self-test agrees with Canon's packer on 5 messages. In long messages the ROM itself
+  Decode on the PC with `crm_ring_decode.py` (`analysis/rom_emulation/`); its self-test agrees with Canon's packer on 5 messages. In long messages the ROM itself
   drops the last values.
 - **Timeline.** Every 10 ms, into RAM: recorder state, its queue length, all slot states, encoder job count `[edw+0x2FE30]`, `[algs+0x220]`,
   `[algs+0x2B8]`, card-full flag `[inst+0x2748]`, first frame `[inst+0x2368]`. This covers the drops that write no log.
