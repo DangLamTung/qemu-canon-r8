@@ -977,6 +977,7 @@ void crm_trace_words(char *buf, int size)
 #define CODEC_CRM       0x10
 #define TEST_FRAMES     25
 #define TEST_TIMEOUT_MS 1000
+#define STEP_MS         1500
 
 static struct semaphore *encode_done;
 static volatile uint32_t encode_handle;
@@ -989,6 +990,20 @@ static void add_report(const char *fmt, ...)
     int len = vsnprintf(test_report + test_report_len, room, fmt, ap);
     va_end(ap);
     test_report_len += COERCE(len, 0, room - 1);
+}
+
+/* Announces a step on the card before it runs: when the camera stops, the last line in CRM.LOG
+ * names the step (2026-12-24: two asserts and no file from R5). Then waits, so that a late
+ * assert still belongs to the step before. Returns 0 after an assert. */
+static int next_step(const char *step)
+{
+    char line[128];
+    msleep(STEP_MS);
+    int stopped = assert_text()[0] != 0;
+    snprintf(line, sizeof(line), "R5 %d ms: %s%s\n", get_ms_clock(), stopped ? "assert before " : "", step);
+    crm_log_line(line);
+    add_report("%s%s\n", stopped ? "assert before " : "", step);
+    return !stopped;
 }
 
 static void usage_cb(void *ctx, uint32_t handle, uint32_t percent)
@@ -1019,11 +1034,6 @@ static int encode_frame(uint64_t src, int w, int h, int mbps, int report)
     desc[10] = mbps;
     desc[11] = 2500;
 
-    if (report)
-    {
-        add_report("%d Mbps: StartEncode called\n", mbps);
-        msleep(2 * TEST_DRAW_MS);        /* on the screen before a possible freeze */
-    }
     encode_handle = 0;
     int t0 = get_ms_clock();
     if (((uint32_t (*)(const void *, uint32_t, void *, void *)) ALGS_START)(desc, 1, encode_cb, 0) & 1)
@@ -1060,6 +1070,8 @@ static void encoder_test_task(void)
     while (gui_menu_shown()) msleep(100);
     msleep(1000);
 
+    test_report_len = 0;
+    if (!next_step("RAW stream on")) return;
     raw_lv_request();
     int raw_ok = 0;                 /* the first call after a change of size always fails */
     for (int i = 0; i < 40 && !raw_ok; i++)
@@ -1067,32 +1079,31 @@ static void encoder_test_task(void)
         msleep(50);
         raw_ok = raw_update_params();
     }
+    if (!next_step("12 bit")) return;
     raw_lv_request_bpp(12);
     wait_lv_frames(3);
     int w = MIN(raw_info.width, 3728) & ~15, h = MIN(raw_info.height, 2100) & ~3;
     uint64_t src = cpu_to_ibus(raw_info.buffer);
-
-    test_report_len = 0;
-    add_report("encoder test: raw %d %dx%d pitch %d bpp %d, encode %dx%d from %X:%08X\n",
+    add_report("raw %d %dx%d pitch %d bpp %d, encode %dx%d from %X:%08X\n",
                raw_ok, raw_info.width, raw_info.height, raw_info.pitch, raw_info.bits_per_pixel,
                w, h, (uint32_t)(src >> 32), (uint32_t) src);
 
+    if (!next_step("logger on")) return;
     manual_done = 0;
     manual_trigger = "encoder test";
-    msleep(100);
 
     if (!encode_done) encode_done = create_named_semaphore("crm_enc", SEM_CREATE_LOCKED);
     if (!raw_info.buffer || w < 1024 || !IBUS_DRAM_CH(src) || !RD32(ALGSMGR) || patch_count == 0)
     {
-        add_report("not started\n");
+        next_step("end, not started");
     }
-    else
+    else if (next_step("PrepareEncode"))
     {
-        add_report("PrepareEncode called\n");
-        msleep(2 * TEST_DRAW_MS);
         ((void (*)(void *, void *)) ALGS_REGIST)(usage_cb, 0);
         ((void (*)(uint32_t)) ALGS_PREPARE)(CODEC_CRM);
-        if (encode_frame(src, w, h, 900, 1) >= 0 && encode_frame(src, w, h, 287, 1) >= 0)
+        if (next_step("one frame, 900 Mbps") && encode_frame(src, w, h, 900, 1) >= 0 &&
+            next_step("one frame, 287 Mbps") && encode_frame(src, w, h, 287, 1) >= 0 &&
+            next_step("25 frames, 287 Mbps"))
         {
             for (; frames < TEST_FRAMES; frames++)
             {
@@ -1104,6 +1115,7 @@ static void encoder_test_task(void)
             add_report("%d of %d frames at 287 Mbps, average %d ms, longest %d ms\n",
                        frames, TEST_FRAMES, sum / MAX(frames, 1), max);
         }
+        next_step("end");
     }
     msleep(2 * TEST_DRAW_MS);
     manual_done = 1;

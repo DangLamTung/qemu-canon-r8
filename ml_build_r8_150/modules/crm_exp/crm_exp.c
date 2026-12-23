@@ -769,7 +769,7 @@ static void crm_append(char **pp, char *end, const char *fmt, ...) {
   }
 }
 
-static void crm_log_line(const char *s) {
+void crm_log_line(const char *s) {
   int i, n;
   if (crm_accum_on) {
     n = (int)strlen(s);

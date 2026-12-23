@@ -22,4 +22,7 @@ void crm_trace_status(char *buf, int size);
 void crm_trace_words(char *buf, int size);
 void crm_trace_encoder_test(void);  /* R5, from the menu */
 
+/* crm_exp.c */
+void crm_log_line(const char *s);   /* appends to CRM.LOG and closes the file */
+
 #endif
