@@ -47,6 +47,8 @@
 #include <string.h>
 #include <timer.h>
 
+#include "crm_trace.h"
+
 static volatile uint32_t
     crm_fail_vals[4]; /* 0=Remain 1=Cannot 2=pool ptr (fail-hook) */
 static volatile uint32_t
@@ -154,6 +156,35 @@ extern void refresh_yuv_from_rgb(void);
 #define CRM_ISRAW_W0_NEW 0xF000F8DFu /* ldr.w pc,[pc,#0] */
 #define CRM_ISRAW_W1_ADDR 0xE073102Cu
 #define CRM_ISRAW_W1_OLD 0x2000D000u /* beq +2 ; movs r0,#0 */
+/* Consumer-path read-only call-counter probes (sr / se / cv).
+ * All three hook points are 4-byte aligned with 8-byte replaced prologues. */
+#define CRM_PRB_SR_ADDR                                                        \
+  0xE0A9E70Cu /* StartRawEncode: ldr r1,[r4]; ldrb.w r0,[r1,#0x6c]; lsls       \
+                 r0,r0,#0x1f */
+#define CRM_PRB_SR_W0_OLD 0xF8916821u
+#define CRM_PRB_SR_W1_OLD 0x07C0006Cu
+#define CRM_PRB_SR_W0_NEW 0xF000F8DFu /* ldr.w pc,[pc,#0] */
+#define CRM_PRB_SR_W1_ADDR 0xE0A9E710u
+#define CRM_PRB_SE_ADDR                                                        \
+  0xE07BAF68u /* mvrSendRawEncode: push.w {r0..r8,lr}; mov r4,r0; movs r5,#0   \
+               */
+#define CRM_PRB_SE_W0_OLD 0x41FFE92Du
+#define CRM_PRB_SE_W1_OLD 0x25004604u
+#define CRM_PRB_SE_W0_NEW 0xF000F8DFu
+#define CRM_PRB_SE_W1_ADDR 0xE07BAF6Cu
+#define CRM_PRB_CV_ADDR                                                        \
+  0xE053DE9Cu /* mvrCreateCvram: push.w {r4..fp,lr}; mov.w r8,#0 */
+#define CRM_PRB_CV_W0_OLD 0x4FF0E92Du
+#define CRM_PRB_CV_W1_OLD 0x0800F04Fu
+#define CRM_PRB_CV_W0_NEW 0xF000F8DFu
+#define CRM_PRB_CV_W1_ADDR 0xE053DEA0u
+#define CRM_PRB_YN_ADDR                                                        \
+  0xE07BB078u /* mvrSendEncode: mov r6,r0; ldr r7,[pc,#400]; ldrd              \
+                 r0,r1,[r4,#8] */
+#define CRM_PRB_YN_W1_ADDR 0xE07BB07Cu
+#define CRM_PRB_YN_W0_OLD 0x4F644606u
+#define CRM_PRB_YN_W1_OLD 0x0102E9D4u
+#define CRM_PRB_YN_W0_NEW 0xF000F8DFu
 /* Test #57c: MemIfSelfRefresh.c:25 assert branch at 0xE09238F4 (true entry
  * 0xE09238E8): e09238f4: tst r2,r1        (0x420A) e09238f6: beq 0xE092390A
  * (0xD008) Change the conditional branch to unconditional b.n 0xE092390A
@@ -514,6 +545,7 @@ static CONFIG_INT("crm.crash_rec", crm_crash_rec_cfg, 0);
  * it calls dmstop/dumpf/dmstart once to get the DM log of the hung REC.
  * Keep normal recordings >8 s with crm.hangwatch=0. */
 static CONFIG_INT("crm.hangwatch", crm_hangwatch_cfg, 1);
+CONFIG_INT("crm.run", crm_run, CRM_RUN_TRACE);
 static CONFIG_INT("crm.quiet", crm_quiet_cfg,
                   0); /* 0=normal, 1=no FIO, 2=single CRMDM2 dump after assert /
                          Pool22>=45MiB / 5s */
@@ -574,6 +606,11 @@ static void crm_bp_snapshot(const char *why);
 static char crm_rawpro_note[192] = "off";
 static int crm_rawpro_patched;
 static int crm_israw_patched;
+static int crm_enc_probe_patched;
+static char crm_enc_probe_note[96] = "off";
+static volatile uint32_t crm_sr_enc_cnt, crm_se_enc_cnt, crm_cv_enc_cnt,
+    crm_yuv_null_skip_cnt;
+static volatile uint32_t crm_sr_last_f, crm_se_last_f;
 static int crm_sr_patched;
 static int crm_sr_probe_patched;
 static volatile uint32_t crm_israw_hits, crm_israw_forced;
@@ -1011,6 +1048,9 @@ static void crm_dump_extra(char **pp, char *end) {
             (int)rd32(CRM_RAWPRO_RAM + 0x18u),
             (int)rd32(CRM_RAWPRO_RAM + 0x1Cu), (int)crm_gmt_6c(), smsg);
       }
+      crm_append(pp, end, "enc-probe: %s (sr=%d se=%d cv=%d yn=%d)\n",
+                 crm_enc_probe_note, (int)crm_sr_enc_cnt, (int)crm_se_enc_cnt,
+                 (int)crm_cv_enc_cnt, (int)crm_yuv_null_skip_cnt);
       crm_append(pp, end, "skip-algs word@E05B0BB0=0x%08X%s\n",
                  (unsigned)rd32(CRM_ALGS_ADDR),
                  crm_algs_patched ? " [patch on]" : "");
@@ -1227,6 +1267,31 @@ static void crm_dump_status(void) {
 
 /* --- write PROP_MOVIE_CONTROL_PARAM ----------------------------------------
  */
+/* Pace multi-page ROM patches one 64 KB page per cli() window so boot-time
+ * patching never starves 50 fps Photo LV's 20 ms INT-10h deadline
+ * (Prima::SensorDriverState.c:2858). Adjacent same-page words stay atomic. */
+static int crm_apply_patches_paced(struct patch *ps, uint32_t count) {
+  uint32_t i = 0;
+  int rc = mmu_reserve_pages_for_patches(ps, count);
+  if (rc != 0)
+    return rc;
+  while (i < count) {
+    uint32_t j = i + 1;
+    uint32_t pg = ((uint32_t)(uintptr_t)ps[i].addr) & 0xFFFF0000u;
+    while (j < count &&
+           ((((uint32_t)(uintptr_t)ps[j].addr) & 0xFFFF0000u) == pg)) {
+      j++;
+    }
+    rc = apply_patches(&ps[i], j - i);
+    if (rc != 0)
+      return rc;
+    i = j;
+    if (i < count)
+      msleep(40);
+  }
+  return 0;
+}
+
 /* Apply / revert the mechaless switch patch (stock-checked, RAM/MMU only). */
 static int crm_apply_mech_patch(void) {
   struct patch p;
@@ -1510,8 +1575,7 @@ static int crm_apply_rawpath_patch(void) {
   ps[8].is_instruction = 1;
   ps[8].keep_rom_memtype = 1;
   ps[8].description = "crm: EncDrvWrapper NULL guard (line 886)";
-  mmu_reserve_pages_for_patches(ps, 9);
-  rc = apply_patches(ps, 9);
+  rc = crm_apply_patches_paced(ps, 9);
   if (rc != 0) {
     snprintf(crm_rawpath_note, sizeof(crm_rawpath_note), "apply_patches rc=%d",
              rc);
@@ -1682,8 +1746,7 @@ static int crm_apply_rawpro_unlock(int mode) {
       np++;
       mask |= CRM_RPU_PAT_BSEL;
     }
-    mmu_reserve_pages_for_patches(ps, (uint32_t)np);
-    rc = apply_patches(ps, (uint32_t)np);
+    rc = crm_apply_patches_paced(ps, (uint32_t)np);
     if (rc != 0) {
       snprintf(crm_rawpro_note, sizeof(crm_rawpro_note), "apply_patches rc=%d",
                rc);
@@ -1696,16 +1759,16 @@ static int crm_apply_rawpro_unlock(int mode) {
                "bsel=%08X",
                np, (unsigned)rd32(CRM_RPU_MD1_ADDR),
                (unsigned)rd32(CRM_RPU_GRD_ADDR),
-               (unsigned)rd32(CRM_RPU_KICK1_ADDR), (int)rd32(CRM_RPU_D8MD1_ADDR),
-               (int)rd32(CRM_RPU_R7CH2_ADDR),
+               (unsigned)rd32(CRM_RPU_KICK1_ADDR),
+               (int)rd32(CRM_RPU_D8MD1_ADDR), (int)rd32(CRM_RPU_R7CH2_ADDR),
                (unsigned)rd32(CRM_RPU_BSEL_ADDR));
     } else {
       snprintf(crm_rawpro_note, sizeof(crm_rawpro_note),
                "applied bs=%d np=%d md1b=%08X grd=%08X k1=%08X d8m=%d r7c2=%d",
                crm_rawpro_bisect_cfg, np, (unsigned)rd32(CRM_RPU_MD1_ADDR),
                (unsigned)rd32(CRM_RPU_GRD_ADDR),
-               (unsigned)rd32(CRM_RPU_KICK1_ADDR), (int)rd32(CRM_RPU_D8MD1_ADDR),
-               (int)rd32(CRM_RPU_R7CH2_ADDR));
+               (unsigned)rd32(CRM_RPU_KICK1_ADDR),
+               (int)rd32(CRM_RPU_D8MD1_ADDR), (int)rd32(CRM_RPU_R7CH2_ADDR));
     }
     return 0;
   }
@@ -1898,8 +1961,7 @@ static int crm_apply_rawpro_unlock(int mode) {
     if (crm_rawpro_bisect_cfg != 2)
       mask |= CRM_RPU_PAT_R7;
   }
-  mmu_reserve_pages_for_patches(ps, (uint32_t)np);
-  rc = apply_patches(ps, (uint32_t)np);
+  rc = crm_apply_patches_paced(ps, (uint32_t)np);
   if (rc != 0) {
     snprintf(crm_rawpro_note, sizeof(crm_rawpro_note), "apply_patches rc=%d",
              rc);
@@ -2011,6 +2073,126 @@ static int crm_apply_israw_hook(void) {
   snprintf(crm_rawpath_note, sizeof(crm_rawpath_note),
            "israw hook ON: %08X %08X", (unsigned)rd32(CRM_ISRAW_ADDR),
            (unsigned)rd32(CRM_ISRAW_W1_ADDR));
+  return 0;
+}
+
+static __attribute__((used, noinline)) void crm_probe_sr_c(uint32_t r4_val) {
+  uint32_t prv;
+  (void)r4_val;
+  crm_sr_enc_cnt++;
+  prv = rd32(0x8E7Cu);
+  if (prv < 2u)
+    crm_sr_last_f = rd32(0x108C78u + prv * 40u);
+}
+
+static __attribute__((naked, used)) void crm_probe_sr_tramp(void) {
+  __asm__ volatile("push {r0, r1, r2, r3, r12, lr}\n"
+                   "mov r0, r4\n"
+                   "bl crm_probe_sr_c\n"
+                   "pop {r0, r1, r2, r3, r12, lr}\n"
+                   "ldr r1, [r4]\n"
+                   "ldrb r0, [r1, #0x6c]\n"
+                   "movs r0, r0, lsl #31\n"
+                   "ldr pc, [pc, #-4]\n"
+                   ".word 0xE0A9E715\n");
+}
+
+static __attribute__((used, noinline)) void crm_probe_se_c(uint32_t r0_arg) {
+  crm_se_enc_cnt++;
+  if (r0_arg > 0x1000u && r0_arg < 0x40000000u && (r0_arg & 3u) == 0u)
+    crm_se_last_f = rd32(r0_arg);
+}
+
+static __attribute__((naked, used)) void crm_probe_se_tramp(void) {
+  __asm__ volatile("push {r0, r1, r2, r3, r12, lr}\n"
+                   "bl crm_probe_se_c\n"
+                   "pop {r0, r1, r2, r3, r12, lr}\n"
+                   "push {r0, r1, r2, r3, r4, r5, r6, r7, r8, lr}\n"
+                   "mov r4, r0\n"
+                   "movs r5, #0\n"
+                   "ldr pc, [pc, #-4]\n"
+                   ".word 0xE07BAF71\n");
+}
+
+static __attribute__((used, noinline)) void crm_probe_cv_c(void) {
+  crm_cv_enc_cnt++;
+}
+
+static __attribute__((naked, used)) void crm_probe_cv_tramp(void) {
+  __asm__ volatile("push {r0, r1, r2, r3, r12, lr}\n"
+                   "bl crm_probe_cv_c\n"
+                   "pop {r0, r1, r2, r3, r12, lr}\n"
+                   "push {r4, r5, r6, r7, r8, r9, r10, r11, lr}\n"
+                   "mov r8, #0\n"
+                   "ldr pc, [pc, #-4]\n"
+                   ".word 0xE053DEA5\n");
+}
+
+static __attribute__((used, noinline)) void crm_yuv_null_count_c(void) {
+  crm_yuv_null_skip_cnt++;
+}
+
+/* Guard mvrSendEncode (0xE07BB066) against NULL kind==1 ctx in pure CRM mode.
+ * At 0xE07BB078, r0 = mvrGetContextByKind(1), r8 = 0.
+ * If r0 == NULL: count and jump to clean epilogue 0xE07BB1A1 (returns 0;
+ * caller 0xE09E9FF8 ignores return value and frees YUV buf via 0xE09EA3A4).
+ * If r0 != NULL (normal MP4 / dual REC): replay the 3 overwritten
+ * instructions and resume stock Thumb code at 0xE07BB081. */
+static __attribute__((naked, used)) void crm_mvr_yuv_null_tramp(void) {
+  __asm__ volatile("cmp r0, #0\n"
+                   "beq 1f\n"
+                   "mov r6, r0\n"
+                   "ldr r7, 2f\n"
+                   "ldr r0, [r4, #8]\n"
+                   "ldr r1, [r4, #12]\n"
+                   "ldr pc, 3f\n"
+                   "1:\n"
+                   "push {r0, r1, r2, r3, r12, lr}\n"
+                   "bl crm_yuv_null_count_c\n"
+                   "pop {r0, r1, r2, r3, r12, lr}\n"
+                   "ldr pc, 4f\n"
+                   "2: .word 0x000082E4\n"
+                   "3: .word 0xE07BB081\n"
+                   "4: .word 0xE07BB1A1\n");
+}
+
+static int crm_apply_enc_probes(void) {
+  struct patch ps[2];
+  uint32_t y0, y1;
+  int rc;
+  if (crm_enc_probe_patched)
+    return 0;
+  y0 = rd32(CRM_PRB_YN_ADDR);
+  y1 = rd32(CRM_PRB_YN_W1_ADDR);
+  if (y0 != CRM_PRB_YN_W0_OLD || y1 != CRM_PRB_YN_W1_OLD) {
+    snprintf(crm_enc_probe_note, sizeof(crm_enc_probe_note),
+             "stock mismatch: %08X/%08X", (unsigned)y0, (unsigned)y1);
+    return -1;
+  }
+  memset(ps, 0, sizeof(ps));
+  ps[0].addr = (uint8_t *)(uintptr_t)CRM_PRB_YN_ADDR;
+  ps[0].old_value = CRM_PRB_YN_W0_OLD;
+  ps[0].new_value = CRM_PRB_YN_W0_NEW;
+  ps[0].size = 4;
+  ps[0].is_instruction = 1;
+  ps[0].keep_rom_memtype = 1;
+  ps[0].description = "crm: mvrSendEncode NULL-ctx guard (0xE07BB078)";
+  ps[1].addr = (uint8_t *)(uintptr_t)CRM_PRB_YN_W1_ADDR;
+  ps[1].old_value = CRM_PRB_YN_W1_OLD;
+  ps[1].new_value = (uint32_t)(uintptr_t)&crm_mvr_yuv_null_tramp;
+  ps[1].size = 4;
+  ps[1].is_instruction = 0;
+  ps[1].keep_rom_memtype = 1;
+  ps[1].description = "crm: mvrSendEncode NULL-ctx target";
+
+  rc = crm_apply_patches_paced(ps, 2);
+  if (rc != 0) {
+    snprintf(crm_enc_probe_note, sizeof(crm_enc_probe_note), "apply rc=%d", rc);
+    return rc;
+  }
+  crm_enc_probe_patched = 1;
+  snprintf(crm_enc_probe_note, sizeof(crm_enc_probe_note), "applied yn=%08X",
+           (unsigned)rd32(CRM_PRB_YN_W1_ADDR));
   return 0;
 }
 
@@ -2317,8 +2499,7 @@ static int crm_apply_p20cap_patch(void) {
   ps[14].keep_rom_memtype = 1;
   ps[14].description = "crm: route 2x3MiB UuidUdtaMeta CpuMem bufs Pool 22 -> "
                        "Pool 21 (0xE06953AC)";
-  mmu_reserve_pages_for_patches(ps, 15);
-  rc = apply_patches(ps, 15);
+  rc = crm_apply_patches_paced(ps, 15);
   if (rc != 0) {
     snprintf(crm_p20cap_note, sizeof(crm_p20cap_note), "apply_patches rc=%d",
              rc);
@@ -3750,36 +3931,140 @@ static void crm_lcd_show_final_report(const char *why, uint32_t dm_en,
 
   {
     uint32_t m = rd32(0x82FCu);
-    uint32_t co = (m > 0x1000u && m < 0x40000000u && (m & 3u) == 0u)
-                      ? rd32(m + 0x28u)
-                      : 0u;
-    int st = -1, cc = -1, fn = -1, fe = -1;
-    int f04 = -1, f08 = -1, f48 = -1, a8 = -1, mwt = -1, mws = -1;
-    if (co > 0x1000u && co < 0x40000000u && (co & 3u) == 0u) {
-      uint32_t so = rd32(co + 0x0Cu);
-      uint32_t mw = rd32(co + 0x2680u);
-      if (so > 0x1000u && so < 0x40000000u && (so & 3u) == 0u)
-        st = (int)rd32(so + 0x1Cu);
-      cc = (int)rd32(co + 0x23CCu);
-      fn = (int)rd32(co + 0x22A0u);
-      fe = (int)rd32(co + 0x2368u);
-      f04 = (int)rd32(co + 0x2704u);
-      f08 = (int)rd32(co + 0x2708u);
-      f48 = (int)rd32(co + 0x2748u);
-      a8 = (int)rd32(co + 0x26A8u);
-      if (mw > 0x1000u && mw < 0x40000000u && (mw & 3u) == 0u) {
-        uint32_t mwc = rd32(mw + 0x24u);
-        mwt = (int)rd32(mw);
-        if (mwc > 0x1000u && mwc < 0x40000000u && (mwc & 3u) == 0u)
-          mws = (int)rd32(mwc + 0x4B68u);
+    int m_ok = (m > 0x1000u && m < 0x40000000u && (m & 3u) == 0u);
+    uint32_t co = m_ok ? rd32(m + 0x28u) : 0u;
+    uint32_t mvr_q = m_ok ? rd32(m + 0x04u) : 0u;
+    int st = -1, fn = -1, x3 = -1, d0 = -1, fe = -1, qcnt = -1;
+    int sf = (int)(crm_se_enc_cnt ? crm_se_last_f : crm_sr_last_f);
+    if (mvr_q > 0x1000u && mvr_q < 0x40000000u && (mvr_q & 3u) == 0u) {
+      uint32_t mq_h = rd32(mvr_q + 0x10u);
+      if (mq_h != 0u && (mq_h & 1u) == 0u) {
+        typedef int (*mvr_mq_cnt_fn)(uint32_t, uint32_t *);
+        uint32_t qn = 0u;
+        int qrc = ((mvr_mq_cnt_fn)0xE083F5EDu)(mq_h, &qn);
+        qcnt = (qrc == 0) ? (int)qn : -qrc;
       }
     }
-    n = snprintf(lbuf, sizeof(lbuf),
-                 "MVR st=%d c=%d fn=%d e=%d f=%d/%d/%d a8=%d mw=%d/%d", st, cc,
-                 fn, fe, f04, f08, f48, a8, mwt, mws);
+    if (co > 0x1000u && co < 0x40000000u && (co & 3u) == 0u) {
+      uint32_t so = rd32(co + 0x0Cu);
+      if (so > 0x1000u && so < 0x40000000u && (so & 3u) == 0u)
+        st = (int)rd32(so + 0x1Cu);
+      fn = (int)rd32(co + 0x22A0u);
+      x3 = (int)rd32(co + 0x23B8u);
+      d0 = (int)rd32(co + 0x23D0u);
+      fe = (int)rd32(co + 0x2368u);
+    }
+    n = snprintf(
+        lbuf, sizeof(lbuf),
+        "MVR st=%d fn=%d x3=%d d0=%d e=%d sr=%d se=%d cv=%d sf=%d q=%d yn=%d",
+        st, fn, x3, d0, fe, (int)crm_sr_enc_cnt, (int)crm_se_enc_cnt,
+        (int)crm_cv_enc_cnt, sf, qcnt, (int)crm_yuv_null_skip_cnt);
     crm_b0_append(crm_b0_snap, (int)sizeof(crm_b0_snap), &b0_pos,
                   (n > 0) ? lbuf : "MVR");
     crm_lcd_draw_row(row++, COLOR_CYAN, (n > 0) ? lbuf : "MVR");
+    if (mvr_q > 0x1000u && mvr_q < 0x40000000u && (mvr_q & 3u) == 0u) {
+      uint32_t th = rd32(mvr_q + 0x0Cu);
+      if (th != 0u && (th & 1u) == 0u) {
+        typedef int (*mvr_task_info_fn)(uint32_t, uint32_t *);
+        uint32_t tid = th >> 1;
+        uint32_t attr[16];
+        int trc;
+        uint32_t ex_ptr = 0u;
+        memset(attr, 0, sizeof(attr));
+        trc = ((mvr_task_info_fn)0xE04FFA51u)(tid, attr);
+        if (trc == 0) {
+          uint32_t ts = attr[0];
+          uint32_t wt = attr[5];
+          uint32_t wo = attr[6];
+          uint32_t stk = attr[7];
+          uint32_t ssz = attr[8];
+          uint32_t ctx = attr[12];
+          uint32_t mpc = 0u, mlr = 0u, r0 = 0u, r1 = 0u;
+          if (ctx > 0x1000u && ctx < 0x40000000u && (ctx & 3u) == 0u) {
+            uint32_t sp = ctx + 0x40u;
+            uint32_t lim_sp = (stk > 0x1000u && ssz > 0u && ssz <= 0x10000u &&
+                               sp >= stk && sp < stk + ssz)
+                                  ? (stk + ssz)
+                                  : (sp + 0x180u);
+            uint32_t p;
+            int got = 0;
+            if (lim_sp > sp + 0x200u)
+              lim_sp = sp + 0x200u;
+            mlr = rd32(ctx + 0x34u);
+            mpc = rd32(ctx + 0x38u);
+            for (p = sp; p < lim_sp && (got < 2 || !ex_ptr); p += 4u) {
+              uint32_t w = rd32(p);
+              if (!ex_ptr && w == 0xE02F67A1u && p >= sp + 4u)
+                ex_ptr = rd32(p - 4u);
+              if (got < 2 && w >= 0xE0000000u && w < 0xE2000000u &&
+                  (w & 1u) != 0u && w != mlr) {
+                if (got == 0)
+                  r0 = w;
+                else
+                  r1 = w;
+                got++;
+              }
+            }
+          }
+          n = snprintf(lbuf, sizeof(lbuf),
+                       "MVT %X s=%d w=%X/%X pc=%08X lr=%08X %08X %08X",
+                       (unsigned)tid, (int)ts, (unsigned)wt, (unsigned)wo,
+                       (unsigned)mpc, (unsigned)mlr, (unsigned)r0,
+                       (unsigned)r1);
+        } else {
+          n = snprintf(lbuf, sizeof(lbuf), "MVT %X rc=%d", (unsigned)tid, trc);
+        }
+        crm_b0_append(crm_b0_snap, (int)sizeof(crm_b0_snap), &b0_pos,
+                      (n > 0) ? lbuf : "MVT");
+        crm_lcd_draw_row(row++, COLOR_YELLOW, (n > 0) ? lbuf : "MVT");
+        if (trc == 0 && ex_ptr != 0u) {
+          if (ex_ptr > 0x1000u && ex_ptr < 0x40000000u && (ex_ptr & 3u) == 0u) {
+            uint32_t ex_type = rd32(ex_ptr + 0x00u);
+            uint32_t ex_regs = rd32(ex_ptr + 0x0Cu);
+            if (ex_regs > 0x1000u && ex_regs < 0x40000000u &&
+                (ex_regs & 3u) == 0u) {
+              uint32_t er0 = rd32(ex_regs + 0x00u);
+              uint32_t er1 = rd32(ex_regs + 0x04u);
+              uint32_t er2 = rd32(ex_regs + 0x08u);
+              uint32_t er3 = rd32(ex_regs + 0x0Cu);
+              uint32_t esp = rd32(ex_regs + 0x34u);
+              uint32_t elr = rd32(ex_regs + 0x38u);
+              uint32_t epc = rd32(ex_regs + 0x3Cu);
+              uint32_t dfsr = rd32(ex_regs + 0x4Cu);
+              uint32_t ifsr = rd32(ex_regs + 0x50u);
+              uint32_t dfar = rd32(ex_regs + 0x54u);
+              uint32_t ifar = rd32(ex_regs + 0x58u);
+              n = snprintf(lbuf, sizeof(lbuf),
+                           "MEX t=%d pc=%08X lr=%08X df=%04X:%08X if=%04X:%08X",
+                           (int)ex_type, (unsigned)epc, (unsigned)elr,
+                           (unsigned)(dfsr & 0xFFFFu), (unsigned)dfar,
+                           (unsigned)(ifsr & 0xFFFFu), (unsigned)ifar);
+              crm_b0_append(crm_b0_snap, (int)sizeof(crm_b0_snap), &b0_pos,
+                            (n > 0) ? lbuf : "MEX");
+              crm_lcd_draw_row(row++, COLOR_YELLOW, (n > 0) ? lbuf : "MEX");
+              n = snprintf(lbuf, sizeof(lbuf),
+                           "MXR r0=%08X r1=%08X r2=%08X r3=%08X sp=%08X",
+                           (unsigned)er0, (unsigned)er1, (unsigned)er2,
+                           (unsigned)er3, (unsigned)esp);
+              crm_b0_append(crm_b0_snap, (int)sizeof(crm_b0_snap), &b0_pos,
+                            (n > 0) ? lbuf : "MXR");
+              crm_lcd_draw_row(row++, COLOR_YELLOW, (n > 0) ? lbuf : "MXR");
+            } else {
+              n = snprintf(lbuf, sizeof(lbuf), "MEX ptr=%08X t=%d regs=%08X",
+                           (unsigned)ex_ptr, (int)ex_type, (unsigned)ex_regs);
+              crm_b0_append(crm_b0_snap, (int)sizeof(crm_b0_snap), &b0_pos,
+                            (n > 0) ? lbuf : "MEX");
+              crm_lcd_draw_row(row++, COLOR_YELLOW, (n > 0) ? lbuf : "MEX");
+            }
+          } else {
+            n = snprintf(lbuf, sizeof(lbuf), "MEX bad=%08X", (unsigned)ex_ptr);
+            crm_b0_append(crm_b0_snap, (int)sizeof(crm_b0_snap), &b0_pos,
+                          (n > 0) ? lbuf : "MEX");
+            crm_lcd_draw_row(row++, COLOR_YELLOW, (n > 0) ? lbuf : "MEX");
+          }
+        }
+      }
+    }
   }
 
   if (dm_obj >= 0x1000u && dm_obj < 0x40000000u && (dm_obj & 3u) == 0u) {
@@ -4020,7 +4305,9 @@ static int crm_sample_live_snap(uint32_t *dm_obj_out, uint32_t *dm_en_out,
   *dm_en_out = dm_en;
   *amsg_out = get_assert_msg();
   *used22_out = used22;
-  return (RECORDING || edw0 != 0u || edw1 != 0u || st18 != 0u || used22 != 0u)
+  return (RECORDING || edw0 != 0u || edw1 != 0u || st18 != 0u ||
+          crm_sr_enc_cnt != 0u || crm_cv_enc_cnt != 0u ||
+          crm_yuv_null_skip_cnt != 0u)
              ? 1
              : 0;
 }
@@ -4075,17 +4362,13 @@ static void crm_hang_task(void) {
 
     if (enter_act) {
       uint32_t act_t0 = get_ms_clock(), p135_t0 = 0u;
-      uint32_t last_s1 = 0u, last_s0 = 0u, last_i0 = 0u, last_u22 = 0xFFFFFFFFu;
-      const char *last_why = NULL;
       int end_streak = 0, any_dumped = 0, exp_shown = 0, t2s_dumped = 0;
 
       crm_b0_exp[0] = '\0';
       crm_b0_snap[0] = '\0';
 
       for (wj = 0; wj < 1500 && crm_hang_run;
-           wj++) { /* up to 10 s; 5 ms once P22>=45 MiB */
-        uint32_t task_ring = 0u, isr_ring = 0u;
-        uint32_t s1 = 0u, s0 = 0u, i0 = 0u;
+           wj++) { /* up to 30 s; silent during active REC */
         uint32_t ctrlv = 0u, s60v = 0u;
         const char *why;
 
@@ -4095,14 +4378,6 @@ static void crm_hang_task(void) {
           s60v = rd32(ctrlv + 0x60u);
         if (used22 >= 135u * 1024u * 1024u && p135_t0 == 0u)
           p135_t0 = get_ms_clock();
-        if (dm_obj2 >= 0x1000u && dm_obj2 < 0x40000000u &&
-            (dm_obj2 & 3u) == 0u) {
-          task_ring = rd32(dm_obj2 + 16u);
-          isr_ring = rd32(dm_obj2 + 20u);
-          s1 = crm_dm_sub_cnt(task_ring, 1u);
-          s0 = crm_dm_sub_cnt(task_ring, 0u);
-          i0 = crm_dm_sub_cnt(isr_ring, 0u);
-        }
         why = (dm_en == 0u)
                   ? "DM0"
                   : ((amsg && amsg[0])
@@ -4116,19 +4391,6 @@ static void crm_hang_task(void) {
         else
           end_streak = 0;
 
-        if (!exp_shown && (wj == 0 || why != last_why ||
-                           (used22 >= 45u * 1024u * 1024u &&
-                            (s1 != last_s1 || s0 != last_s0 || i0 != last_i0 ||
-                             used22 != last_u22)) ||
-                           dm_en == 0u || (amsg && amsg[0]) ||
-                           end_streak >= 20 || (wj % 3) == 0)) {
-          crm_lcd_dump_diag(why, dm_en, get_ms_clock() - act_t0, 1);
-          last_why = why;
-          last_s1 = s1;
-          last_s0 = s0;
-          last_i0 = i0;
-          last_u22 = used22;
-        }
         if (dm_en == 0u || (amsg && amsg[0])) {
           crm_lcd_show_final_report(why, dm_en, get_ms_clock() - act_t0);
           crm_write_b0_log();
@@ -4142,32 +4404,42 @@ static void crm_hang_task(void) {
           any_dumped = 1;
           break;
         } else if (!exp_shown &&
-                   ((s60v != 0u && (get_ms_clock() - act_t0) >= 300u) ||
-                    (get_ms_clock() - act_t0) >= 330u)) {
-          /* P10-full fires at t=12 ms (all 6 buffers are allocated at once,
-           * BEFORE any frame) -> too early. Wait until First StartExposure
-           * (ctrl+0x60=1) and t>=300 ms, or t>=330 ms at the latest; freeze is
-           * at ~390 ms. Stay polling silently (Zero-FIO) so END/DM0/AMSG can
-           * flush CRM_B0.LOG + CRMDM2.LOG once REC stops or asserts. */
-          crm_lcd_show_final_report(s60v ? "EXP" : "TIME", dm_en,
-                                    get_ms_clock() - act_t0);
+                   ((crm_cv_enc_cnt != 0u &&
+                     (get_ms_clock() - act_t0) >= 300u) ||
+                    (s60v != 0u && (get_ms_clock() - act_t0) >= 400u) ||
+                    (get_ms_clock() - act_t0) >= 500u)) {
+          /* Stay completely silent during active REC (zero bmp_printf /
+           * refresh_yuv_from_rgb CPU contention); take a single snapshot once
+           * REC has had time to run past file creation. */
+          crm_lcd_show_final_report(crm_cv_enc_cnt ? "CV"
+                                                   : (s60v ? "EXP" : "TIME"),
+                                    dm_en, get_ms_clock() - act_t0);
           exp_shown = 1;
           any_dumped = 1;
         } else if (exp_shown && !t2s_dumped &&
-                   (get_ms_clock() - act_t0) >= 2000u) {
+                   (get_ms_clock() - act_t0) >= 1500u) {
+          uint32_t m_mvr = rd32(0x15ACCu);
+          uint32_t co_mvr =
+              (m_mvr > 0x1000u && m_mvr < 0x40000000u && (m_mvr & 3u) == 0u)
+                  ? rd32(m_mvr + 0x28u)
+                  : 0u;
+          uint32_t fn_mvr =
+              (co_mvr > 0x1000u && co_mvr < 0x40000000u && (co_mvr & 3u) == 0u)
+                  ? rd32(co_mvr + 0x23B4u)
+                  : 0u;
           uint32_t edw0 = crm_state_snap[5];
           uint32_t e30v =
               (edw0 > 0x1000u && edw0 < 0x40000000u && (edw0 & 3u) == 0u)
                   ? rd32(edw0 + 0x2FE30u)
                   : 0u;
-          if (e30v == 0u) {
-            crm_lcd_show_final_report("T2S", dm_en, get_ms_clock() - act_t0);
+          if (fn_mvr == 0u || e30v == 0u) {
+            crm_lcd_show_final_report("T15", dm_en, get_ms_clock() - act_t0);
             crm_write_b0_log();
             crm_dump_dm_ram("B:/ML/LOGS/CRMDM2.LOG", 1);
             t2s_dumped = 1;
           }
         }
-        msleep(exp_shown ? 50 : ((used22 >= 45u * 1024u * 1024u) ? 5 : 10));
+        msleep(exp_shown ? 50 : 20);
       }
       if (!any_dumped)
         crm_lcd_show_final_report("TMO", dm_en, get_ms_clock() - act_t0);
@@ -4420,6 +4692,12 @@ static int crm_do_full_setup_impl(int require_movie) {
   crm_apply_res_preset(crm_res_preset);
   crm_last_safety_msg[0] = '\0';
   crm_last_stale_warn = 0;
+  crm_sr_enc_cnt = 0u;
+  crm_se_enc_cnt = 0u;
+  crm_cv_enc_cnt = 0u;
+  crm_yuv_null_skip_cnt = 0u;
+  crm_sr_last_f = 0u;
+  crm_se_last_f = 0u;
   crm_check_rawpro_safety(crm_last_safety_msg, (int)sizeof(crm_last_safety_msg),
                           &stale, &ovf);
   crm_last_stale_warn = stale;
@@ -4498,7 +4776,8 @@ static int crm_do_full_setup_impl(int require_movie) {
     crm_do_armgate_patch(); /* default OFF */
   /* Start watchdog unless autotest is doing other bits concurrently (a pure
    * bit-4096 autotest may start it, so QEMU can exercise the task). */
-  if (crm_hangwatch_cfg && (crm_autotest == 0 || crm_autotest == 4096)) {
+  if (crm_trace_boot_run() == CRM_RUN_OFF && crm_hangwatch_cfg &&
+      (crm_autotest == 0 || crm_autotest == 4096)) {
     if (crm_hang_run || crm_hang_alive)
       crm_log_line("== hang-watch: already running ==\n");
     else {
@@ -4518,7 +4797,7 @@ static int crm_do_full_setup_impl(int require_movie) {
   if (hang_start) {
     crm_hang_run = 1;
     crm_hang_alive = 1;
-    if (!task_create("crm_hang", 0x0a, 0x1000, (void *)crm_hang_task,
+    if (!task_create("crm_hang", 0x1e, 0x1000, (void *)crm_hang_task,
                      (void *)0)) {
       crm_hang_run = 0;
       crm_hang_alive = 0;
@@ -5433,6 +5712,21 @@ static void crm_menu_bp_stop(void *priv, int delta) {
   NotifyBox(1500, "CRM: Bayer probe watcher stopped");
 }
 
+static MENU_UPDATE_FUNC(crm_run_update) {
+  static char status[96];
+  crm_trace_status(status, sizeof(status));
+  if (crm_run != crm_trace_boot_run())
+    MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Restart the camera first.");
+  else
+    MENU_SET_WARNING(MENU_WARN_INFO, "%s", status);
+}
+
+static void crm_menu_encoder_test(void *priv, int delta) {
+  (void)priv;
+  (void)delta;
+  crm_trace_encoder_test();
+}
+
 static struct menu_entry crm_top_menu[] = {
     {
         .name = "CRM RAW",
@@ -5441,6 +5735,23 @@ static struct menu_entry crm_top_menu[] = {
         .help = "Native Canon .CRM RAW unlock & test (EOS R8 1.5.0).",
         .children =
             (struct menu_entry[]){
+                {
+                    .name = "Run",
+                    .priv = &crm_run,
+                    .min = CRM_RUN_OFF,
+                    .max = CRM_RUN_ALONE,
+                    .update = crm_run_update,
+                    .choices = CHOICES("OFF (old HUD)", "R0/R1 log only",
+                                       "R2 encoder P1-P3", "R3 12 slots P4",
+                                       "R4 P1-P4", "R5 encoder alone"),
+                    .help = "Test run, takes effect after a restart.",
+                    .help2 = "R0: record MP4 without Start CRM Setup.",
+                },
+                {
+                    .name = "R5: start encoder test",
+                    .select = crm_menu_encoder_test,
+                    .help = "Encodes 27 LiveView frames as CRM, saves only a log.",
+                },
                 {
                     .name = "Resolution",
                     .priv = &crm_res_preset,
@@ -5575,19 +5886,22 @@ static unsigned int crm_rpmon_cbr(unsigned int ctx) {
   uint32_t rp_g, rp_e, r1_g, r1_e, rs_g, rs_e, ol_g, ol_e;
   uint32_t isp_comp, isp_wait, isp_vd, fc, corr;
   (void)ctx;
+  if (crm_trace_boot_run() != CRM_RUN_OFF) {
+    crm_trace_tick(); /* the logger replaces this monitor and the HUD */
+    return 0;
+  }
   if (!crm_enable && !crm_rawpro_patched) {
     if (is_movie_mode() && lv && !RECORDING) {
       if (crm_auto_mmio_state == 0 && ++crm_auto_mmio_ticks >= 3) {
         crm_auto_mmio_state = 1;
-        if (!task_create("crm_mmio", 0x1f, 0x1000,
-                         (void *)crm_auto_mmio_task, (void *)0))
+        if (!task_create("crm_mmio", 0x1f, 0x1000, (void *)crm_auto_mmio_task,
+                         (void *)0))
           crm_auto_mmio_state = 0;
       } else if (crm_auto_mmio_state == 2 && !gui_menu_shown()) {
         bmp_printf(FONT(FONT_MONO_12, COLOR_GREEN1, COLOR_BLACK), 12, 8,
-                   "MMIO_CHK OK M=%X/%X/%X C3=%X/%X   ",
-                   (unsigned)crm_mmio_m1, (unsigned)crm_mmio_m2,
-                   (unsigned)crm_mmio_m3, (unsigned)crm_mmio_c3c,
-                   (unsigned)crm_mmio_c3n);
+                   "MMIO_CHK OK M=%X/%X/%X C3=%X/%X   ", (unsigned)crm_mmio_m1,
+                   (unsigned)crm_mmio_m2, (unsigned)crm_mmio_m3,
+                   (unsigned)crm_mmio_c3c, (unsigned)crm_mmio_c3n);
       }
     }
     return 0;
@@ -5646,6 +5960,9 @@ static unsigned int crm_rpmon_cbr(unsigned int ctx) {
 
 static unsigned int crm_mod_init(void) {
   menu_add("Movie", crm_top_menu, COUNT(crm_top_menu));
+  crm_trace_boot();
+  if (crm_trace_boot_run() == CRM_RUN_ALONE)
+    return 0; /* the encoder test needs none of the recorder patches */
   /* Sync outw/outh from selected preset (0..3); preset 4 preserves config. */
   crm_apply_res_preset(crm_res_preset);
   /* 6K FF (unlock 2 or 3) writes 6024x3388@12b = 29.20 MiB/frame -> requires
@@ -5660,20 +5977,37 @@ static unsigned int crm_mod_init(void) {
    * safe here.  Doing the same from a menu while LV runs is what produced
    * crash SensorDriverState.c:2841 (test #3).  Playback has no ML menu on
    * R8, so boot is the only LV-off moment we control.  No card I/O here. */
-  if (crm_enable && crm_pool_cfg)
+  if (crm_enable && crm_pool_cfg) {
     crm_apply_pool_patch();
-  if (crm_enable && crm_rawpath_cfg)
+    msleep(40);
+  }
+  if (crm_enable && crm_rawpath_cfg) {
     crm_apply_rawpath_patch();
-  if (crm_enable && crm_rawpro_unlock_cfg)
+    msleep(40);
+  }
+  if (crm_enable && crm_rawpro_unlock_cfg) {
     crm_apply_rawpro_unlock(crm_rawpro_unlock_cfg);
-  if (crm_enable && crm_rawpath_cfg && crm_bayer_dma_cfg)
+    msleep(40);
+  }
+  if (crm_enable && crm_rawpath_cfg) {
+    crm_apply_enc_probes();
+    msleep(40);
+  }
+  if (crm_enable && crm_rawpath_cfg && crm_bayer_dma_cfg) {
     crm_apply_israw_hook();
-  if (crm_enable && crm_sr_probe_cfg)
+    msleep(40);
+  }
+  if (crm_enable && crm_sr_probe_cfg) {
     crm_apply_sr_probe();
-  else if (crm_enable && crm_sr_bypass_cfg)
+    msleep(40);
+  } else if (crm_enable && crm_sr_bypass_cfg) {
     crm_apply_sr_bypass();
-  if (crm_enable && crm_skip_algs_cfg)
+    msleep(40);
+  }
+  if (crm_enable && crm_skip_algs_cfg) {
     crm_apply_skip_algs_patch();
+    msleep(40);
+  }
   if (crm_enable && crm_small_p20_cfg)
     crm_apply_p20cap_patch();
   /* Auto-log only when the .RUN marker exists (QEMU test / scripted
@@ -5692,6 +6026,8 @@ static unsigned int crm_mod_init(void) {
 
 static unsigned int crm_mod_deinit(void) {
   int i;
+  crm_trace_stop();
+  crm_trace_unpatch();
   crm_prop0a_enable = 0u;
   crm_watch_run = 0;
   crm_hang_run = 0;
@@ -5702,6 +6038,11 @@ static unsigned int crm_mod_deinit(void) {
   }
   if (crm_sr_patched) {
     unpatch_memory(CRM_SR_ADDR);
+    msleep(20);
+  }
+  if (crm_enc_probe_patched) {
+    unpatch_memory(CRM_PRB_YN_ADDR);
+    unpatch_memory(CRM_PRB_YN_W1_ADDR);
     msleep(20);
   }
   if (crm_israw_patched) {
@@ -5815,6 +6156,7 @@ MODULE_CONFIG(crm_small_p20_cfg)
 MODULE_CONFIG(crm_crash_rec_cfg)
 MODULE_CONFIG(crm_quiet_cfg)
 MODULE_CONFIG(crm_hangwatch_cfg)
+MODULE_CONFIG(crm_run)
 MODULE_CONFIG(crm_lvraw_cfg)
 MODULE_CONFIG(crm_evlog_cfg)
 MODULE_CONFIG(crm_mvrparam0)
