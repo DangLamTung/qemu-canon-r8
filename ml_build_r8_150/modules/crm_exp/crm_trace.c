@@ -724,8 +724,8 @@ static void trace_task(void)
     {
         set_log_levels();
 #ifdef CRM_TRACE_SELFTEST       /* QEMU cannot record: run the logger once without a recording */
-        manual_trigger = "selftest";
-        manual_done = boot_run == CRM_RUN_ALONE;
+        if (boot_run == CRM_RUN_ALONE) crm_trace_encoder_test();
+        else manual_trigger = "selftest";
 #endif
         while (!task_stop)
         {
@@ -762,13 +762,34 @@ static void trace_task(void)
     task_alive = 0;
 }
 
+/* Kernel pool for task stacks. task_create() asserts (KerTask.c 209) when it is empty, and it is
+ * small on the R8, so the tasks of this file get their stacks from the ML heap. */
+#define STACK_POOL      0xEB7A8
+
+/* in the R8 core; tasks.h declares it only when CONFIG_R8 is set, which modules do not have */
+extern uint32_t task_create_own_stack(const char *name, uint32_t prio, uint32_t stack_size,
+                                      void *entry, void *arg, void **stack_mem);
+
+static void *trace_stack, *test_stack;      /* never freed: a stop may come from the task itself */
+
+static void stack_pool_info(int *free_size, int *largest)
+{
+    *free_size = *largest = 0;
+    uint32_t block = RD32(STACK_POOL + 0xC);
+    for (int i = 0; ram_ok(block) && i < 200; i++, block = RD32(block + 4))
+    {
+        *free_size += RD32(block);
+        *largest = MAX(*largest, (int) RD32(block));
+    }
+}
+
 void crm_trace_tick(void)
 {
     static int seconds;
     if (boot_run == CRM_RUN_OFF || task_alive || task_stop) return;
     if (++seconds < 3) return;          /* let LiveView start first */
     task_alive = 1;
-    if (!task_create("crm_trace", 0x15, 0x2000, trace_task, 0))
+    if (!task_create_own_stack("crm_trace", 0x15, 0x2000, trace_task, 0, &trace_stack))
     {
         task_alive = 0;
         task_state = "NO TASK";
@@ -783,13 +804,18 @@ void crm_trace_stop(void)
 
 void crm_trace_status(char *buf, int size)
 {
-    snprintf(buf, size, "%s, patches %s", task_state, patch_note);
+    int free_size, largest;
+    stack_pool_info(&free_size, &largest);
+    snprintf(buf, size, "%s, patches %s, stacks %d/%dK", task_state, patch_note, largest / 1024, free_size / 1024);
 }
 
 /* The patched words as the CPU sees them now */
 void crm_trace_words(char *buf, int size)
 {
-    int len = snprintf(buf, size, "run=%d patches: %s;", boot_run, patch_note);
+    int free_size, largest;
+    stack_pool_info(&free_size, &largest);
+    int len = snprintf(buf, size, "run=%d stack pool: %d free, largest %d; patches: %s;",
+                       boot_run, free_size, largest, patch_note);
     for (int i = 0; i < COUNT(run_patches) && len < size; i++)
         len += snprintf(buf + len, size - len, " %X=%08X", run_patches[i].addr, RD32(run_patches[i].addr));
 }
@@ -941,10 +967,10 @@ void crm_trace_encoder_test(void)
     static int started;
     if (boot_run != CRM_RUN_ALONE || !lv || !task_alive || started)
     {
-        NotifyBox(4000, "Select Run: encoder alone, restart, LiveView");
+        NotifyBox(4000, started ? "R5 already ran: restart first" : "Select Run R5, restart, LiveView");
         return;
     }
+    if (!task_create_own_stack("crm_enc", 0x1a, 0x4000, encoder_test_task, 0, &test_stack)) return;
     started = 1;
     NotifyBox(2000, "Close the menu and wait");
-    task_create("crm_enc", 0x1a, 0x2000, encoder_test_task, 0);
 }

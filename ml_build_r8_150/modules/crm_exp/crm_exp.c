@@ -4816,6 +4816,10 @@ static void crm_menu_full(void *priv, int delta) {
   int rc;
   (void)priv;
   (void)delta;
+  if (crm_trace_boot_run() == CRM_RUN_ALONE) {
+    NotifyBox(4000, "Not for R5: press R5: start encoder test");
+    return;
+  }
   rc = crm_do_full_setup();
   if (rc == -2)
     NotifyBox(4000, "CRM BLOCKED: %s", crm_last_safety_msg);
@@ -5724,6 +5728,10 @@ static MENU_UPDATE_FUNC(crm_run_update) {
 static void crm_menu_encoder_test(void *priv, int delta) {
   (void)priv;
   (void)delta;
+  static char line[128] = "== R5 pressed: ";
+  crm_trace_status(line + 15, sizeof(line) - 20);
+  strcat(line, " ==\n");
+  crm_log_line(line);
   crm_trace_encoder_test();
 }
 
