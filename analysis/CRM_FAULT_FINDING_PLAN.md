@@ -41,7 +41,12 @@ So the claims "`StartRawEncode` never sends" and "the recorder is stuck" are bot
   drops the last values.
 - **Timeline.** Every 10 ms, into RAM: recorder state, its queue length, all slot states, encoder job count `[edw+0x2FE30]`, `[algs+0x220]`,
   `[algs+0x2B8]`, card-full flag `[inst+0x2748]`, first frame `[inst+0x2368]`. This covers the drops that write no log.
-- The screen stays unchanged until the end, then shows `CRM LOG SAVED`. **Do not pull the battery before that.**
+- **Live screen.** In earlier runs the camera froze after REC, and a photo of the LCD was all that was left. So the logger draws at least
+  every 50 ms, and at once when a checkpoint is reached for the first time: elapsed time, recorder state, queue, slots, encoder jobs, the
+  assert, one cell per checkpoint (`C8 3@412` = 3 hits, last one 412 ms after REC), the last 10 checkpoint or error messages and the last 6
+  other messages, with their values. A frozen screen therefore shows the failure point to within about 50 ms.
+- **Reading a freeze.** `t` stands still: the logger itself stopped, so the CPU or the bus hangs. `t` reaches 3500 and `SAVING...` stays: only
+  the card is blocked. `CRM LOG SAVED`: the files are on the card as well.
 
 ## 3. Checkpoints
 
@@ -114,7 +119,7 @@ About 15 minutes for R0, R1 and R5; about 5 more for each further run. Only `crm
 3. **R1-R4:** Movie > CRM RAW: the status must show `md=*/3` and not `STALE`. Press `Start CRM Setup`, close the menu with the Trash button.
    **R0:** skip this step.
 4. Press REC once and touch nothing until `CRM LOG SAVED` appears (about 10 s). Take a photo of the screen. R0: then stop the recording.
-   If nothing has appeared after 30 s, take a photo and pull the battery.
+   If the screen stands still for 30 s, **take a photo first**, then pull the battery. The photo is the result of the run.
 5. **R5:** no Setup and no REC. Press `R5: start encoder test`, close the menu, wait for `CRM LOG SAVED`, take a photo.
 6. Each run writes `ML/LOGS/CRMR<run>_<nn>.TXT` (checkpoints, patched words, assert, timeline) and `.BIN` (raw log entries for
    `crm_ring_decode.py`). R0 and R1 both carry run number 1 and differ in `<nn>`. Copy them to `analysis/runs/run_*` with the photo.
@@ -123,15 +128,16 @@ About 15 minutes for R0, R1 and R5; about 5 more for each further run. Only `crm
 
 Source: `modules/crm_exp` (`crm_trace.c` is new) on branch `claude/crm-trace` of qemu-canon-r8. Files: project-files `crm/build_trace/`.
 
-- The logger copies the log rings every 10 ms from the start of the recording for 3.5 s, or until 0.3 s after an assert. It draws nothing and
-  writes nothing to the card in that time. The start is the recorder leaving state 0; only event 0 (REC) does that [V, table E1383718].
+- The logger copies the log rings every 10 ms from the start of the recording for 3.5 s, or until 0.3 s after an assert. It writes
+  nothing to the card in that time. The start is the recorder leaving state 0; only event 0 (REC) does that [V, table E1383718].
 - The old on-screen numbers and hang watch are off, except with Run = OFF.
 - P1-P4 are applied at start, and only if every address holds its stock word. The log repeats the words as the CPU reads them.
 - R5 loads P1 only and none of the recorder patches. It encodes one frame at 900 Mbps, one at 287, then 25 at 287, from the 12-bit LiveView
   buffer.
 
 Checked in QEMU with the core from the card (f583d941) [V]: all runs R1-R5 load without an assert; P1-P4 and the bisect 6 patches are all in
-place together; a self-test build ran the logger for 3.5 s and saved a log with 0 lost entries that the decoder reads. **Not** checked, because
+place together; a self-test build ran the logger for 3.5 s and saved a log with 0 lost entries that the decoder reads; the live screen was
+seen there. **Not** checked, because
 QEMU has no recorder or encoder: `Start CRM Setup`, REC, and the R5 encode.
 
 ## 7. When to stop
