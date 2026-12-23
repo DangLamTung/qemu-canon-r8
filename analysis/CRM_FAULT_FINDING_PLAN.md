@@ -151,9 +151,20 @@ still open. Both tasks now take their stack from the ML heap and only show a mes
 
 Canon runs all but a few tasks on CPU 0 [V, task table in QEMU]. The logger now samples and draws on CPU 1 and files are written from CPU 0.
 The camera's CPU 1 runs ML tasks [V]: ML's boot task `cpu1_ready` is pinned to CPU 1; in QEMU, which has no CPU 1, it stays ready
-forever (59 of 59 samples), while on the camera it is not among the ready tasks (R5 log), so it has run and ended. Sleeping, waking and
-drawing on CPU 1 are not proven yet [U]. The logger therefore reads the core number, needs 20 finished naps of 10 ms and draws `READY` itself;
+forever (59 of 59 samples), while on the camera it is not among the ready tasks (R5 log), so it has run and ended. Sleeping and waking there
+work too [V, next run]; drawing is not proven yet [U]. The logger therefore reads the core number, needs 20 finished naps of 10 ms and draws `READY` itself;
 if one of these fails, the screen says `NO CPU1, DO NOT REC`. The menu status shows `CPU1` or `CPU0`.
+
+**Third R5, 2026-12-24 00:05** (`analysis/runs/run_20261224_crm_r5_err70/`), module 192f7734.
+
+- The logger ran on CPU 1 and passed its check of 20 naps: `CRM.LOG` says `ready, CPU1` [V]. Whether it drew is not known [U].
+- Two starts, two asserts [V]: `ImgScheStateShootNormal.c` 1350 (CRASH08), reached through Canon's `PathErrorCBR` (E0C68214), and
+  `SensorDriverCommon.c` 862 (CRASH09), Canon's `HEAD ERROR >>> BUFFER FULL ERROR`. Both report a broken sensor data path. 1350 also ended
+  earlier CRM recordings (`CRM_STATUS_AND_PLAN.md` 17.13).
+- No R5 log was saved and both `CRDM` files are cut off, so it is not known which step caused the asserts, nor whether the encoder was called
+  [U]. Suspects [I]: starting the CRM encoder while LiveView runs, or switching the RAW stream on or to 12 bit.
+- R5 now has 1.5 s between its steps and writes the name of each step to `CRM.LOG` before running it. The last `R5 ... ms:` line names the
+  step that stopped the camera. Steps: RAW stream on, 12 bit, logger on, PrepareEncode, one frame 900 Mbps, one frame 287 Mbps, 25 frames, end.
 
 If `READY` stays on the screen in the next R1, repeat with Run = OFF, Gemini's old screen without the new logger and its thresholds.
 
@@ -182,7 +193,7 @@ Source: `modules/crm_exp` (`crm_trace.c` is new) on branch `claude/crm-trace` of
 - R5 loads P1 only and none of the recorder patches. It encodes one frame at 900 Mbps, one at 287, then 25 at 287, from the 12-bit LiveView
   buffer.
 
-Current module: `crm_exp.mo` md5 192f7734. Checked in QEMU with the core that is on the card (656945da) [V]: runs 1 and 5 load without an
+Current module: `crm_exp.mo` md5 90e60e66. Checked in QEMU with the core that is on the card (656945da) [V]: runs 1 and 5 load without an
 assert; a self-test build ran the logger for 3.5 s, drew its screen and saved a log with 0 lost entries; the R5 task started, got
 the RAW geometry and saved its log. QEMU does not run CPU 1, so there the logger used its fallback on CPU 0; CPU 1 is first tested on the camera. Runs R1-R5
 and the patches P1-P4 together with bisect 6 were checked with the previous module; the patch code has not changed since. **Not** checked, because
