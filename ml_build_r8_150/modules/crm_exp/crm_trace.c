@@ -781,20 +781,41 @@ static int trace(const char *trigger)
  * On CPU 0 one drawing at priority 0x0A made the next sensor frame late, which ended in the assert
  * SensorDriverState.c 2858 (R5, 2026-12-23). File access and menus stay on CPU 0. */
 static volatile int logger_cpu = 1;
-static volatile int logger_beat;            /* counts the passes of the logger */
+static volatile int logger_beat;            /* naps of SAMPLE_MS finished by the logger */
+static volatile int logger_core = -1;       /* the CPU it really runs on, read from the CPU itself */
+static volatile int ready_request;          /* the logger draws READY, so READY proves that it can draw */
 static volatile const char *save_trigger;   /* set by the logger, cleared after saving */
 static int save_ms;
 
+static int current_core(void)
+{
+    uint32_t mpidr;
+    asm volatile ("mrc p15, 0, %0, c0, c0, 5" : "=r" (mpidr));
+    return mpidr & 3;
+}
+
+static void draw_ready_line(const char *format)
+{
+    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK), 28, 340, format, boot_run);
+    refresh_yuv_from_rgb();
+}
+
 static void logger_task(void *cpu)
 {
+    if (logger_cpu == (int) cpu) logger_core = current_core();
     while (!task_stop && logger_cpu == (int) cpu)
     {
         for (int i = 0; i < 2; i++) idle_state[i] = state_of(recorder(i), 0x0C);
         while (!task_stop && !manual_trigger && (boot_run == CRM_RUN_ALONE || !rec_started()))
         {
-            logger_beat++;
             msleep(SAMPLE_MS);
             if (logger_cpu != (int) cpu) return;
+            logger_beat++;
+            if (ready_request)
+            {
+                draw_ready_line("RUN%d READY, PRESS REC ");
+                ready_request = 0;
+            }
         }
         if (task_stop) break;
 
@@ -826,9 +847,10 @@ static int start_logger(int cpu)
     if (id == -1) return 0;
     start_task_internal(id);
 
+    /* 20 finished naps: the task runs there and the timer wakes it there */
     int beat = logger_beat;
-    for (int i = 0; i < 20 && logger_beat == beat; i++) msleep(50);
-    return logger_beat != beat;
+    for (int i = 0; i < 20 && logger_beat - beat < 20; i++) msleep(50);
+    return logger_beat - beat >= 20 && logger_core == cpu;
 }
 
 static void trace_task(void)
@@ -868,9 +890,13 @@ static void trace_task(void)
                 /* drawn once: still there if the camera stops before the first drawing */
                 menu = 0;
                 msleep(500);
-                bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK), 28, 340,
-                           logger_cpu ? "RUN%d READY, PRESS REC " : "RUN%d: NO CPU1, DO NOT REC ", boot_run);
-                refresh_yuv_from_rgb();
+                ready_request = logger_core == 1;
+                for (int i = 0; i < 20 && ready_request; i++) msleep(50);
+                if (ready_request || logger_core != 1)
+                {
+                    ready_request = 0;
+                    draw_ready_line("RUN%d: NO CPU1, DO NOT REC ");
+                }
             }
         }
     }
@@ -923,7 +949,7 @@ void crm_trace_status(char *buf, int size)
 {
     int free_size, largest;
     stack_pool_info(&free_size, &largest);
-    snprintf(buf, size, "%s, CPU%d, patches %s, stacks %d/%dK", task_state, logger_cpu, patch_note, largest / 1024, free_size / 1024);
+    snprintf(buf, size, "%s, CPU%d, patches %s, stacks %d/%dK", task_state, logger_core, patch_note, largest / 1024, free_size / 1024);
 }
 
 /* The patched words as the CPU sees them now */
@@ -932,7 +958,7 @@ void crm_trace_words(char *buf, int size)
     int free_size, largest;
     stack_pool_info(&free_size, &largest);
     int len = snprintf(buf, size, "run=%d logger on CPU%d, stack pool: %d free, largest %d; patches: %s;",
-                       boot_run, logger_cpu, free_size, largest, patch_note);
+                       boot_run, logger_core, free_size, largest, patch_note);
     for (int i = 0; i < COUNT(run_patches) && len < size; i++)
         len += snprintf(buf + len, size - len, " %X=%08X", run_patches[i].addr, RD32(run_patches[i].addr));
 }
