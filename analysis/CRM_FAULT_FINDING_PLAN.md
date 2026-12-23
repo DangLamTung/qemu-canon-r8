@@ -2,7 +2,8 @@
 
 Date: 2026-12-23. ROM: `gang100.bin`, base 0xE0000000. Replaces experiment E1 of `CRM_FINISH_PLAN.md`; its patches P1-P4 are used here.
 Tags: **[V]** read in ROM, in a camera log or in source, or by running Canon's own ROM code in an emulator. **[I]** inferred. **[U]** unknown.
-State: R0 passed. R1 stopped too early to answer its question, see section 5; the corrected logger is built but not yet run on the camera. R5 has not been run.
+State: R0 passed. R1 stopped too early to answer its question, and the first R5 session asserted before the test started, see section 5. The corrected
+logger is built but not yet run on the camera.
 
 ## 1. What the work so far shows
 
@@ -45,7 +46,7 @@ So the claims "`StartRawEncode` never sends" and "the recorder is stuck" are bot
   2000 ms and when an assert appears, never before 300 ms. One drawing took 20-40 ms on the camera [V, R0], and drawing often during a CRM
   recording froze the camera in run 54 (`CRM_STATUS_AND_PLAN.md`). The screen shows elapsed time, recorder state, queue, slots, encoder jobs,
   the assert, one cell per checkpoint (`C8 3@412` = 3 hits, last one 412 ms after REC), the recorder's last events (`4/10@295` = event 10 in
-  state 4 at 295 ms), the last 8 checkpoint or error messages and the last 4 other messages, with their values.
+  state 4 at 295 ms), the busiest tasks, the last 8 checkpoint or error messages and the last 3 other messages, with their values.
 - **Reading a freeze.** `RUN1 READY, PRESS REC` stays: the logger stopped before its 300 ms drawing. `t` stands at 300, 600 or 1000: it stopped
   before the next drawing. `SAVING...` stays: only the card is blocked. `CRM LOG SAVED`: the files are on the card as well.
   A stopped logger does not say by itself whether the CPU hangs or a task of higher priority keeps it from running.
@@ -123,12 +124,21 @@ Logger that redrew the screen every 50 ms. Photos and logs: `analysis/runs/run_2
 
 R1 stopped more than 200 ms earlier than bisect 6, which still drew its screen at 312 ms with 6 full slots [V]. Suspects, none proven:
 
-1. The logger's own drawing starved Canon's tasks, as in run 54 [I]. The corrected logger tests this.
-2. The logger was starved, and the camera itself stopped later [U].
+1. The logger's task was kept from running [I, strongest]. It had priority 0x15. In run 44 a task of priority 0x1E stood still from about REC
+   on, and the build of bisect 6 (commit bebcd71) drew its screen at 312 ms with priority 0x0A. The camera itself may then have stopped later.
+2. The logger's own drawing every 50 ms starved Canon's tasks, as in run 54 [I].
 3. The lower log thresholds, or the newer ML core on the card (656945da) [U].
 
-Next: R1 again with the corrected logger. If `READY` stays on the screen, repeat with Run = OFF, which is Gemini's old screen without the new
-logger and its thresholds. If that one draws at about 300 ms, the logger is at fault; if it does not, look at the core or the camera setup.
+The logger now runs at 0x0A, stays silent until 300 ms, and counts every 10 ms which tasks are ready to run. A task that keeps a core busy
+appears there by name with a count near the number of samples. `gap 45@120` means the logger itself was kept waiting for 45 ms at 120 ms.
+
+**R5 session, 21:42** (`analysis/runs/run_20261223_crm_r5_crash/`). Assert `KerTask.c` 209 in `GuiMainTask` 12.4 s after the start: Canon's
+`task_create` got no task [V]. The ML menu had been opened 3.7 s before and not again [V, CRDM02], so the likely moment is the press on
+`R5: start encoder test` [I]. `create_task_internal` fails there without a free task entry or without stack memory [V, E011A4CC]; the kernel
+stack pool is the likely one [I]. The three asserts `SensorDriverState.c` 2858 follow in the same session. The encoder was not reached, so R5 is
+still open. Both tasks now take their stack from the ML heap and only show a message on failure; the log holds the free size of the pool.
+
+If `READY` stays on the screen in the next R1, repeat with Run = OFF, Gemini's old screen without the new logger and its thresholds.
 
 ## 6. On the camera
 
@@ -155,8 +165,9 @@ Source: `modules/crm_exp` (`crm_trace.c` is new) on branch `claude/crm-trace` of
 - R5 loads P1 only and none of the recorder patches. It encodes one frame at 900 Mbps, one at 287, then 25 at 287, from the 12-bit LiveView
   buffer.
 
-Current module: `crm_exp.mo` md5 526a620f. Checked in QEMU [V]: runs 1 and 4 load without an assert with the core that is on the card now
-(656945da), run 5 with f583d941; a self-test build ran the logger for 3.5 s, drew its screen and saved a log with 0 lost entries. Runs R1-R5
+Current module: `crm_exp.mo` md5 4463eb97. Checked in QEMU with the core that is on the card (656945da) [V]: runs 1 and 4 load without an
+assert; a self-test build ran the logger for 3.5 s, drew its screen and saved a log with 0 lost entries; the R5 task started, found no RAW
+image there and saved its log. Runs R1-R5
 and the patches P1-P4 together with bisect 6 were checked with the previous module; the patch code has not changed since. **Not** checked, because
 QEMU has no recorder or encoder: `Start CRM Setup`, REC, and the R5 encode.
 
