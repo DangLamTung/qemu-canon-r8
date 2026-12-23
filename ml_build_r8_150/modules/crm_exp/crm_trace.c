@@ -6,9 +6,11 @@
  * involved and copies the raw 80-byte entries, which also hold the argument values
  * (0xE011FEB4). Decode them with analysis/rom_emulation/crm_ring_decode.py.
  *
- * The camera can freeze for good right after REC. Then the LCD is the only output that is left,
- * so the state, the checkpoints and the last messages are drawn during the trace. Nothing is
- * written to the card until the trace is over.
+ * The camera can freeze for good after REC. Then the LCD is the only output that is left, so the
+ * result is drawn at a few fixed times during the trace. One drawing takes 10-20 ms of CPU time:
+ * drawing all the time during a CRM recording starves Canon's tasks (run 54, and the R1 run of
+ * 2026-12-23 stopped at 93 ms), so nothing is drawn before 300 ms. Nothing is written to the card
+ * until the trace is over.
  */
 
 #include <dryos.h>
@@ -409,11 +411,18 @@ static void decode_entry(const uint8_t *entry, char *out, int size)
 /* ---- live screen --------------------------------------------------------- */
 
 #define COLS        74
-#define KEY_ROWS    10          /* last checkpoint and error messages */
-#define TAIL_ROWS   6           /* last messages of any kind */
-#define DRAW_MS     50
+#define EVENT_ROWS  4           /* recorder events: state/event@ms */
+#define EVENT_CELL  10
+#define EVENTS      (EVENT_ROWS * (COLS / EVENT_CELL))
+#define KEY_ROWS    8           /* last checkpoint and error messages */
+#define TAIL_ROWS   4           /* last messages of any kind */
+#define TEST_DRAW_MS 50         /* R5 only */
+
+static const uint16_t draw_times[] = { 300, 600, 1000, 2000 };
 
 static char key_rows[KEY_ROWS][COLS + 1], tail_rows[TAIL_ROWS][COLS + 1];
+static struct { uint8_t state, event; uint16_t ms; } events[EVENTS];
+static int event_count;
 static int digested;            /* entries that were already looked at */
 static uint32_t start_us;
 
@@ -429,14 +438,12 @@ static void reset_screen(void)
     memset(key_rows, 0, sizeof(key_rows));
     memset(tail_rows, 0, sizeof(tail_rows));
     digested = 0;
+    event_count = 0;
     start_us = 0;
 }
 
-/* Returns 1 if a checkpoint was reached for the first time */
-static int digest_entries(void)
+static void digest_entries(void)
 {
-    int news = 0;
-
     for (; digested < entry_count; digested++)
     {
         const uint8_t *entry = entries + digested * ENTRY_SIZE;
@@ -449,8 +456,17 @@ static int digest_entries(void)
 
         if (k >= 0)
         {
-            if (!checkpoint_hits[k]++) news = 1;
+            checkpoint_hits[k]++;
             checkpoint_ms[k] = ms;
+        }
+
+        if (strncmp(text, "mvrEventDispatch", 16) == 0)
+        {
+            int i = event_count++ % EVENTS;
+            events[i].state = entry[ENTRY_SIZE - 4];    /* the first two arguments */
+            events[i].event = entry[ENTRY_SIZE - 8];
+            events[i].ms = MAX(ms, 0);
+            continue;
         }
 
         char line[COLS + 1];
@@ -459,7 +475,6 @@ static int digest_entries(void)
         if (k >= 0 || level >= 6) push_row(key_rows, KEY_ROWS, line);
         else if (cls == 33 || cls == 34 || cls == 63 || cls == 156) push_row(tail_rows, TAIL_ROWS, line);
     }
-    return news;
 }
 
 static const char *assert_text(void)
@@ -508,7 +523,7 @@ static void draw_screen(const char *title, int ms)
                    s->algs, s->algs_hold, s->algs_full, s->algs_memory, s->card_full, entries_lost);
     draw_row(row++, COLOR_WHITE, line, MIN(len, COLS));
     draw_text(row, 2, COLOR_RED, assert_text()[0] ? assert_text() : "no assert");
-    row += 2;
+    row += assert_text()[0] ? 2 : 1;
 
     /* one cell per checkpoint: hits and time of the last one */
     memset(line, ' ', sizeof(line));
@@ -536,6 +551,18 @@ static void draw_screen(const char *title, int ms)
         }
     }
     if (cell) draw_row(row++, COLOR_CYAN, line, COLS);
+
+    for (int y = 0, i = MAX(event_count - EVENTS, 0); y < EVENT_ROWS; y++)
+    {
+        memset(line, ' ', sizeof(line));
+        for (int x = 0; x < COLS / EVENT_CELL && i < event_count; x++, i++)
+        {
+            char text[16];
+            len = snprintf(text, sizeof(text), "%d/%d@%d", events[i % EVENTS].state, events[i % EVENTS].event, events[i % EVENTS].ms);
+            memcpy(line + x * EVENT_CELL, text, MIN(len, EVENT_CELL));
+        }
+        draw_row(row++, COLOR_GREEN1, line, COLS);
+    }
 
     if (test_report_len) draw_text(row, KEY_ROWS, COLOR_YELLOW, test_report);
     else for (int i = 0; i < KEY_ROWS; i++) draw_row(row + i, COLOR_YELLOW, key_rows[i], strlen(key_rows[i]));
@@ -649,7 +676,7 @@ static void trace(const char *trigger)
     int t0 = get_ms_clock(), ms = 0, assert_ms = -1;
     int old_assert = assert_text()[0] != 0;     /* from before the recording */
 
-    int draw_ms = -DRAW_MS;
+    int next_draw = 0, draw_ms = -TEST_DRAW_MS;
 
     entry_count = entries_lost = sample_count = 0;
     reset_screen();
@@ -660,12 +687,19 @@ static void trace(const char *trigger)
         take_sample(ms);
         poll_rings(0, 0);
         if (!start_us && entry_count) memcpy(&start_us, entries + (entry_count - 1) * ENTRY_SIZE + 4, 4);
-        if (digest_entries() || ms >= draw_ms + DRAW_MS)
+        int new_assert = assert_ms < 0 && !old_assert && assert_text()[0];
+        if (new_assert) assert_ms = ms;
+
+        int due = boot_run == CRM_RUN_ALONE ? ms >= draw_ms + TEST_DRAW_MS
+                                             : next_draw < COUNT(draw_times) && ms >= draw_times[next_draw];
+        if (due || new_assert)
         {
+            poll_rings(0, 0);       /* the newest entries as well */
+            digest_entries();
             draw_screen("TRACING...            ", ms);
             draw_ms = ms;
+            while (next_draw < COUNT(draw_times) && ms >= draw_times[next_draw]) next_draw++;
         }
-        if (assert_ms < 0 && !old_assert && assert_text()[0]) assert_ms = ms;
         if (assert_ms >= 0 && ms >= assert_ms + AFTER_ASSERT_MS) break;
         if ((manual_trigger && manual_done) || (boot_run != CRM_RUN_ALONE && ms >= TRACE_MS)) break;
         msleep(SAMPLE_MS);
@@ -697,8 +731,19 @@ static void trace_task(void)
         {
             for (int i = 0; i < 2; i++) idle_state[i] = state_of(recorder(i), 0x0C);
             task_state = "ready";
+            int menu = 0;
             while (!task_stop && !manual_trigger && (boot_run == CRM_RUN_ALONE || !rec_started()))
+            {
                 msleep(SAMPLE_MS);
+                if (gui_menu_shown()) menu = 1;
+                else if (menu)      /* drawn once: still there if the camera stops before 300 ms */
+                {
+                    menu = 0;
+                    msleep(500);
+                    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK), 28, 340, "RUN%d READY, PRESS REC ", boot_run);
+                    refresh_yuv_from_rgb();
+                }
+            }
             if (task_stop) break;
 
             task_state = "tracing";
@@ -808,7 +853,7 @@ static int encode_frame(uint64_t src, int w, int h, int mbps, int report)
     if (report)
     {
         add_report("%d Mbps: StartEncode called\n", mbps);
-        msleep(2 * DRAW_MS);        /* on the screen before a possible freeze */
+        msleep(2 * TEST_DRAW_MS);        /* on the screen before a possible freeze */
     }
     encode_handle = 0;
     int t0 = get_ms_clock();
@@ -870,7 +915,7 @@ static void encoder_test_task(void)
     else
     {
         add_report("PrepareEncode called\n");
-        msleep(2 * DRAW_MS);
+        msleep(2 * TEST_DRAW_MS);
         ((void (*)(void *, void *)) ALGS_REGIST)(usage_cb, 0);
         ((void (*)(uint32_t)) ALGS_PREPARE)(CODEC_CRM);
         if (encode_frame(src, w, h, 900, 1) >= 0 && encode_frame(src, w, h, 287, 1) >= 0)
