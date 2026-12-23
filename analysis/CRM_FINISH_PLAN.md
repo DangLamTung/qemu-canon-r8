@@ -69,29 +69,8 @@ Canon has a hidden command for the same purpose, `mrunagsrec` (5472x2886, 12-bit
 rate is 0, which asserts on line 0x47D [V], and it reads fixed memory instead of a real picture.
 
 ### E1. Where the frames stop (measurement only, no patch)
-Question: B1. MVR is a state machine and it drops events silently in some states [V] (table E1383718):
-
-| Event | Accepted in states | Otherwise |
-|---|---|---|
-| 3 first exposure (opens the file) | 1, 2, 4 | |
-| 4 encode this slot | 2, 4, 8 | Slot released. State 1 logs `mvrIgnoreWithEncode Input` |
-| 10 start the encoder | 4, 5, 8, 10 | **Dropped without any log** |
-| 1 stop (what "bayer full" sends) | 1->6, 2->6, 4->5, 8->5 | |
-
-Build: `crm_exp` with counters on events 1, 3, 4, 10 together with the state at that moment, samples at 0.3, 0.5, 1.0 and 1.5 s, and
-these lines from the Canon log. Fix the known errors in `crm_exp.c` first: probes SR/SE/CV never installed, MVR manager pointer
-is `*(0x82FC)`, and the `al=` counter misses `StartQEncode` and `EncStart`.
-
-| Last thing seen | Cause | Fix for E2 |
-|---|---|---|
-| No event 4 | LiveView never hands the slot over (`StartRawEncode`, E0A9E706) | Its gates: start frame `[ctrl+0x10]`, started flag `[ctrl+0x18]` |
-| `SkipStartEncode` | Frame number is below the first-exposure frame `[inst+0x2368]` | Correct the start frame number |
-| Event 4 in state 1 | Slots arrive before first exposure | Send event 3 first |
-| Event 4 in state 6 | "Bayer full" stopped the recorder first (B5) | P4 now |
-| `ForceStop(CreateCvram)` | Canon believes the card is full (`[inst+0x2748]`) | Card/space check |
-| Event 10 dropped | State changed between events 4 and 10 | P4, then the order of events |
-| Event 10 runs, no `StartQEncode` | Encoder manager holds the job: `[algs+0x220]` or `[algs+0x2B8]` | Find who set it |
-| `StartQEncode`, then assert 890 | B1 is not a real obstacle, we are at B2 | E2 |
+Question: B1. The design is in `CRM_FAULT_FINDING_PLAN.md`: why the old logs could not show the failure, the new logger, 14 checkpoints from
+the slot to the card, and runs R0-R5 from one build. E0 is R5 there, E1 is R0 and R1, E2 is R2, E3 is R3 and R4.
 
 ### E2. Join both halves
 - Build: E1 plus P1, P2, P3 and the fix E1 names.
