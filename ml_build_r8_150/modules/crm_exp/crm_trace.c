@@ -270,9 +270,68 @@ struct sample
 static struct sample *samples;
 static int sample_count;
 
+/* Tasks that are ready to run, or running on the other core, at each sample. A task that keeps a
+ * core busy shows up here in nearly every sample. */
+#define TASK_TABLE      0x4448
+#define TASK_COUNT      0x4488
+#define TASK_SIZE       92
+#define MAX_TASKS       256
+#define LOWEST_PRIO     32          /* 33 = idle, 32 = power management */
+
+static uint16_t ready_hits[MAX_TASKS];
+static int longest_gap, longest_gap_ms;     /* time without a sample: the logger did not run */
+
+static uint32_t task_ready(int i)
+{
+    uint32_t task = RD32(TASK_TABLE) + i * TASK_SIZE;
+    return ram_ok(task) && RD8(task + 0x49) == 0 && RD32(task + 8) < LOWEST_PRIO ? task : 0;
+}
+
+static void sample_tasks(int ms)
+{
+    int gap = sample_count ? ms - samples[sample_count - 1].ms : 0;
+    if (gap > longest_gap)
+    {
+        longest_gap = gap;
+        longest_gap_ms = ms;
+    }
+    int count = MIN(RD32(TASK_COUNT), MAX_TASKS);
+    uint32_t self = (uint32_t) current_task;
+    for (int i = 0; i < count; i++)
+    {
+        uint32_t task = task_ready(i);
+        if (task && task != self) ready_hits[i]++;
+    }
+}
+
+/* "name/priority hits", the busiest first */
+static int format_ready_tasks(char *buf, int size, int max)
+{
+    int len = snprintf(buf, size, "gap %d@%d ready of %d:", longest_gap, longest_gap_ms, sample_count);
+    int below = 0x10000, index = -1;
+    for (int k = 0; k < max && len < size - 1; k++)
+    {
+        int best = -1;
+        for (int i = 0; i < MAX_TASKS; i++)     /* next in the order hits down, index up */
+        {
+            if (!ready_hits[i] || ready_hits[i] > below || (ready_hits[i] == below && i <= index)) continue;
+            if (best < 0 || ready_hits[i] > ready_hits[best]) best = i;
+        }
+        if (best < 0) break;
+        below = ready_hits[best];
+        index = best;
+        uint32_t task = RD32(TASK_TABLE) + best * TASK_SIZE;
+        uint32_t name = RD32(task + 0x24);
+        int ok = name >= 0xE0000000 || (name >= 0x1000 && name < 0x40000000);
+        len += snprintf(buf + len, size - len, " %s/%d %d", ok ? (const char *) name : "?", RD32(task + 8), below);
+    }
+    return MIN(len, size - 1);
+}
+
 static void take_sample(int ms)
 {
     if (sample_count >= SAMPLES) return;
+    sample_tasks(ms);
     struct sample *s = &samples[sample_count++];
     memset(s, 0, sizeof(*s));
 
@@ -415,8 +474,8 @@ static void decode_entry(const uint8_t *entry, char *out, int size)
 #define EVENT_CELL  10
 #define EVENTS      (EVENT_ROWS * (COLS / EVENT_CELL))
 #define KEY_ROWS    8           /* last checkpoint and error messages */
-#define TAIL_ROWS   4           /* last messages of any kind */
-#define TEST_DRAW_MS 50         /* R5 only */
+#define TAIL_ROWS   3           /* last messages of any kind */
+#define TEST_DRAW_MS 250        /* R5 only */
 
 static const uint16_t draw_times[] = { 300, 600, 1000, 2000 };
 
@@ -437,6 +496,8 @@ static void reset_screen(void)
     memset(checkpoint_hits, 0, sizeof(checkpoint_hits));
     memset(key_rows, 0, sizeof(key_rows));
     memset(tail_rows, 0, sizeof(tail_rows));
+    memset(ready_hits, 0, sizeof(ready_hits));
+    longest_gap = 0;
     digested = 0;
     event_count = 0;
     start_us = 0;
@@ -525,6 +586,10 @@ static void draw_screen(const char *title, int ms)
     draw_text(row, 2, COLOR_RED, assert_text()[0] ? assert_text() : "no assert");
     row += assert_text()[0] ? 2 : 1;
 
+    len = format_ready_tasks(line, sizeof(line), 6);
+    draw_text(row, 2, COLOR_WHITE, line);
+    row += 2;
+
     /* one cell per checkpoint: hits and time of the last one */
     memset(line, ' ', sizeof(line));
     int cell = 0;
@@ -588,6 +653,9 @@ static void write_text(FILE *f, const char *trigger, int stopped_ms)
                    trigger, stopped_ms, entry_count, entries_lost, sample_count);
     FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
     FIO_WriteFile(f, assert_text(), strlen(assert_text()));
+    FIO_WriteFile(f, "\n", 1);
+    len = format_ready_tasks(line, sizeof(line), 12);
+    FIO_WriteFile(f, line, len);
     FIO_WriteFile(f, "\n\n", 2);
     FIO_WriteFile(f, test_report, test_report_len);
 
@@ -651,6 +719,10 @@ static void save(const char *trigger, int stopped_ms)
 
 /* ---- logger task --------------------------------------------------------- */
 
+/* With a lower priority something keeps this task from running soon after REC: a task of priority
+ * 0x1E stood still in run 44, and one of 0x15 at 93 ms in R1. Bisect 6 drew its screen at 312 ms
+ * with 0x0A. So keep the work per pass small. */
+#define TRACE_PRIO      0x0A
 #define TRACE_MS        3500
 #define AFTER_ASSERT_MS 300
 
@@ -687,6 +759,7 @@ static void trace(const char *trigger)
         take_sample(ms);
         poll_rings(0, 0);
         if (!start_us && entry_count) memcpy(&start_us, entries + (entry_count - 1) * ENTRY_SIZE + 4, 4);
+        digest_entries();           /* a few each time keeps the drawing short */
         int new_assert = assert_ms < 0 && !old_assert && assert_text()[0];
         if (new_assert) assert_ms = ms;
 
@@ -789,7 +862,7 @@ void crm_trace_tick(void)
     if (boot_run == CRM_RUN_OFF || task_alive || task_stop) return;
     if (++seconds < 3) return;          /* let LiveView start first */
     task_alive = 1;
-    if (!task_create_own_stack("crm_trace", 0x15, 0x2000, trace_task, 0, &trace_stack))
+    if (!task_create_own_stack("crm_trace", TRACE_PRIO, 0x2000, trace_task, 0, &trace_stack))
     {
         task_alive = 0;
         task_state = "NO TASK";
@@ -957,7 +1030,7 @@ static void encoder_test_task(void)
                        frames, TEST_FRAMES, sum / MAX(frames, 1), max);
         }
     }
-    msleep(300);
+    msleep(2 * TEST_DRAW_MS);
     manual_done = 1;
     /* The encoder stays in movie mode: the camera needs a restart before the next run. */
 }
