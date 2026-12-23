@@ -36,10 +36,10 @@ So the claims "`StartRawEncode` never sends" and "the recorder is stuck" are bot
 
 - **Thresholds, no ROM patch.** One byte per class at `[0x4D80] + 0x38 + class*3`. Set classes 33 (recorder, encoder manager), 34 (file writer),
   63 (AlgsMgr, encoder) and 156 (LiveView side) to 1, classes 47 and 149 to 3, the rest to 6. `ogate.c` already does the same on the camera.
-- **Raw ring dump.** Copy the whole ring (128 KB) to RAM at 0.6, 1.5 and 3.0 s, or at once on an assert. Write the copies to the card only
-  after the last one. Decode on the PC with `rom_emulation/crm_ring_decode.py`; its self-test agrees with Canon's packer on 5 messages. In long
-  messages the ROM itself drops the last values.
-- **Timeline.** Every 10 ms for 3 s, into RAM: recorder state, its queue length, 6 slot states, encoder job count `[edw+0x2FE30]`, `[algs+0x220]`,
+- **Raw ring copy.** Copy every new entry of the task and interrupt rings to RAM (up to 6144). Write them to the card only at the end.
+  Decode on the PC with `code/crm_ring_decode.py`; its self-test agrees with Canon's packer on 5 messages. In long messages the ROM itself
+  drops the last values.
+- **Timeline.** Every 10 ms, into RAM: recorder state, its queue length, all slot states, encoder job count `[edw+0x2FE30]`, `[algs+0x220]`,
   `[algs+0x2B8]`, card-full flag `[inst+0x2748]`, first frame `[inst+0x2368]`. This covers the drops that write no log.
 - The screen stays unchanged until the end, then shows `CRM LOG SAVED`. **Do not pull the battery before that.**
 
@@ -72,12 +72,14 @@ so either something stops between C6 and C10, or the battery came out first. R1 
 
 ## 4. Runs
 
-One build holds all runs. A menu item "CRM test" selects R0 to R5, is saved, and applies at the next start. A second build is needed only if
-R1 finds a cause that P1-P4 do not cover.
+One build holds all runs. The menu item Movie > CRM RAW > Run selects R0 to R5, is saved, and applies at the next start. The setup is Gemini's:
+module `crm_exp` with the bisect 6 settings (`outw=3728 outh=2100 rawpath=1 rawpro_unlock=1 rawpro_bisect=6 small_p20=1 quiet=2`), no other
+module enabled, result shown on the screen for a photo, one run folder per test. A second build is needed only if R1 finds a cause that P1-P4
+do not cover.
 
 | Run | Patches on top of bisect 6 | Question | When |
 |---|---|---|---|
-| **R0** | None, CRM off. Plain MP4 4K Crop 25p, 3 s | Does the logger work? | Always first |
+| **R0** | None; same menu setting as R1, but record MP4 **without** `Start CRM Setup`, 3 s | Does the logger work? | Always first |
 | **R1** | None | Where do the frames stop? | Always |
 | **R2** | P1 + P2 + P3 (memory, codec 16, 287 Mbps) | Does the encoder finish a frame in the recorder? | R1 reached C10 or later |
 | **R3** | P4 (12 smaller slots) | Is "bayer full" what kills it? | R1 stopped at C6 or C8 with the state changed by the stop order |
@@ -105,22 +107,32 @@ logger is wrong and R1 would prove nothing.
 
 ## 5. On the camera
 
-About 15 minutes for R0, R1 and R5; about 5 more for each further run.
+About 15 minutes for R0, R1 and R5; about 5 more for each further run. Only `crm_exp` is enabled on the card.
 
-1. Pull the battery for 10 s before **every** run. Movie mode, 4K Crop 25p.
-2. No photo and no MP4 before a CRM run. The Dec 21 run was lost to this.
-3. Choose the run in the menu, switch off, pull the battery again, switch on.
-4. R1-R4: run `Setup`, press REC once, and touch nothing until `CRM LOG SAVED` appears (about 10 s). If it has not appeared after 30 s,
-   take a photo of the screen and pull the battery.
-5. The logs have the run number in their names, so nothing is overwritten.
+1. Movie > CRM RAW > Run: choose the run. Switch off, pull the battery for 10 s, switch on **in Photo mode**.
+2. Switch to Movie, 4K Crop 25p. Wait 5 s. No photo and no MP4 before a CRM run: the Dec 21 run was lost to this.
+3. **R1-R4:** Movie > CRM RAW: the status must show `md=*/3` and not `STALE`. Press `Start CRM Setup`, close the menu with the Trash button.
+   **R0:** skip this step.
+4. Press REC once and touch nothing until `CRM LOG SAVED` appears (about 10 s). Take a photo of the screen. R0: then stop the recording.
+   If nothing has appeared after 30 s, take a photo and pull the battery.
+5. **R5:** no Setup and no REC. Press `R5: start encoder test`, close the menu, wait for `CRM LOG SAVED`, take a photo.
+6. Each run writes `ML/LOGS/CRMR<run>_<nn>.TXT` (checkpoints, patched words, assert, timeline) and `.BIN` (raw log entries for
+   `crm_ring_decode.py`). R0 and R1 both carry run number 1 and differ in `<nn>`. Copy them to `analysis/runs/run_*` with the photo.
 
-## 6. Build list
+## 6. The build
 
-- `crm_exp.c`: the new logger; menu item for R0-R5; P1-P4 as switches that check the stock word first; fix 0x15ACC to 0x82FC.
-- R5 uses the encoder call that already works for CRX (`craw_crx.c`, PR #20).
-- Remove from this build: the on-screen numbers during recording and the old 0.5 s and 1.5 s reports. They cost time while recording.
-- Before the camera: build, start it in QEMU, and check that every patch address holds its stock word. QEMU does not run the encoder, so this
-  shows only that the build loads.
+Source: `modules/crm_exp` (`crm_trace.c` is new) on branch `claude/crm-trace` of qemu-canon-r8. Files: project-files `crm/build_trace/`.
+
+- The logger copies the log rings every 10 ms from the start of the recording for 3.5 s, or until 0.3 s after an assert. It draws nothing and
+  writes nothing to the card in that time. The start is the recorder leaving state 0; only event 0 (REC) does that [V, table E1383718].
+- The old on-screen numbers and hang watch are off, except with Run = OFF.
+- P1-P4 are applied at start, and only if every address holds its stock word. The log repeats the words as the CPU reads them.
+- R5 loads P1 only and none of the recorder patches. It encodes one frame at 900 Mbps, one at 287, then 25 at 287, from the 12-bit LiveView
+  buffer.
+
+Checked in QEMU with the core from the card (f583d941) [V]: all runs R1-R5 load without an assert; P1-P4 and the bisect 6 patches are all in
+place together; a self-test build ran the logger for 3.5 s and saved a log with 0 lost entries that the decoder reads. **Not** checked, because
+QEMU has no recorder or encoder: `Start CRM Setup`, REC, and the R5 encode.
 
 ## 7. When to stop
 
