@@ -112,6 +112,34 @@ Key documents:
 
 ---
 
+## C-RAW / CRX / CRM research (Canon EOS R8 `1.5.0`)
+
+Static ROM work and camera tests on the three ways the R8 can store raw movie data. Every claim in these notes is tagged
+`[V]` verified, `[I]` inferred or `[U]` unknown. No video files are published here; the notes quote sizes read from the
+clips.
+
+| Format | What it is | State |
+|---|---|---|
+| Uncompressed 14-bit `.MLV` | no compression | records |
+| CRX lossless (14/12/10-bit, `.MLV`) | prediction + short codes, same numbers back out | records and decodes |
+| **CRM (lossy CRX, `.CRM`)** | wavelet + rounding, Canon "Cinema RAW Light" container | **records on the camera** (first clips 2026-12-24: 31 frames, and 118 s at about 32 MB/s); picture quality not yet judged |
+
+Start with [`analysis/RAW_CRX_CRM_COMPARISON.md`](analysis/RAW_CRX_CRM_COMPARISON.md): how each format works, measured
+sizes, whether the lossy bitrate can be set, and 4K without the crop. Lossy details are in
+[`analysis/CLAUDE_CRAW12_ROUND4.md`](analysis/CLAUDE_CRAW12_ROUND4.md) (profile 5, 12-bit and QP),
+[`analysis/CRM_FINAL_REVIEW_AND_PLAN.md`](analysis/CRM_FINAL_REVIEW_AND_PLAN.md) and
+[`analysis/CRM_FINISH_PLAN.md`](analysis/CRM_FINISH_PLAN.md). Other notes: `CRX_R8_RESULTS.md`, `R8_CRX_LOSSLESS_RE.md`,
+`CRX_6K_FEASIBILITY.md`, `CRX_TEST_GUIDE.md`, `RAW_4K_FULL_WIDTH.md`, `CRM_*` and `CLAUDE_CRX_*` in `analysis/`.
+
+### Viewing the clips: my MLV App fork
+
+**[github.com/DangLamTung/MLV-App](https://github.com/DangLamTung/MLV-App)** (fork of
+[ilia3101/MLV-App](https://github.com/ilia3101/MLV-App), branch `claude/crx-r8`) decodes the R8's CRX clips. The patches that
+also open `.CRM` files and add R8 colour data are in [`analysis/mlvapp_crm/`](analysis/mlvapp_crm/) and are not yet pushed to
+the fork. The built app opened two CRM clips without crashing; whether the picture is right is not yet checked.
+
+---
+
 ## The R8 body Web GUI
 
 `scripts/r8_gui.py` serves a zero-mouse-lock control surface for the emulated R8 at

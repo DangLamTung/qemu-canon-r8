@@ -1,0 +1,139 @@
+From e7f8297464398d17a11ebfed441f5846a6b633c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:43:52 +0000
+Subject: [PATCH 1/2] EOS R8: colour matrices, recorded auto WB gains, clip
+ date
+
+R8 clips used the 5D3 colour matrices. Auto WB now uses the recorded gains
+(as on the M6 II), also for AsShotNeutral in DNG, and clips that hold the
+full year and month 1-12 show the right date.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QYoSFNf8Q9sf6YFq1Xvoyj
+---
+ platform/qt/MainWindow.cpp |  4 ++--
+ src/dng/dng.c              |  7 +++++--
+ src/mlv/camid/camera_id.c  | 14 ++++++++++++++
+ src/mlv/macros.h           |  3 +++
+ src/mlv/video_mlv.c        | 10 ++++++++++
+ 5 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/platform/qt/MainWindow.cpp b/platform/qt/MainWindow.cpp
+index 657affc2b..c6a7885a6 100755
+--- a/platform/qt/MainWindow.cpp
++++ b/platform/qt/MainWindow.cpp
+@@ -10424,10 +10424,10 @@ void MainWindow::setWhiteBalanceFromMlv(ReceiptSettings *sliders)
+     switch( getMlvWbMode( m_pMlvObject ) )
+     {
+     case 0: //Auto - use default, unless the camera recorded its AWB result
+-        //Magic Lantern on the EOS M6 II records the gains auto WB applied
++        //Magic Lantern on the EOS M6 II and R8 records the gains auto WB applied
+         //(and their colour temperature); other cameras record the Kelvin
+         //setting and custom WB gains, unrelated to AWB
+-        if( getMlvCameraModel( m_pMlvObject ) == 0x80000811 )
++        if( isMlvAwbGainsCamera( getMlvCameraModel( m_pMlvObject ) ) )
+         {
+             int temp, tint;
+             if( getMlvWhiteBalanceFromGains( m_pMlvObject, &temp, &tint ) )
+diff --git a/src/dng/dng.c b/src/dng/dng.c
+index 87c2949f0..bf9f08d93 100644
+--- a/src/dng/dng.c
++++ b/src/dng/dng.c
+@@ -255,7 +255,10 @@ static void kelvin_green_to_multipliers(double temperature, double green, double
+ 
+ static void get_white_balance(mlv_wbal_hdr_t wbal_hdr, int32_t *wbal, uint32_t cam_id)
+ {
+-    if(wbal_hdr.wb_mode == WB_CUSTOM)
++    int auto_gains = wbal_hdr.wb_mode == WB_AUTO && isMlvAwbGainsCamera(cam_id)
++                     && wbal_hdr.wbgain_r && wbal_hdr.wbgain_g && wbal_hdr.wbgain_b;
++
++    if(wbal_hdr.wb_mode == WB_CUSTOM || auto_gains)
+     {
+         wbal[0] = wbal_hdr.wbgain_r; wbal[1] = wbal_hdr.wbgain_g;
+         wbal[2] = wbal_hdr.wbgain_g; wbal[3] = wbal_hdr.wbgain_g;
+@@ -269,7 +272,7 @@ static void get_white_balance(mlv_wbal_hdr_t wbal_hdr, int32_t *wbal, uint32_t c
+         //TODO: G/M shift, not sure how this relates to "green" parameter
+         if(wbal_hdr.wb_mode == WB_AUTO || wbal_hdr.wb_mode == WB_KELVIN)
+         {
+-            kelvin = wbal_hdr.kelvin;
++            if(wbal_hdr.kelvin) kelvin = wbal_hdr.kelvin;
+         }
+         else if(wbal_hdr.wb_mode == WB_SUNNY)
+         {
+diff --git a/src/mlv/camid/camera_id.c b/src/mlv/camid/camera_id.c
+index c99a51126..528200e05 100644
+--- a/src/mlv/camid/camera_id.c
++++ b/src/mlv/camid/camera_id.c
+@@ -386,6 +386,20 @@ static camera_id_t camera_id[] = {
+         { 4640000, 585 },
+         2,
+         6400
++    },
++    {
++        /* colour matrices: dnglab and LibRaw; no forward matrices are published,
++         * these are derived from the colour matrices and give the same colours */
++        0x80000487,
++        { "Canon EOS R8", NULL, NULL },
++        { 11292, 10000, -5791, 10000, 292, 10000, -3230, 10000, 10487, 10000, 3185, 10000, -83, 10000, 959, 10000, 7099, 10000 },
++        { 9539, 10000, -2795, 10000, -1224, 10000, -4175, 10000, 11998, 10000, 2458, 10000, -465, 10000, 1755, 10000, 6048, 10000 },
++        { 5981, 10000, 3154, 10000, 508, 10000, 1653, 10000, 9828, 10000, -1481, 10000, -364, 10000, -3528, 10000, 12145, 10000 },
++        { 6083, 10000, 3206, 10000, 353, 10000, 2186, 10000, 10468, 10000, -2654, 10000, -133, 10000, -1990, 10000, 10376, 10000 },
++        { 6000000, 1413 },
++        { 4000000, 941 },
++        2,
++        6400
+     },
+ 	{ 
+ 		0x00000000,
+diff --git a/src/mlv/macros.h b/src/mlv/macros.h
+index 1fefca3e0..b4fc82f6a 100644
+--- a/src/mlv/macros.h
++++ b/src/mlv/macros.h
+@@ -49,6 +49,9 @@
+ #define getMlvLens(video) (video)->LENS.lensName
+ #define getMlvCamera(video) (video)->IDNT.cameraName
+ #define getMlvCameraModel(video) (video)->IDNT.cameraModel
++
++/* Magic Lantern records the gains auto WB applied on these (EOS M6 II, EOS R8) */
++#define isMlvAwbGainsCamera(model) ((model) == 0x80000811 || (model) == 0x80000487)
+ #define getMlvCameraSerial(video) (video)->IDNT.cameraSerial
+ #define getMlvLensSerial(video) (video)->LENS.lensSerial
+ #define getMlvCameraSerial(video) (video)->IDNT.cameraSerial
+diff --git a/src/mlv/video_mlv.c b/src/mlv/video_mlv.c
+index edac1cb12..038046be1 100644
+--- a/src/mlv/video_mlv.c
++++ b/src/mlv/video_mlv.c
+@@ -118,6 +118,14 @@ void mlv_clear_last_error(void)
+ #define FMT_SIZE "%zu"
+ #endif
+ 
++/* EOS R8 clips up to December 2026 hold the full year and month 1-12 */
++static void fixRtciDate(mlv_rtci_hdr_t * rtci)
++{
++    if (rtci->tm_year < 1900) return;
++    rtci->tm_year -= 1900;
++    if (rtci->tm_mon) rtci->tm_mon -= 1;
++}
++
+ static int seek_to_next_known_block(FILE * in_file)
+ {
+     uint64_t read_ahead_size = 128 * 1024 * 1024;
+@@ -1270,6 +1278,7 @@ static int load_mapp(mlvObject_t * video)
+     ret += fread(&(video->LENS), sizeof(mlv_lens_hdr_t), 1, mappf);
+     ret += fread(&(video->ELNS), sizeof(mlv_elns_hdr_t), 1, mappf);
+     ret += fread(&(video->RTCI), sizeof(mlv_rtci_hdr_t), 1, mappf);
++    fixRtciDate(&video->RTCI);
+     ret += fread(&(video->WBAL), sizeof(mlv_wbal_hdr_t), 1, mappf);
+     ret += fread(&(video->STYL), sizeof(mlv_styl_hdr_t), 1, mappf);
+     ret += fread(&(video->WAVI), sizeof(mlv_wavi_hdr_t), 1, mappf);
+@@ -2727,6 +2736,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
+                 if( !rtci_read )
+                 {
+                     fread_err &= fread(&video->RTCI, sizeof(mlv_rtci_hdr_t), 1, video->file[i]);
++                    fixRtciDate(&video->RTCI);
+                     rtci_read = 1; //read only first one
+                 }
+             }
+-- 
+2.43.0
+
