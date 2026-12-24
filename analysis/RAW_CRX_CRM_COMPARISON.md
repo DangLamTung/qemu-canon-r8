@@ -138,12 +138,10 @@ recording.
 ## 7. Opening `.CRM` on a Mac: the MLV App fork
 
 My fork of MLV App, [github.com/DangLamTung/MLV-App](https://github.com/DangLamTung/MLV-App), reads the CRX clips from the R8
-(branch `claude/crx-r8`). Two more patches open the `.CRM` files; they are kept in this repo, not yet pushed to the fork:
+(branch `claude/crx-r8`). Two more patches open the `.CRM` files (R8 colour data, and `.CRM` reading); they are not yet pushed to the fork.
 
-- `analysis/mlvapp_crm/0001-r8-colour.patch`: R8 colour matrices, the white balance recorded in the clip, clip date.
-- `analysis/mlvapp_crm/0002-open-crm.patch`: opens `.CRM` files recorded by Magic Lantern on the R8.
 
-Apply with `git am` on top of `a145c6bd` (the fork's CRX commit). Built on macOS 26 with Qt 5.15 and Homebrew llvm, no
+They sit on top of the fork's CRX commit `a145c6bd`. Built on macOS 26 with Qt 5.15 and Homebrew llvm, no
 errors; the warnings are in `video_mlv.c` and `crx_decoder.cpp`, none in `crm_file.c`.
 
 Test on 2026-12-24: the built app opened M24-1218.CRM and then M24-1338.CRM, kept running, and left no crash report [V].
